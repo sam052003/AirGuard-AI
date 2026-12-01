@@ -3,7 +3,7 @@
 > **對應 Issue**：[#16](https://github.com/sam052003/AirGuard-AI/issues/16)｜**分支**：`feat/16-web-dashboard`｜**API 契約**：[`docs/api-contract.md`](api-contract.md)（v0.3）與 [`docs/schemas/w5-api.schema.json`](schemas/w5-api.schema.json)
 >
 > **誠實狀態揭露**：
-> - **離線合成 CI（`synthetic_ci`）**：Python **65 項**測試（含 11 項 W5 FastAPI 測試）、前端 **11 項** Vitest 元件與非同步競態測試、**4 組** Playwright 桌面／手機／競態 E2E 測試均已通過。
+> - **離線合成 CI（`synthetic_ci`）**：Python **66 項**測試（含 12 項 W5 FastAPI 測試）、前端 **11 項** Vitest 元件與非同步競態測試、**4 組** Playwright 桌面／手機／競態 E2E 測試均已通過。
 > - **本機真實環境部 API 煙霧檢查（`local_verified`）**：於專案負責人本機使用 `.env`（`MOENV_API_KEY`）與受信任模型封包（`models/w3_taichung6/`）實測單站（西屯 `32`），詳見第 5 節。
 > - **外部公開部署（`deployment=not_run`）**：本次 W5 未申請或宣稱外部公開 Live Demo URL；所有展示截圖與指令皆為本機可重現之 FastAPI + Next.js 實測結果。
 
@@ -42,7 +42,7 @@ FastAPI Backend (src/airguard/api/, 127.0.0.1:8000)
 | **未來活動嚴禁歷史代未來** | `src/airguard/api/service.py` | 未來 `+1/+3/+6h` 活動缺少 W3 預測時回傳 `503 unavailable`、`exposure_index_ug_h_m3=null`、`coverage_ratio=0`、`verified_future_coverage_ratio=0`；拒絕以 `official_observed_pm25`/`history` 替代未來濃度 |
 | **非同步競態與模式隔離** | `DashboardClient.tsx`、`ActivityEstimatorPanel.tsx`、`AgentQueryPanel.tsx`、`api.ts` | 全請求綁定 `AbortController` ＋單調遞增序號；切換模式／測站／情境／族群立即清空舊資料並核對 `data_mode`/`is_synthetic`/`station_id`，杜絕舊 Synthetic 回覆覆蓋 Live 模式 |
 | **UTC 整點時槽對齊與防掩蓋過期** | `service.py`、`agent/tools.py`、`orchestrator.py` | 分離 `server_time_utc`、`origin_at_utc`（UTC 整點時槽）與 `latest_valid_observed_at_utc`；對齊後仍以真實 `server_time_utc` 檢核觀測新鮮度，並保留 W4 禁止 LLM 改寫起點防護 |
-| **歷史真區間與不支援揭露** | `service.py`、`agent/adapters.py` | 支援 `start_at`/`end_at`（單雙側 `<=168h`、拒未來時間）受控分頁查詢；超出資料來源範圍回傳 `503 unavailable`（`reason="historical_range_not_supported"`）與 `accessible_range`，絕不誤報 0 筆 |
+| **歷史真區間與不支援／逾時降級** | `service.py`、`agent/adapters.py`、`agent/tools.py` | 支援 `start_at`/`end_at`（單雙側 `<=168h`、拒未來時間）受控分頁查詢；超出範圍回 `503 unavailable`（`historical_range_not_supported`）；上游逾時／worker 配額滿載／預期擷取失敗明確降級 `503 unavailable`（`history_range_timeout`、`history_worker_pool_exhausted`、`history_upstream_unavailable`），保留 `requested_range` 且不洩漏金鑰或堆疊；尾部不足標 `200 partial`（`partial_temporal_coverage`）；未預期程式缺陷保留 `500` |
 | **Rule-only 誠實揭露** | `ModeBanner.tsx`、`AgentQueryPanel.tsx` | 未設定外部 LLM Key 時明確標示 `Planner：Rule-only（確定性規則編排）`，絕不將 Mock LLM 冒充真實 LLM |
 
 ---
@@ -80,7 +80,7 @@ Playwright 實測 `scrollWidth <= clientWidth + 2`（無水平爆版）；於 `a
 | 測試層級 | 指令 | 結果 | 涵蓋重點 |
 |---|---|---|---|
 | **Python 編譯檢查** | `py -m compileall -q src tests` | Pass（exit 0） | W1–W5 全模組語法檢查 |
-| **Python 單元與整合測試** | `py -m unittest discover -s tests -v` | **65 / 65 OK**（~12.4s） | 保留 W1–W4 54 項＋W5 API 11 項（含 BLOCKER 1 嚴禁歷史代未來、MAJOR 3 Live UTC 整點對齊＋防掩蓋過期、MAJOR 4 歷史真區間＋`historical_range_not_supported`、串流 64 KiB 上限） |
+| **Python 單元與整合測試** | `py -m unittest discover -s tests -v` | **66 / 66 OK**（~13.3s） | 保留 W1–W4 54 項＋W5 API 12 項（含 BLOCKER 1 嚴禁歷史代未來、MAJOR 3 Live UTC 整點對齊＋防掩蓋過期、MAJOR 4 歷史真區間＋`historical_range_not_supported`＋`partial_temporal_coverage`、R2 MAJOR 歷史區間逾時／worker 滿載／上游失效 503 與真實程式缺陷 500 分流、串流 64 KiB 上限） |
 | **前端 ESLint** | `npm.cmd --prefix app run lint` | Pass（0 warnings / 0 errors） | Next.js `15.5.29` / React `19.3.1` / Accessibility 規範 |
 | **前端 TypeScript** | `npm.cmd --prefix app run typecheck` | Pass（exit 0） | 嚴格型別對齊 `api-contract.md` v0.3 |
 | **前端 Vitest 元件與競態測試** | `npm.cmd --prefix app test` | **11 / 11 Passed**（~3.3s） | 8 項 UI 元件測試 ＋ 3 項 Deferred-Promise 亂序競態對抗測試（Synthetic vs Live、Station 32 vs 30、Activity/Agent 切換情境） |

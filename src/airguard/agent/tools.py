@@ -117,8 +117,11 @@ SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
 )
 
 
-class _ToolWorkerPoolExhaustedError(RuntimeError):
+class ToolWorkerPoolExhaustedError(RuntimeError):
     """逾時殘留 worker 數達上限時拋出，防止無界背景執行緒堆積。"""
+
+
+_ToolWorkerPoolExhaustedError = ToolWorkerPoolExhaustedError
 
 
 class _RequestTimeoutError(TimeoutError):

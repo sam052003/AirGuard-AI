@@ -19,6 +19,7 @@ from ..agent import (
     RULE_VERSION,
     RuleOnlyPlanner,
     ToolRegistry,
+    ToolWorkerPoolExhaustedError,
     compare_windows_conservative,
     estimate_exposure_index_deterministic,
     redact_sensitive_text,
@@ -36,7 +37,7 @@ from ..agent.tools import (
 )
 from ..baselines import ALLOWED_HORIZONS
 from ..ml import ModelCompatibilityError, PM25ForecastService
-from ..moenv import DATASET_DETAIL_URL, UTC, DataError, resolve_api_key, validate_station_id
+from ..moenv import DATASET_DETAIL_URL, UTC, DataError, FetchError, resolve_api_key, validate_station_id
 from .schemas import ActivityEstimateRequest, AgentQueryRequest, DataMode, ForecastRequest
 from .synthetic_demo import DEMO_AS_OF_UTC, build_synthetic_demo_provider
 
@@ -100,11 +101,20 @@ class AirGuardAPIService:
         planner_executor: BoundedTimeoutExecutor | None = None,
         max_aqi_age_hours: int = DEFAULT_MAX_AQI_AGE_HOURS,
         now_fn: Callable[[], datetime] | None = None,
+        history_range_timeout_sec: float = 10.0,
     ) -> None:
+        if (
+            isinstance(history_range_timeout_sec, bool)
+            or not isinstance(history_range_timeout_sec, (int, float))
+            or not math.isfinite(float(history_range_timeout_sec))
+            or float(history_range_timeout_sec) <= 0.0
+        ):
+            raise ValueError("history_range_timeout_sec 必須為有限正數")
         self._env_file = Path(env_file) if env_file is not None else None
         self._tool_executor = tool_executor or DEFAULT_TOOL_EXECUTOR
         self._planner_executor = planner_executor or DEFAULT_PLANNER_EXECUTOR
         self._max_aqi_age_hours = max_aqi_age_hours
+        self._history_range_timeout_sec = float(history_range_timeout_sec)
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._bundle_lock = threading.Lock()
         self._bundle_checked = False
@@ -535,16 +545,88 @@ class AirGuardAPIService:
                     "limitations": limitations,
                     "trace_id": tid,
                 }
-            res = self._tool_executor.run_with_deadline(
-                lambda: range_fn(
-                    station_id=sid,
-                    start_at_utc=eff_start,
-                    end_at_utc=eff_end,
-                    timeout_sec=10.0,
-                ),
-                timeout_sec=10.0,
-                label=f"{tid}:history_range",
-            )
+            default_sources = [
+                {
+                    "source_id": "AQX_P_13",
+                    "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
+                    "retrieved_at_utc": datetime.now(UTC).isoformat(),
+                }
+            ]
+            try:
+                res = self._tool_executor.run_with_deadline(
+                    lambda: range_fn(
+                        station_id=sid,
+                        start_at_utc=eff_start,
+                        end_at_utc=eff_end,
+                        timeout_sec=self._history_range_timeout_sec,
+                    ),
+                    timeout_sec=self._history_range_timeout_sec,
+                    label=f"{tid}:history_range",
+                )
+            except TimeoutError:
+                limitations.append(
+                    f"歷史區間查詢超過時間上限（{self._history_range_timeout_sec:g}s，history_range_timeout），已安全降級且絕不補 0。"
+                )
+                return 503, {
+                    "status": "unavailable",
+                    "reason": "history_range_timeout",
+                    "data_mode": resolved_mode,
+                    "is_synthetic": is_synthetic,
+                    "station_id": sid,
+                    "as_of_utc": as_of_utc.isoformat(),
+                    "requested_range": requested_range,
+                    "accessible_range": None,
+                    "averaging_window": "hourly",
+                    "unit": "μg/m³",
+                    "observations": [],
+                    "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                    "sources": default_sources,
+                    "limitations": limitations,
+                    "trace_id": tid,
+                }
+            except ToolWorkerPoolExhaustedError:
+                limitations.append(
+                    "跨請求歷史查詢執行緒配額已滿（history_worker_pool_exhausted），請稍後重試，絕不無界建立背景執行緒。"
+                )
+                return 503, {
+                    "status": "unavailable",
+                    "reason": "history_worker_pool_exhausted",
+                    "data_mode": resolved_mode,
+                    "is_synthetic": is_synthetic,
+                    "station_id": sid,
+                    "as_of_utc": as_of_utc.isoformat(),
+                    "requested_range": requested_range,
+                    "accessible_range": None,
+                    "averaging_window": "hourly",
+                    "unit": "μg/m³",
+                    "observations": [],
+                    "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                    "sources": default_sources,
+                    "limitations": limitations,
+                    "trace_id": tid,
+                }
+            except (FetchError, DataError, OSError):
+                # 僅將可預期之上游資料擷取／解析失敗降級為 503（不洩露例外明細、金鑰或路徑）；真正未預期程式缺陷仍交由 500 handler
+                limitations.append(
+                    "上游歷史資料來源暫時無法存取或回應資料異常（history_upstream_unavailable），已安全降級且絕不補 0。"
+                )
+                return 503, {
+                    "status": "unavailable",
+                    "reason": "history_upstream_unavailable",
+                    "data_mode": resolved_mode,
+                    "is_synthetic": is_synthetic,
+                    "station_id": sid,
+                    "as_of_utc": as_of_utc.isoformat(),
+                    "requested_range": requested_range,
+                    "accessible_range": None,
+                    "averaging_window": "hourly",
+                    "unit": "μg/m³",
+                    "observations": [],
+                    "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                    "sources": default_sources,
+                    "limitations": limitations,
+                    "trace_id": tid,
+                }
             accessible_range = res.get("accessible_range")
         else:
             registry = ToolRegistry(
@@ -606,18 +688,43 @@ class AirGuardAPIService:
             "invalid": invalid_cnt,
             "valid_ratio": round(ok_cnt / slots, 4) if slots > 0 else None,
         }
+        partial_tail = False
+        if (
+            eff_end is not None
+            and isinstance(accessible_range, Mapping)
+            and isinstance(accessible_range.get("max_observed_at_utc"), str)
+        ):
+            try:
+                max_avail_dt = _parse_explicit_aware_utc(
+                    accessible_range["max_observed_at_utc"], name="max_observed_at_utc"
+                )
+                if eff_end > max_avail_dt:
+                    partial_tail = True
+            except ValueError:
+                partial_tail = False
+
+        out_reason: str | None = None
         if slots == 0 or ok_cnt == 0:
             app_status = "unavailable"
+            out_reason = "no_valid_observations"
             limitations.append("查詢範圍內沒有任何有效逐時 PM2.5 觀測值，絕不以 0 填補。")
-        elif missing_cnt > 0 or invalid_cnt > 0:
+        elif missing_cnt > 0 or invalid_cnt > 0 or partial_tail:
             app_status = "partial"
-            limitations.append(f"歷史序列含 {missing_cnt} 筆缺值與 {invalid_cnt} 筆異常值，均保留為 null 絕不補 0。")
+            if partial_tail:
+                out_reason = "partial_temporal_coverage"
+                limitations.append(
+                    f"資料來源目前最新僅涵蓋至 {accessible_range['max_observed_at_utc']}，早於查詢結束時間（{eff_end.isoformat()}），僅回傳可取得區段且不補值。"
+                )
+            else:
+                out_reason = "partial_missing_values"
+            if missing_cnt > 0 or invalid_cnt > 0:
+                limitations.append(f"歷史序列含 {missing_cnt} 筆缺值與 {invalid_cnt} 筆異常值，均保留為 null 絕不補 0。")
         else:
             app_status = "ok"
 
         return app_status_to_http_code(app_status), {
             "status": app_status,
-            "reason": None if app_status == "ok" else ("partial_missing_values" if app_status == "partial" else "no_valid_observations"),
+            "reason": out_reason,
             "data_mode": resolved_mode,
             "is_synthetic": is_synthetic,
             "station_id": sid,

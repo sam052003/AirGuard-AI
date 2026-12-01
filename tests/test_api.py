@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
@@ -12,10 +13,10 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from airguard.agent import LiveW1W3ToolProvider, SyntheticToolProvider, ToolRegistry
+from airguard.agent import BoundedTimeoutExecutor, LiveW1W3ToolProvider, SyntheticToolProvider, ToolRegistry
 from airguard.api import AirGuardAPIService, create_app
 from airguard.ml import main as ml_cli_main
-from airguard.moenv import UTC, parse_hourly_pm25
+from airguard.moenv import UTC, DataError, FetchError, parse_hourly_pm25
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = REPO_ROOT / "data" / "fixtures"
@@ -729,6 +730,198 @@ class FastAPIW5Tests(unittest.TestCase):
         self.assertEqual(b_ok["quality"]["slots"], 25)
         self.assertEqual(b_ok["observations"][0]["observed_at_utc"], "2026-11-23T06:00:00+00:00")
         self.assertEqual(b_ok["observations"][-1]["observed_at_utc"], "2026-11-24T06:00:00+00:00")
+
+        # 9) requested end 超出資料來源最新時刻（部分時間覆蓋）-> 200 partial + partial_temporal_coverage
+        r_tail = wide_client.get(
+            "/api/v1/history",
+            params={
+                "station_id": "32",
+                "start_at": "2026-11-30T12:00:00Z",
+                "end_at": "2026-12-01T06:00:00Z",
+                "mode": "live",
+            },
+        )
+        self.assertEqual(r_tail.status_code, 200)
+        # 驗證當資料最新只到 12-01T03:00Z 但查詢到 12-01T06:00Z 時回報 partial_temporal_coverage
+        lagged_obs = [o for o in ten_day_obs if o["observed_at_utc"] <= "2026-12-01T03:00:00+00:00"]
+        lagged_svc = AirGuardAPIService(
+            default_mode="live",
+            live_provider=SyntheticToolProvider(history_by_station={"32": {"status": "ok", "observations": lagged_obs}}),
+            now_fn=lambda: anchor,
+            env_file=Path("nonexistent_test.env"),
+        )
+        lagged_client = TestClient(create_app(service=lagged_svc))
+        r_partial_tail = lagged_client.get(
+            "/api/v1/history",
+            params={
+                "station_id": "32",
+                "start_at": "2026-12-01T00:00:00Z",
+                "end_at": "2026-12-01T06:00:00Z",
+                "mode": "live",
+            },
+        )
+        self.assertEqual(r_partial_tail.status_code, 200)
+        bp = r_partial_tail.json()
+        self.assertEqual(bp["status"], "partial")
+        self.assertEqual(bp["reason"], "partial_temporal_coverage")
+        self.assertEqual(bp["accessible_range"]["max_observed_at_utc"], "2026-12-01T03:00:00+00:00")
+
+    def test_r2_major_history_range_timeout_pool_exhaustion_upstream_503_and_true_bug_500(self):
+        anchor = datetime(2026, 12, 1, 6, 0, 0, tzinfo=UTC)
+        hist_required = set(W5_SCHEMA["$defs"]["HistoryResponse"]["required"])
+        valid_params = {
+            "station_id": "32",
+            "start_at": "2026-11-30T12:00:00Z",
+            "end_at": "2026-12-01T06:00:00Z",
+            "mode": "live",
+        }
+
+        # 1) Deterministic instant TimeoutError（零 sleep 10s 等待）-> HTTP 503 + history_range_timeout + 完整契約欄位
+        class _InstantTimeoutExecutor:
+            def run_with_deadline(self, fn, *, timeout_sec: float, label: str = "task"):
+                raise TimeoutError("simulated upstream timeout /secret/path MOENV_API_KEY=SECRET_TIMEOUT_1")
+
+        timeout_svc = AirGuardAPIService(
+            default_mode="live",
+            live_provider=SyntheticToolProvider(),
+            tool_executor=_InstantTimeoutExecutor(),  # type: ignore[arg-type]
+            now_fn=lambda: anchor,
+            history_range_timeout_sec=0.5,
+            env_file=Path("nonexistent_test.env"),
+        )
+        timeout_client = TestClient(create_app(service=timeout_svc))
+        r_to = timeout_client.get("/api/v1/history", params=valid_params)
+        self.assertEqual(r_to.status_code, 503)
+        b_to = r_to.json()
+        self.assertTrue(hist_required <= set(b_to.keys()))
+        self.assertEqual(b_to["status"], "unavailable")
+        self.assertEqual(b_to["reason"], "history_range_timeout")
+        self.assertEqual(b_to["observations"], [])
+        self.assertEqual(b_to["requested_range"]["start_at_utc"], "2026-11-30T12:00:00+00:00")
+        self.assertEqual(b_to["requested_range"]["end_at_utc"], "2026-12-01T06:00:00+00:00")
+        self.assertEqual(b_to["quality"]["slots"], 0)
+        self.assertTrue(b_to["trace_id"])
+        raw_to = json.dumps(b_to, ensure_ascii=False)
+        self.assertNotIn("SECRET_TIMEOUT_1", raw_to)
+        self.assertNotIn("/secret/path", raw_to)
+
+        # 2) 飽和共享 BoundedTimeoutExecutor(max_concurrent_workers=1) -> 逾時 503、滿載 503、釋放後仍可正常服務 200
+        started_evt = threading.Event()
+        release_evt = threading.Event()
+        block_first = {"flag": True}
+
+        class _ControllableHistoryProvider(SyntheticToolProvider):
+            def fetch_pm25_history_range(self, *, station_id, start_at_utc, end_at_utc, timeout_sec=None):
+                if block_first["flag"]:
+                    block_first["flag"] = False
+                    started_evt.set()
+                    release_evt.wait(timeout=2.0)
+                return super().fetch_pm25_history_range(
+                    station_id=station_id,
+                    start_at_utc=start_at_utc,
+                    end_at_utc=end_at_utc,
+                    timeout_sec=timeout_sec,
+                )
+
+        healthy_obs = [
+            {
+                "station_id": "32",
+                "observed_at_utc": (anchor - timedelta(hours=h)).isoformat(),
+                "value_ug_m3": 18.0 + (h % 5),
+                "unit": "μg/m³",
+                "quality_flag": "ok",
+            }
+            for h in range(24, -1, -1)
+        ]
+        shared_exec = BoundedTimeoutExecutor(max_concurrent_workers=1, name_prefix="test-hist-pool")
+        pool_provider = _ControllableHistoryProvider(
+            history_by_station={"32": {"status": "ok", "observations": healthy_obs}}
+        )
+        pool_svc = AirGuardAPIService(
+            default_mode="live",
+            live_provider=pool_provider,
+            tool_executor=shared_exec,
+            now_fn=lambda: anchor,
+            history_range_timeout_sec=0.05,
+            env_file=Path("nonexistent_test.env"),
+        )
+        pool_client = TestClient(create_app(service=pool_svc))
+
+        try:
+            # 第一次請求觸發 0.05s 逾時，佔住唯一 worker
+            r_first = pool_client.get("/api/v1/history", params=valid_params)
+            self.assertEqual(r_first.status_code, 503)
+            self.assertEqual(r_first.json()["reason"], "history_range_timeout")
+            self.assertTrue(started_evt.wait(timeout=1.0))
+
+            # 第二次請求在唯一 worker 仍被佔用時抵達 -> 立即回 HTTP 503 history_worker_pool_exhausted（絕非 500）
+            r_exhausted = pool_client.get("/api/v1/history", params=valid_params)
+            self.assertEqual(r_exhausted.status_code, 503)
+            b_ex = r_exhausted.json()
+            self.assertTrue(hist_required <= set(b_ex.keys()))
+            self.assertEqual(b_ex["status"], "unavailable")
+            self.assertEqual(b_ex["reason"], "history_worker_pool_exhausted")
+            self.assertEqual(b_ex["observations"], [])
+            self.assertEqual(b_ex["requested_range"]["start_at_utc"], "2026-11-30T12:00:00+00:00")
+        finally:
+            release_evt.set()
+
+        # 等待被阻塞的 worker 結束釋放配額後，同一 FastAPI 服務仍可正常處理後續請求（HTTP 200）
+        deadline = datetime.now(UTC) + timedelta(seconds=2)
+        while shared_exec.active_workers > 0 and datetime.now(UTC) < deadline:
+            threading.Event().wait(0.01)
+        self.assertEqual(shared_exec.active_workers, 0)
+
+        r_recovered = pool_client.get("/api/v1/history", params=valid_params)
+        self.assertEqual(r_recovered.status_code, 200)
+        self.assertEqual(r_recovered.json()["status"], "ok")
+        self.assertEqual(r_recovered.json()["quality"]["slots"], 19)
+
+        # 3) 可預期上游資料來源失效（FetchError / DataError）-> HTTP 503 且不洩漏金鑰或路徑
+        for err_cls in (FetchError, DataError):
+            class _UpstreamFailProvider(SyntheticToolProvider):
+                def fetch_pm25_history_range(self, **kwargs):
+                    raise err_cls("upstream failed MOENV_API_KEY=SECRET_UPSTREAM_9 C:\\private\\key.pem")
+
+            up_svc = AirGuardAPIService(
+                default_mode="live",
+                live_provider=_UpstreamFailProvider(),
+                now_fn=lambda: anchor,
+                env_file=Path("nonexistent_test.env"),
+            )
+            up_client = TestClient(create_app(service=up_svc))
+            r_up = up_client.get("/api/v1/history", params=valid_params)
+            self.assertEqual(r_up.status_code, 503)
+            b_up = r_up.json()
+            self.assertTrue(hist_required <= set(b_up.keys()))
+            self.assertEqual(b_up["status"], "unavailable")
+            self.assertEqual(b_up["reason"], "history_upstream_unavailable")
+            self.assertEqual(b_up["observations"], [])
+            raw_up = json.dumps(b_up, ensure_ascii=False)
+            self.assertNotIn("SECRET_UPSTREAM_9", raw_up)
+            self.assertNotIn("key.pem", raw_up)
+
+        # 4) 真正未預期之程式缺陷（RuntimeError）必須保留 HTTP 500（絕不可吞掉所有 Exception 偽裝成 503），且 500 仍去敏
+        class _UnexpectedBugProvider(SyntheticToolProvider):
+            def fetch_pm25_history_range(self, **kwargs):
+                raise RuntimeError("real programming bug MOENV_API_KEY=SECRET_BUG_500 /internal/bug.py")
+
+        bug_svc = AirGuardAPIService(
+            default_mode="live",
+            live_provider=_UnexpectedBugProvider(),
+            now_fn=lambda: anchor,
+            env_file=Path("nonexistent_test.env"),
+        )
+        bug_client = TestClient(create_app(service=bug_svc), raise_server_exceptions=False)
+        r_bug = bug_client.get("/api/v1/history", params=valid_params)
+        self.assertEqual(r_bug.status_code, 500)
+        b_bug = r_bug.json()
+        self.assertEqual(b_bug["reason"], "internal_server_error")
+        self.assertTrue(b_bug["trace_id"])
+        raw_bug = json.dumps(b_bug, ensure_ascii=False)
+        self.assertNotIn("SECRET_BUG_500", raw_bug)
+        self.assertNotIn("/internal/bug.py", raw_bug)
+        self.assertNotIn("Traceback", raw_bug)
 
 
 if __name__ == "__main__":
