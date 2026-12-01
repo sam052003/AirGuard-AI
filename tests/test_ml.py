@@ -105,7 +105,7 @@ def _write_snapshot_dir(
         "page_sha256s": [page_sha],
         "record_count": len(records),
         "station_id": station_id,
-        "license_notes": "Synthetic snapshot for unit test",
+        "license_notes": "MOENV Open Data License",
         "schema_version": "w1.v1",
         "pages": [
             {
@@ -364,6 +364,48 @@ class MLTests(unittest.TestCase):
             self.assertEqual(rc_no_man, 1)
             self.assertIn("--split-manifest", err_no_man.getvalue())
 
+            # 1b) 非合成原始快照強制指定 --source-kind synthetic 嘗試繞過 Frozen Manifest -> 必須拒絕且不寫檔
+            bypass_snap_out = root / "bypass_snap_out"
+            err_bypass_snap = io.StringIO()
+            with redirect_stderr(err_bypass_snap):
+                rc_bypass_snap = ml_cli_main([
+                    "--input", str(snap_ok),
+                    "--source-kind", "synthetic",
+                    "--rolling-folds", "2",
+                    "--fast-grid",
+                    "--output-dir", str(bypass_snap_out),
+                ])
+            self.assertEqual(rc_bypass_snap, 1)
+            self.assertIn("synthetic", err_bypass_snap.getvalue())
+            self.assertFalse((bypass_snap_out / "w3_ml_report.json").exists())
+
+            # 1c) 非合成一般本機 JSON（西屯站 32 無合成標記）強制指定 --source-kind synthetic -> 亦必須拒絕免除 Manifest
+            plain_non_syn = root / "site32_plain.json"
+            plain_non_syn.write_text(json.dumps({"records": recs}, ensure_ascii=False), encoding="utf-8")
+            bypass_plain_out = root / "bypass_plain_out"
+            err_bypass_plain = io.StringIO()
+            with redirect_stderr(err_bypass_plain):
+                rc_bypass_plain = ml_cli_main([
+                    "--input", str(plain_non_syn),
+                    "--source-kind", "synthetic",
+                    "--rolling-folds", "2",
+                    "--fast-grid",
+                    "--output-dir", str(bypass_plain_out),
+                ])
+            self.assertEqual(rc_bypass_plain, 1)
+            self.assertIn("--split-manifest", err_bypass_plain.getvalue())
+            self.assertFalse((bypass_plain_out / "w3_ml_report.json").exists())
+
+            # 1d) 合法合成 fixture（data/fixtures/aqx_p_13_ml_synthetic.json）仍正常通過
+            with redirect_stdout(io.StringIO()):
+                rc_legit_syn = ml_cli_main([
+                    "--input", str(FIXTURES_DIR / "aqx_p_13_ml_synthetic.json"),
+                    "--source-kind", "synthetic",
+                    "--rolling-folds", "2",
+                    "--fast-grid",
+                ])
+            self.assertEqual(rc_legit_syn, 0)
+
             # 建立合法 w2.split.v2 Frozen Split Manifest
             rows_ok = parse_hourly_pm25({"records": recs})
             w2_eval = evaluate_station_baselines(rows_ok, rolling_folds=2, evaluate_test=False)
@@ -478,7 +520,7 @@ class MLTests(unittest.TestCase):
             # 觀測不足時必須安全降級為 unavailable，不捏造數值
             pred_empty = service.predict("999", origin_dt, [])
             self.assertEqual(pred_empty["status"], "unavailable")
-            self.assertEqual(pred_empty["reason"], "insufficient_recent_history")
+            self.assertEqual(pred_empty["reason"], "no_recent_valid_observations")
             self.assertEqual(pred_empty["forecasts"], [])
 
             # 未知測站必須安全降級
@@ -497,6 +539,128 @@ class MLTests(unittest.TestCase):
             any_joblib.write_bytes(any_joblib.read_bytes() + b"tampered")
             with self.assertRaisesRegex(ModelCompatibilityError, "SHA256"):
                 PM25ForecastService.load(bundle_dir)
+
+    def test_inference_input_contract_freshness_staleness_sparsity_and_delayed_lag0(self):
+        payload = json.loads((FIXTURES_DIR / "aqx_p_13_ml_synthetic.json").read_text(encoding="utf-8"))
+        rows = parse_hourly_pm25(payload)
+        origin_dt = datetime(2026, 10, 10, 12, 0, tzinfo=TW).astimezone(UTC)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bundle_dir = Path(tmpdir) / "bundle_contract"
+            with redirect_stdout(io.StringIO()):
+                rc = ml_cli_main([
+                    "--input", str(FIXTURES_DIR / "aqx_p_13_ml_synthetic.json"),
+                    "--rolling-folds", "2",
+                    "--fast-grid",
+                    "--source-kind", "synthetic",
+                    "--save-models-dir", str(bundle_dir),
+                ])
+            self.assertEqual(rc, 0)
+            service = PM25ForecastService.load(bundle_dir)
+
+            def _make_obs(
+                offset_h: int,
+                *,
+                val: object = 20.0,
+                flag: str = "ok",
+                pollutant: str = "PM2.5",
+                unit: str | None = "μg/m³",
+                avg_window: str = "hourly",
+            ) -> dict[str, object]:
+                rec: dict[str, object] = {
+                    "station_id": "999",
+                    "pollutant": pollutant,
+                    "averaging_window": avg_window,
+                    "quality_flag": flag,
+                    "value_ug_m3": val,
+                    "observed_at_utc": (origin_dt - timedelta(hours=offset_h)).isoformat(),
+                }
+                if unit is not None:
+                    rec["unit"] = unit
+                return rec
+
+            # 1) 僅 t-23h 有一筆有效觀測（過期資料）-> 必須回 unavailable (stale_observations)，絕不回 ok
+            stale_only = [_make_obs(23, val=18.5)]
+            res_stale = service.predict("999", origin_dt, stale_only)
+            self.assertEqual(res_stale["status"], "unavailable")
+            self.assertEqual(res_stale["reason"], "stale_observations")
+            self.assertEqual(res_stale["data_freshness"]["observation_age_hours"], 23)
+            self.assertEqual(res_stale["data_freshness"]["freshness_status"], "stale")
+            self.assertEqual(res_stale["forecasts"], [])
+
+            # 2) 資料稀疏（雖有最新 t 與 t-1h，但過去 24h 僅 2 筆 < 預設門檻 6 筆）-> insufficient_recent_history
+            sparse_obs = [_make_obs(0, val=19.0), _make_obs(1, val=18.0)]
+            res_sparse = service.predict("999", origin_dt, sparse_obs)
+            self.assertEqual(res_sparse["status"], "unavailable")
+            self.assertEqual(res_sparse["reason"], "insufficient_recent_history")
+            self.assertEqual(res_sparse["forecasts"], [])
+
+            # 3) 缺少 lag_0h 但最新有效觀測為 t-1h（在 max_observation_age_hours=2 內）且近 24h >= 6 筆
+            #    -> 允許推論，但必須明確揭露延遲時數、最新有效時間與未單獨驗證之誤差風險
+            delayed_obs = [_make_obs(0, val=None, flag="missing")] + [
+                _make_obs(h, val=18.0 + 0.5 * h) for h in range(1, 10)
+            ]
+            res_delayed = service.predict("999", origin_dt, delayed_obs)
+            self.assertEqual(res_delayed["status"], "ok")
+            self.assertEqual(res_delayed["data_freshness"]["freshness_status"], "delayed_missing_lag_0h")
+            self.assertEqual(res_delayed["data_freshness"]["observation_age_hours"], 1)
+            self.assertEqual(
+                res_delayed["data_freshness"]["latest_valid_observed_at_utc"],
+                (origin_dt - timedelta(hours=1)).isoformat(),
+            )
+            self.assertTrue(res_delayed["limitations"])
+            self.assertIn("lag_0h", res_delayed["limitations"][0])
+            for fc in res_delayed["forecasts"]:
+                self.assertEqual(fc["observation_age_hours"], 1)
+                self.assertIsNotNone(fc["freshness_warning"])
+
+            # 4) 錯誤單位／缺單位 -> invalid_unit
+            for bad_unit in ("ppb", "ppm", "", None):
+                with self.subTest(bad_unit=bad_unit):
+                    bad_obs = [_make_obs(h, unit=bad_unit) for h in range(8)]
+                    res_u = service.predict("999", origin_dt, bad_obs)
+                    self.assertEqual(res_u["status"], "unavailable")
+                    self.assertEqual(res_u["reason"], "invalid_unit")
+                    self.assertEqual(res_u["forecasts"], [])
+
+            # 5) 移動平均誤用取代 hourly -> invalid_averaging_window
+            bad_avg = [_make_obs(h, avg_window="moving_avg_24h") for h in range(8)]
+            res_avg = service.predict("999", origin_dt, bad_avg)
+            self.assertEqual(res_avg["status"], "unavailable")
+            self.assertEqual(res_avg["reason"], "invalid_averaging_window")
+            self.assertEqual(res_avg["forecasts"], [])
+
+            # 6) 錯誤污染物（AQI / PM10）-> invalid_pollutant_schema
+            bad_pol = [_make_obs(h, pollutant="AQI") for h in range(8)]
+            res_pol = service.predict("999", origin_dt, bad_pol)
+            self.assertEqual(res_pol["status"], "unavailable")
+            self.assertEqual(res_pol["reason"], "invalid_pollutant_schema")
+
+            # 7) quality_flag='ok' 但數值非法（NaN / Inf / 字串 / 負數 / 超 QC 上限 / bool）
+            #    -> 絕不拋出未處理 ValueError，一律安全降級為 unavailable (invalid_observation_value)
+            for bad_val in (float("nan"), float("inf"), "not-a-number", -5.0, 1500.0, True, None):
+                with self.subTest(bad_val=bad_val):
+                    bad_val_obs = [_make_obs(0, val=bad_val)] + [_make_obs(h) for h in range(1, 8)]
+                    res_v = service.predict("999", origin_dt, bad_val_obs)
+                    self.assertEqual(res_v["status"], "unavailable")
+                    self.assertEqual(res_v["reason"], "invalid_observation_value")
+                    self.assertEqual(res_v["forecasts"], [])
+
+            # 8) 重複時間戳 -> duplicate_observation_timestamp
+            dup_obs = [_make_obs(h) for h in range(8)] + [_make_obs(0, val=25.0)]
+            res_dup = service.predict("999", origin_dt, dup_obs)
+            self.assertEqual(res_dup["status"], "unavailable")
+            self.assertEqual(res_dup["reason"], "duplicate_observation_timestamp")
+            self.assertEqual(res_dup["forecasts"], [])
+
+            # 9) 未來觀測（observed_at_utc > origin_at_utc）-> 必須被忽略且記錄於 input_audit，不影響預測
+            clean_obs = [_make_obs(h, val=15.0 + h) for h in range(10)]
+            with_future = clean_obs + [_make_obs(-1, val=999.0), _make_obs(-3, val=888.0)]
+            res_clean = service.predict("999", origin_dt, clean_obs)
+            res_future = service.predict("999", origin_dt, with_future)
+            self.assertEqual(res_clean["status"], "ok")
+            self.assertEqual(res_clean["forecasts"], res_future["forecasts"])
+            self.assertEqual(res_future["input_audit"]["future_observations_ignored"], 2)
 
     def test_zero_denominator_skill_invalid_models_and_bad_qc(self):
         # 全常數序列 -> Persistence MAE = 0.0 => 所有模型 skill_mae 為 None 且原因為 zero_persistence_mae

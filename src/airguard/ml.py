@@ -2,7 +2,7 @@
 
 嚴格遵守：
 - 沿用 W2 Frozen Split Manifest（w2.split.v2）與來源完整性／官方來源證據分離語意，不重新切分既有真實資料。
-- W3 開發階段絕不讀取或評分 Test 切分（Test 預設永久密封）；禁止參考 W2 已揭露之 Test 指標挑選模型或參數。
+- W3 開發階段絕不將 Test 用於訓練、調參或評分（完整原始資料僅用於 Frozen Split Manifest 雜湊核對，Test 預設永久密封）；禁止參考 W2 已揭露之 Test 指標挑選模型或參數。
 - 5 折 Validation 採嚴格因果擴張視窗前向重擬合（Expanding-Window Rolling-Origin Retraining）：
   第 k 折之 Imputer、Scaler 與模型只使用 target_at_utc < fold_k_start_utc 的歷史資料擬合。
 - 同一批目標時間點同時比較 Persistence、Seasonal Naive (24h)、Ridge、Random Forest、XGBoost，
@@ -66,6 +66,7 @@ from .moenv import (
     MAX_VALID_PM25_UG_M3,
     TW,
     UTC,
+    VALID_PM25_UNITS,
     DataError,
     _timestamp,
     quality_summary,
@@ -76,6 +77,7 @@ from .moenv import (
 
 W3_SCHEMA_VERSION = "w3.v1"
 MODEL_BUNDLE_SCHEMA_VERSION = "w3.model_bundle.v1"
+INFERENCE_INPUT_CONTRACT_VERSION = "w3.inference_input.v1"
 ML_MODELS: tuple[str, ...] = ("ridge", "random_forest", "xgboost")
 ALL_COMPARED_MODELS: tuple[str, ...] = (
     "persistence",
@@ -85,6 +87,10 @@ ALL_COMPARED_MODELS: tuple[str, ...] = (
     "xgboost",
 )
 DEFAULT_RANDOM_SEED = 42
+DEFAULT_INFERENCE_MAX_OBSERVATION_AGE_HOURS = 2
+DEFAULT_INFERENCE_MIN_VALID_HISTORY_24H = 6
+ALLOWED_QUALITY_FLAGS = frozenset({"ok", "missing", "invalid"})
+ALLOWED_PM25_POLLUTANTS = frozenset({"PM2.5", "PM₂.₅"})
 
 
 class ModelCompatibilityError(ValueError):
@@ -858,7 +864,7 @@ def evaluate_station_ml(
 ) -> tuple[dict[str, Any], dict[str, dict[int, dict[str, dict[str, Any]]]]]:
     """對輸入逐時 PM2.5 紀錄分站執行 W3 三模型（Ridge／RF／XGBoost）與兩 Baseline 之無洩漏驗證。
 
-    重要：本函式嚴格排除 Test 區間（物理截斷至 val_end_utc），絕不讀取或評分 Test 目標值。
+    重要：本函式嚴格排除 Test 區間（物理截斷至 val_end_utc），絕不將 Test 用於 W3 訓練、調參或評分。
     """
     for h in horizons:
         if h not in ALLOWED_HORIZONS:
@@ -1089,12 +1095,160 @@ def save_model_bundle(
     }
 
 
+def validate_inference_observations(
+    station_id: str,
+    origin_at_utc: datetime,
+    observations: Sequence[Any],
+    *,
+    max_valid_pm25_ug_m3: float | None = MAX_VALID_PM25_UG_M3,
+) -> tuple[dict[datetime, dict[str, Any]], dict[str, Any], str | None, list[str]]:
+    """依推論輸入契約（w3.inference_input.v1）驗證並正規化測站觀測資料。
+
+    嚴格核對：
+    - 僅保留 observed_at_utc <= origin_at_utc（物理隔離未來觀測並記錄忽略筆數）。
+    - 拒絕重複時間戳、錯誤污染物（非 PM2.5）、非逐時平均窗（如 moving_avg_24h）、非法／缺失單位、
+      非法 quality_flag，以及 quality_flag='ok' 但數值為 NaN／Inf／負數／超 QC 上限／非數字／bool。
+    - 失敗時不拋出未捕捉例外，改回傳明確錯誤碼與稽核明細供安全降級。
+    """
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
+    origin_utc = _require_aware_utc(origin_at_utc, name="origin_at_utc")
+
+    causal_series: dict[datetime, dict[str, Any]] = {}
+    errors: list[str] = []
+    first_error_code: str | None = None
+    audit = {
+        "contract_version": INFERENCE_INPUT_CONTRACT_VERSION,
+        "total_records_received": len(observations),
+        "station_records_matched": 0,
+        "other_station_records_ignored": 0,
+        "future_observations_ignored": 0,
+        "valid_causal_records": 0,
+        "missing_or_invalid_flag_records": 0,
+        "max_valid_pm25_ug_m3": max_pm25,
+    }
+
+    def _fail(code: str, msg: str) -> None:
+        nonlocal first_error_code
+        if first_error_code is None:
+            first_error_code = code
+        errors.append(msg)
+
+    for idx, rec in enumerate(observations):
+        if not isinstance(rec, Mapping):
+            _fail("invalid_observation_record", f"第 {idx} 筆觀測不是物件（Mapping）")
+            continue
+
+        rec_sid = str(rec.get("station_id") or "").strip()
+        if rec_sid != station_id:
+            audit["other_station_records_ignored"] += 1
+            continue
+        audit["station_records_matched"] += 1
+
+        try:
+            dt_utc = _timestamp(rec.get("observed_at_utc"))
+        except (DataError, ValueError, TypeError) as exc:
+            _fail("invalid_timestamp", f"第 {idx} 筆觀測時間戳不合法：{exc}")
+            continue
+
+        if dt_utc > origin_utc:
+            audit["future_observations_ignored"] += 1
+            continue
+
+        if dt_utc in causal_series:
+            _fail(
+                "duplicate_observation_timestamp",
+                f"測站 {station_id} 在 {dt_utc.isoformat()} 出現重複觀測時間戳，拒絕靜默覆蓋",
+            )
+            continue
+
+        pollutant = str(rec.get("pollutant") or "").strip().upper().replace(" ", "")
+        if pollutant not in ALLOWED_PM25_POLLUTANTS:
+            _fail(
+                "invalid_pollutant_schema",
+                f"第 {idx} 筆觀測 pollutant={rec.get('pollutant')!r} 非 PM2.5，拒絕混用其他污染物或 AQI",
+            )
+            continue
+
+        avg_window = str(rec.get("averaging_window") or "").strip().lower()
+        if avg_window != "hourly":
+            _fail(
+                "invalid_averaging_window",
+                f"第 {idx} 筆觀測 averaging_window={rec.get('averaging_window')!r} 非 hourly，拒絕混用移動平均窗",
+            )
+            continue
+
+        raw_unit = rec.get("unit") if rec.get("unit") is not None else rec.get("itemunit")
+        unit_clean = str(raw_unit or "").strip().replace(" ", "")
+        if unit_clean not in VALID_PM25_UNITS:
+            _fail(
+                "invalid_unit",
+                f"第 {idx} 筆觀測 unit={raw_unit!r} 缺失或非 μg/m³，拒絕自動換算",
+            )
+            continue
+
+        flag = str(rec.get("quality_flag") or "").strip().lower()
+        if flag not in ALLOWED_QUALITY_FLAGS:
+            _fail(
+                "invalid_quality_flag",
+                f"第 {idx} 筆觀測 quality_flag={rec.get('quality_flag')!r} 不合法（允許 ok/missing/invalid）",
+            )
+            continue
+
+        raw_val = rec.get("value_ug_m3")
+        if flag == "ok":
+            if isinstance(raw_val, bool) or raw_val is None:
+                _fail(
+                    "invalid_observation_value",
+                    f"第 {idx} 筆觀測 quality_flag='ok' 但 value_ug_m3={raw_val!r} 無效",
+                )
+                continue
+            try:
+                num_val = float(raw_val)
+            except (ValueError, TypeError):
+                _fail(
+                    "invalid_observation_value",
+                    f"第 {idx} 筆觀測 quality_flag='ok' 但 value_ug_m3={raw_val!r} 無法解析為數值",
+                )
+                continue
+            if not math.isfinite(num_val) or num_val < 0.0:
+                _fail(
+                    "invalid_observation_value",
+                    f"第 {idx} 筆觀測 quality_flag='ok' 但 value_ug_m3={raw_val!r} 為負數或非有限值",
+                )
+                continue
+            if max_pm25 is not None and num_val > max_pm25:
+                _fail(
+                    "invalid_observation_value",
+                    f"第 {idx} 筆觀測 value_ug_m3={num_val} 超出 QC 上限 {max_pm25} μg/m³",
+                )
+                continue
+            norm_val: float | None = num_val
+            audit["valid_causal_records"] += 1
+        else:
+            norm_val = None
+            audit["missing_or_invalid_flag_records"] += 1
+
+        causal_series[dt_utc] = {
+            "station_id": station_id,
+            "pollutant": "PM2.5",
+            "unit": "μg/m³",
+            "averaging_window": "hourly",
+            "quality_flag": flag,
+            "value_ug_m3": norm_val,
+            "observed_at_utc": dt_utc.isoformat(),
+        }
+
+    audit["validation_error_count"] = len(errors)
+    return causal_series, audit, first_error_code, errors
+
+
 class PM25ForecastService:
     """W3／W4／W5 共用之版本化 PM2.5 1／3／6h 推論服務。
 
-    - 載入前強制驗證 bundle_manifest.json 版本、特徵規格與每個 .joblib 檔案 SHA256。
-    - 推論時嚴格截斷觀測資料為 observed_at_utc <= origin_at_utc，防止任何未來資訊洩漏。
-    - 缺測站模型、超時距或近期觀測不足時明確回傳 unavailable 與原因，絕不捏造數值。
+    - 載入前強制驗證 bundle_manifest.json 版本、特徵規格與每個 .joblib 檔案 SHA256（僅限內部受信任產物）。
+    - 推論時依 w3.inference_input.v1 契約強制校驗污染物、單位、hourly 平均窗、品質旗標、QC 門檻、重複時間與新鮮度。
+    - 資料過期、稀疏、契約錯誤、缺測站模型或超時距時明確回傳 unavailable 與原因，絕不捏造數值。
+    - 缺少 lag_0h 但仍在允許延遲門檻內時，明確揭露最新有效觀測時間、延遲時數與未單獨實測之誤差風險。
     """
 
     def __init__(
@@ -1154,13 +1308,15 @@ class PM25ForecastService:
         self,
         station_id: str,
         origin_at_utc: datetime,
-        observations: Sequence[Mapping[str, Any]],
+        observations: Sequence[Any],
         *,
         horizons: Sequence[int] = ALLOWED_HORIZONS,
         model_name: str | None = None,
-        min_valid_history_24h: int = DEFAULT_MIN_VALID_HISTORY_24H,
+        max_observation_age_hours: int = DEFAULT_INFERENCE_MAX_OBSERVATION_AGE_HOURS,
+        min_valid_history_24h: int = DEFAULT_INFERENCE_MIN_VALID_HISTORY_24H,
+        max_valid_pm25_ug_m3: float | None = ...,  # type: ignore[assignment]
     ) -> dict[str, Any]:
-        """於指定測站與 origin_at_utc 產生 1／3／6h PM2.5 預測與完整版本／誤差參考。"""
+        """於指定測站與 origin_at_utc 產生 1／3／6h PM2.5 預測與完整新鮮度／契約／誤差參考。"""
         sid = validate_station_id(station_id)
         origin_utc = _require_aware_utc(origin_at_utc, name="origin_at_utc")
         for h in horizons:
@@ -1168,6 +1324,15 @@ class PM25ForecastService:
                 raise ValueError(f"不支援的預測時距：{h}（僅允許 {ALLOWED_HORIZONS}）")
         if model_name is not None and model_name not in ML_MODELS:
             raise ValueError(f"不支援的 ML 模型：{model_name}（僅允許 {ML_MODELS}）")
+        if isinstance(max_observation_age_hours, bool) or max_observation_age_hours < 0 or max_observation_age_hours > 24:
+            raise ValueError("max_observation_age_hours 必須介於 0 與 24 之間")
+        if isinstance(min_valid_history_24h, bool) or min_valid_history_24h < 1 or min_valid_history_24h > 24:
+            raise ValueError("min_valid_history_24h 必須介於 1 與 24 之間")
+
+        bundle_qc_max = (self.manifest.get("qc_options") or {}).get("max_valid_pm25_ug_m3", MAX_VALID_PM25_UG_M3)
+        effective_max_pm25 = validate_max_valid_pm25(
+            bundle_qc_max if max_valid_pm25_ug_m3 is ... else max_valid_pm25_ug_m3
+        )
 
         st_meta = (self.manifest.get("stations") or {}).get(sid)
         if st_meta is None:
@@ -1176,37 +1341,131 @@ class PM25ForecastService:
                 "reason": "station_model_not_available",
                 "station_id": sid,
                 "origin_at_utc": origin_utc.isoformat(),
+                "origin_at_local": origin_utc.astimezone(TW).isoformat(),
                 "model_version": self.manifest.get("model_version"),
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "inference_contract_version": INFERENCE_INPUT_CONTRACT_VERSION,
+                "limitations": [f"測站 {sid} 尚未載入對應模型封包。"],
                 "forecasts": [],
             }
 
-        # 僅納入屬於該測站且 observed_at_utc <= origin_utc 的觀測（推論端物理防未來洩漏）
-        causal_series: dict[datetime, dict[str, Any]] = {}
-        for rec in observations:
-            if str(rec.get("station_id") or "").strip() != sid:
-                continue
-            dt_utc = _timestamp(rec.get("observed_at_utc"))
-            if dt_utc <= origin_utc:
-                causal_series[dt_utc] = dict(rec)
-
-        feat_vec, avail = extract_origin_features(
-            causal_series,
+        causal_series, input_audit, contract_error_code, validation_errors = validate_inference_observations(
+            sid,
             origin_utc,
-            min_valid_history_24h=min_valid_history_24h,
+            observations,
+            max_valid_pm25_ug_m3=effective_max_pm25,
         )
-        if not avail["eligible_for_ml"]:
+        if contract_error_code is not None:
             return {
                 "status": "unavailable",
-                "reason": avail["skip_reason"] or "insufficient_recent_history",
+                "reason": contract_error_code,
                 "station_id": sid,
                 "station_name": st_meta.get("station_name"),
                 "origin_at_utc": origin_utc.isoformat(),
                 "origin_at_local": origin_utc.astimezone(TW).isoformat(),
                 "model_version": self.manifest.get("model_version"),
                 "feature_schema_version": FEATURE_SCHEMA_VERSION,
-                "feature_availability": avail,
+                "inference_contract_version": INFERENCE_INPUT_CONTRACT_VERSION,
+                "input_audit": input_audit,
+                "validation_errors": validation_errors,
+                "limitations": ["輸入觀測資料未通過推論資料契約驗證，已安全降級並拒絕輸出預測數值。"],
                 "forecasts": [],
             }
+
+        feat_vec, avail = extract_origin_features(
+            causal_series,
+            origin_utc,
+            min_valid_history_24h=min_valid_history_24h,
+        )
+        obs_age = avail["observation_age_hours"]
+        latest_valid_utc = avail["latest_valid_observed_at_utc"]
+        latest_valid_local = avail["latest_valid_observed_at_local"]
+
+        data_freshness: dict[str, Any] = {
+            "latest_valid_observed_at_utc": latest_valid_utc,
+            "latest_valid_observed_at_local": latest_valid_local,
+            "observation_age_hours": obs_age,
+            "max_observation_age_hours": max_observation_age_hours,
+            "has_lag_0h": avail["has_lag_0h"],
+            "valid_history_24h": avail["valid_history_24h"],
+            "min_valid_history_24h": min_valid_history_24h,
+        }
+
+        if obs_age is None or latest_valid_utc is None:
+            data_freshness["freshness_status"] = "no_recent_valid_observations"
+            return {
+                "status": "unavailable",
+                "reason": "no_recent_valid_observations",
+                "station_id": sid,
+                "station_name": st_meta.get("station_name"),
+                "origin_at_utc": origin_utc.isoformat(),
+                "origin_at_local": origin_utc.astimezone(TW).isoformat(),
+                "model_version": self.manifest.get("model_version"),
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "inference_contract_version": INFERENCE_INPUT_CONTRACT_VERSION,
+                "input_audit": input_audit,
+                "data_freshness": data_freshness,
+                "feature_availability": avail,
+                "limitations": ["過去 24 小時內無任何有效 PM2.5 觀測資料，無法提供可靠預測。"],
+                "forecasts": [],
+            }
+
+        if obs_age > max_observation_age_hours:
+            data_freshness["freshness_status"] = "stale"
+            return {
+                "status": "unavailable",
+                "reason": "stale_observations",
+                "station_id": sid,
+                "station_name": st_meta.get("station_name"),
+                "origin_at_utc": origin_utc.isoformat(),
+                "origin_at_local": origin_utc.astimezone(TW).isoformat(),
+                "model_version": self.manifest.get("model_version"),
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "inference_contract_version": INFERENCE_INPUT_CONTRACT_VERSION,
+                "input_audit": input_audit,
+                "data_freshness": data_freshness,
+                "feature_availability": avail,
+                "limitations": [
+                    f"最新有效觀測（{latest_valid_local}）距預測起點已延遲 {obs_age} 小時，"
+                    f"超過允許上限 {max_observation_age_hours} 小時；已拒絕將過期資料冒充即時推論。"
+                ],
+                "forecasts": [],
+            }
+
+        if not avail["eligible_for_ml"]:
+            data_freshness["freshness_status"] = "sparse_history"
+            return {
+                "status": "unavailable",
+                "reason": "insufficient_recent_history",
+                "station_id": sid,
+                "station_name": st_meta.get("station_name"),
+                "origin_at_utc": origin_utc.isoformat(),
+                "origin_at_local": origin_utc.astimezone(TW).isoformat(),
+                "model_version": self.manifest.get("model_version"),
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "inference_contract_version": INFERENCE_INPUT_CONTRACT_VERSION,
+                "input_audit": input_audit,
+                "data_freshness": data_freshness,
+                "feature_availability": avail,
+                "limitations": [
+                    f"過去 24 小時僅有 {avail['valid_history_24h']} 筆有效觀測，"
+                    f"低於推論最低門檻 {min_valid_history_24h} 筆，已安全降級為不可用。"
+                ],
+                "forecasts": [],
+            }
+
+        limitations: list[str] = []
+        freshness_warning: str | None = None
+        if obs_age > 0:
+            data_freshness["freshness_status"] = "delayed_missing_lag_0h"
+            freshness_warning = (
+                f"預測起點缺少當小時觀測（lag_0h 缺失），本次推論係以延遲 {obs_age} 小時之最新有效觀測"
+                f"（{latest_valid_local}）為基準；缺少 lag_0h 情境之誤差尚未單獨實測，"
+                "error_reference 僅反映 Validation 整體基準。"
+            )
+            limitations.append(freshness_warning)
+        else:
+            data_freshness["freshness_status"] = "current"
 
         X_in = np.asarray([feat_vec], dtype=np.float64)
         forecasts: list[dict[str, Any]] = []
@@ -1246,6 +1505,9 @@ class PM25ForecastService:
                 "model_version": self.manifest.get("model_version"),
                 "dataset_version": st_meta.get("canonical_series_sha256"),
                 "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "latest_valid_observed_at_utc": latest_valid_utc,
+                "observation_age_hours": obs_age,
+                "freshness_warning": freshness_warning,
                 "error_reference": m_meta.get("validation_error_reference"),
             })
 
@@ -1259,7 +1521,11 @@ class PM25ForecastService:
             "origin_at_local": origin_utc.astimezone(TW).isoformat(),
             "model_version": self.manifest.get("model_version"),
             "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "inference_contract_version": INFERENCE_INPUT_CONTRACT_VERSION,
+            "input_audit": input_audit,
+            "data_freshness": data_freshness,
             "feature_availability": avail,
+            "limitations": limitations,
             "forecasts": forecasts,
         }
 
@@ -1398,10 +1664,16 @@ def main(argv: list[str] | None = None) -> int:
 
         origin_summary = summarize_data_origin(provenances)
 
-        # 非合成資料強制要求既有 W2 Frozen Split Manifest，禁止私自重切真實資料
-        if origin_summary["data_origin"] != "synthetic" and not args.split_manifest:
+        # 僅允許經實質偵測為合成 fixture（detected_synthetic=True 且 data_origin=="synthetic"）之測試資料免除 Frozen Split Manifest；
+        # 禁止對真實原始快照或一般本機非合成資料透過 --source-kind synthetic 繞過切分鎖。
+        all_verified_synthetic = bool(provenances) and all(
+            bool(p.get("detected_synthetic")) and p.get("data_origin") == "synthetic"
+            for p in provenances
+        )
+        if not all_verified_synthetic and not args.split_manifest:
             raise ValueError(
-                "非合成資料執行 W3 必須提供既有 W2 Frozen Split Manifest（--split-manifest），禁止對真實資料重新切分"
+                "非已核實之合成 fixture 資料執行 W3 必須提供既有 W2 Frozen Split Manifest（--split-manifest），"
+                "禁止透過 --source-kind synthetic 或未核實來源繞過凍結切分驗證"
             )
 
         # 先核對 Frozen Split Manifest（驗證全部來源 SHA256、站點集合、canonical series SHA、QC 與 UTC 邊界）

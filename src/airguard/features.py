@@ -133,14 +133,22 @@ def extract_origin_features(
             lag_values.append(math.nan)
             lag_missing_flags.append(1.0)
 
-    # 先收集過去 24 小時（含 t，共 24 個真實 UTC 時槽）以計算所有因果 trailing rolling 統計
+    # 先收集過去 24 小時（含 t，共 24 個真實 UTC 時槽）以計算所有因果 trailing rolling 統計與最新有效觀測時間
     max_window = max(ROLLING_WINDOWS_HOURS)
     recent_vals_by_offset: list[float | None] = []
+    latest_valid_offset_h: int | None = None
+    latest_valid_dt: datetime | None = None
     for offset_h in range(max_window):
         lookup_dt = origin_utc - timedelta(hours=offset_h)
         assert_no_future_leakage(lookup_dt, origin_utc)
         val, err = _record_value_status(series.get(lookup_dt), prefix="rolling")
-        recent_vals_by_offset.append(float(val) if (err is None and val is not None) else None)
+        if err is None and val is not None:
+            recent_vals_by_offset.append(float(val))
+            if latest_valid_offset_h is None:
+                latest_valid_offset_h = offset_h
+                latest_valid_dt = lookup_dt
+        else:
+            recent_vals_by_offset.append(None)
 
     rolling_features: list[float] = []
     valid_history_24h = 0
@@ -185,6 +193,11 @@ def extract_origin_features(
     availability = {
         "origin_at_utc": origin_utc.isoformat(),
         "origin_at_local": origin_local.isoformat(),
+        "latest_valid_observed_at_utc": latest_valid_dt.isoformat() if latest_valid_dt is not None else None,
+        "latest_valid_observed_at_local": (
+            latest_valid_dt.astimezone(TW).isoformat() if latest_valid_dt is not None else None
+        ),
+        "observation_age_hours": latest_valid_offset_h,
         "valid_history_24h": valid_history_24h,
         "min_valid_history_24h": min_valid_history_24h,
         "has_lag_0h": lag_missing_flags[0] == 0.0,

@@ -187,6 +187,7 @@ def _apply_source_kind_policy(
         raise ValueError(f"不支援的 source_kind：{source_kind}（允許 {ALLOWED_SOURCE_KINDS}）")
     updated = dict(provenance)
     updated["dataset_schema"] = "AQX_P_13"
+    updated["detected_synthetic"] = bool(detected_synthetic)
     updated["snapshot_integrity_verified"] = bool(is_integrity_verified_snapshot)
     updated["official_origin_independently_verified"] = False
 
@@ -199,7 +200,22 @@ def _apply_source_kind_policy(
         updated.setdefault("official_origin_evidence", "unverified_local_manifest_claim")
         return updated
 
-    if source_kind == "synthetic" or (source_kind == "auto" and detected_synthetic):
+    if source_kind == "synthetic":
+        if is_integrity_verified_snapshot and not detected_synthetic:
+            raise DataError(
+                "拒絕將非合成原始快照強制標記為 synthetic（禁止透過 --source-kind synthetic 繞過來源核對與 Frozen Split Manifest 驗證）"
+            )
+        updated["data_origin"] = "synthetic"
+        updated["source_id"] = "synthetic_aqx_p_13"
+        updated["source_url"] = None
+        updated["license_notes"] = None
+        updated["official_origin_evidence"] = "synthetic_test_data"
+        updated["authenticity_note"] = (
+            "Synthetic fixture/snapshot for offline testing only; NOT official MOENV observations."
+        )
+        return updated
+
+    if source_kind == "auto" and detected_synthetic:
         updated["data_origin"] = "synthetic"
         updated["source_id"] = "synthetic_aqx_p_13"
         updated["source_url"] = None

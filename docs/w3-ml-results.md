@@ -3,11 +3,11 @@
 **更新日期**：2026-12-01  
 **對應規格**：Issue #12、`docs/requirements.md`（FR-03／FR-12）、`docs/evaluation-plan.md`（Track A）、`DESIGN.md` 第 4 節、`docs/dependency-policy.md`  
 **實作程式**：[`src/airguard/features.py`](../src/airguard/features.py)（`w3.features.v1`）、[`src/airguard/ml.py`](../src/airguard/ml.py)（`w3.v1`、`w3.model_bundle.v1`）  
-**測試檔案**：[`tests/test_ml.py`](../tests/test_ml.py)（7 項 W3 測試，全專案共 39 項離線測試通過）
+**測試檔案**：[`tests/test_ml.py`](../tests/test_ml.py)（8 項 W3 測試，全專案共 40 項離線測試通過）
 
 > [!IMPORTANT]
 > **研究邊界與資料治理聲明**
-> 1. **嚴守 Test 密封原則**：W3 開發、特徵選擇與超參數調整**僅使用 Train 與 Validation**，全程物理隔離 `observed_at_utc > val_end_utc` 的所有資料；**未使用亦不得使用 W2 已揭露的 Test 指標挑模或調參**，且本報告**未執行任何 W3 Test 評分**（`test_split_unsealed = false`，`metrics_by_split.test.status = "sealed_not_evaluated"`）。若未來經專案負責人明確授權針對既有 W2 Test 區間執行最終對照，亦須標註為 **locked historical comparison**（因 W2 Test 數據已公開，非嚴格未見盲測集）。
+> 1. **嚴守 Test 密封原則**：W3 開發、特徵選擇與超參數調整**僅使用 Train 與 Validation**，**Test 未用於 W3 訓練、調參或評分；完整原始資料僅用於 Frozen Split Manifest 雜湊核對**（確認全序列 SHA256 與站點切分一致後，ML 管線隨即物理截斷至 `val_end_utc`）。**未使用亦不得使用 W2 已揭露的 Test 指標挑模或調參**，且本報告**未執行任何 W3 Test 評分**（`test_split_unsealed = false`，`metrics_by_split.test.status = "sealed_not_evaluated"`）。若未來經專案負責人明確授權針對既有 W2 Test 區間執行最終對照，亦須標註為 **locked historical comparison**（因 W2 Test 數據已公開，非嚴格未見盲測集）。
 > 2. **檔案完整性 ≠ 官方獨立加密驗證**：沿用 W2 語意，本機原始快照通過分頁與批次 SHA256 核對（`snapshot_integrity_verified = true`），但因環境部 API 未提供數位簽章，來源證據一律標記 `official_origin_independently_verified = false`、`official_origin_evidence = "self_recorded_moenv_capture_not_independently_verified"`。
 > 3. **重建歷史回測限制**：所有結果皆標記 `backtest_mode = "reconstructed_from_observed_at"`，因 `AQX_P_13` 未記錄歷史實際發布延遲時間戳。
 > 4. **預測標的與醫療界線**：預測標的為官方測站逐時原始 PM2.5（單位 `μg/m³`），不等於官方 AQI；高污染分層門檻 `35.5 μg/m³` 僅為**分析分層門檻，非醫療安全標準**；MAE 下降不代表已實證改善戶外活動健康結果。
@@ -29,7 +29,7 @@ W3 完全沿用 W2 版本化凍結切分設定（`manifest_version = "w2.split.v
 | QC 規則（與 W2 完全鎖定一致） | `on_duplicate = "dedup_identical"`、`max_valid_pm25_ug_m3 = 1000.0`（可調整啟發式門檻） |
 | Train 目標時間窗（70%） | `2024-03-10T16:00:00Z`～`2026-01-31T05:00:00Z`（`2024-03-11 00:00`～`2026-01-31 13:00`+08:00，`16,598 h`） |
 | Validation 目標時間窗（15%） | `2026-01-31T06:00:00Z`～`2026-06-28T09:00:00Z`（`2026-01-31 14:00`～`2026-06-28 17:00`+08:00，`3,556 h`） |
-| Test 目標時間窗（15%，**W3 嚴格密封未讀取**） | `2026-06-28T10:00:00Z`～`2026-11-23T15:00:00Z`（`3,558 h`，`sealed_not_evaluated`） |
+| Test 目標時間窗（15%，**W3 未用於訓練、調參或評分；完整原始資料僅用於 Frozen Manifest 雜湊核對**） | `2026-06-28T10:00:00Z`～`2026-11-23T15:00:00Z`（`3,558 h`，`sealed_not_evaluated`） |
 
 ---
 
@@ -200,14 +200,16 @@ py -m airguard.ml --input data/fixtures/aqx_p_13_ml_synthetic.json --rolling-fol
 py -m airguard.ml --input data/raw/aqx_p_13_site32 --split-manifest experiments/w2_frozen_split_manifest_site32.json --on-duplicate dedup_identical --rolling-folds 5 --seed 42 --n-jobs 4 --output-dir experiments/outputs/w3_site32 --save-models-dir models/w3_site32
 ```
 
-### 6.3 W4／W5 推論介面與模型封包規格（`w3.model_bundle.v1`）
+### 6.3 W4／W5 推論介面、輸入契約與模型封包規格（`w3.model_bundle.v1`／`w3.inference_input.v1`）
 
 - 儲存於 Git ignored 目錄（如 `models/w3_site32/`），包含 `bundle_manifest.json` 與各 `(station_id, horizon_h, model_name)` `.joblib` 檔案。
-- 載入介面：`PM25ForecastService.load("models/w3_site32")` 於反序列化前強制驗證 `artifact_schema_version`、`feature_schema_version`、42 維 `feature_names` 順序以及每個 `.joblib` 檔案的 SHA256（防竄改；僅限受信任內部產物）。
-- 推論介面：`service.predict(station_id="32", origin_at_utc=..., observations=...)`：
-  - 自動濾除所有 `observed_at_utc > origin_at_utc` 觀測（推論端物理防未來洩漏）。
-  - 回傳 `DESIGN.md` 第 3.1 節相容之 1／3／6h `Forecast` 結構（含 `pm25_ug_m3`、`unit`、`model_name`、`model_version`、`dataset_version`、`feature_schema_version` 與 `error_reference`）。
-  - 缺測站模型或近 24h 無有效觀測時回傳 `status = "unavailable"` 與明確 `reason`，絕不憑空生成數字。
+- **載入安全邊界**：`PM25ForecastService.load("models/w3_site32")` 於反序列化前強制驗證 `artifact_schema_version`、`feature_schema_version`、42 維 `feature_names` 順序以及每個 `.joblib` 檔案的 SHA256；**限內部受信任部署產物**，不可直接載入外部不可信來源之 `joblib`/`pickle`。
+- **推論輸入契約（`w3.inference_input.v1`）**：`service.predict(station_id="32", origin_at_utc=..., observations=...)` 透過 `validate_inference_observations()` 強制校驗：
+  - 僅保留 `observed_at_utc <= origin_at_utc`（自動忽略並於 `input_audit.future_observations_ignored` 記錄未來觀測）。
+  - 嚴格核對 `pollutant = "PM2.5"`、`unit ∈ μg/m³`、`averaging_window = "hourly"`（拒絕 `moving_avg_24h` 等移動平均窗）、合法 `quality_flag`（`ok`/`missing`/`invalid`）、有限非負且符合 QC 上限之數值（拒絕 `NaN`/`Inf`/字串/負數/超門檻/重複時間戳）；違反契約時不拋出未處理例外，改回傳 `status = "unavailable"`、明確 `reason` 與 `validation_errors`。
+  - **新鮮度與稀疏度保護**（門檻皆可依產品與發布 SLA 調整）：預設 `max_observation_age_hours = 2` 與 `min_valid_history_24h = 6`。無近期有效觀測回 `no_recent_valid_observations`、最新有效觀測超過 `max_observation_age_hours`（例如僅有 `t - 23h` 一筆觀測）回 `stale_observations`、近 24h 有效數低於 `min_valid_history_24h` 回 `insufficient_recent_history`，絕不將過期或極稀疏資料冒充即時 `ok` 預測。
+  - **缺 `lag_0h` 延遲揭露**：若當小時 `lag_0h` 缺失但最新有效觀測仍在 `max_observation_age_hours` 內且具足夠歷史，回傳 `data_freshness.freshness_status = "delayed_missing_lag_0h"`、明確 `latest_valid_observed_at_utc`／`observation_age_hours`，並於 `limitations` 與每筆預測的 `freshness_warning` 註明缺少 `lag_0h` 情境之誤差尚未單獨實測。
+  - 正常回傳 `DESIGN.md` 第 3.1 節相容之 1／3／6h `Forecast` 結構（含 `pm25_ug_m3`、`unit`、`model_name`、`model_version`、`dataset_version`、`feature_schema_version` 與 `error_reference`）。
   - 已於本機針對西屯 `32`（`origin = 2026-05-15T12:00+08:00`）完成端對端載入與 1／3／6h 推論驗證（`status = "ok"`）。
 
 ---
@@ -215,7 +217,7 @@ py -m airguard.ml --input data/raw/aqx_p_13_site32 --split-manifest experiments/
 ## 7. 已完成、尚未驗證與研究限制
 
 - **已完成（已驗證）**：
-  - 42 維嚴格因果 UTC 特徵工程（`src/airguard/features.py`）與 39 項離線單元／整合測試通過（涵蓋無未來洩漏、Train-only Imputer／Scaler、擴張折重擬合、Frozen Split Manifest 拒絕、模型封包 SHA256 防竄改與零分母保護）。
+  - 42 維嚴格因果 UTC 特徵工程（`src/airguard/features.py`）與 40 項離線單元／整合測試通過（涵蓋無未來洩漏、Train-only Imputer／Scaler、擴張折重擬合、非合成快照 `--source-kind synthetic` 繞過拒絕、Frozen Split Manifest 拒絕、推論輸入契約與新鮮度／稀疏度降級、模型封包 SHA256 防竄改與零分母保護）。
   - 鎖定 W1–W3 Python 依賴至單一 `requirements.lock.txt`，並驗證 Windows Python 3.14 與 CI Python 3.11／3.12 相容性。
   - 西屯站 `32` 與臺中 6 站真實快照 5 折 Validation 實測：三種 ML 模型在全部 6 站 × 1／3／6h（18/18 組）全五模型共同樣本均優於 Persistence（`Skill_MAE` `+3.35%`～`+14.79%`）與 24h Seasonal Naive。
 - **尚未驗證／刻意未執行**：
