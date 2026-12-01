@@ -1,6 +1,10 @@
-# AirGuard AI｜API Contract v0.1（設計契約，尚未部署）
+# AirGuard AI｜API Contract v0.2（W4 Python Library 契約已實作；HTTP Web API 尚未部署）
 
-**重要**：此處是前後端、Agent 與測試共用的**待實作契約**；目前僅 W1 資料解析 CLI 可運作，以下 Web API **不是已上線端點**。若變更需提交 PR，先改契約與測試再改程式。JSON Schema 參考 [query](schemas/query.schema.json)、[response](schemas/report.schema.json)。
+**重要**：此處為前後端、Agent 與測試共用的正式資料契約；目前已完成 W1 資料解析 CLI、W2／W3 模型推論服務與 **W4 Python Agent／Domain Rules Library（`src/airguard/agent/`）**，以下 `/api/v1/*` HTTP 端點預計於 W5 實作，**目前仍非已上線 Web API**。若變更契約需於同一 PR 同步更新 `docs/schemas/` 與測試。JSON Schema 參考 [query](schemas/query.schema.json)、[response](schemas/report.schema.json)。
+
+## 契約變更記錄
+- **v0.2（2026-12-01，W4）**：於 `report.schema.json` 擴充選填結構化欄位 `planner_mode`、`official_guidance`、`exposure_estimate`、`clarification_prompts`、`tool_trace`、`verification`，並擴充 `official_aqi`／`forecasts`／`sources` 之版本、新鮮度與誤差欄位；原有必填欄位與既有 `agent-query-response.json` 維持 100% 向後相容。
+- **v0.1（2026-11-24）**：初版規劃契約。
 
 ## 基本規則
 - Base URL：本機規劃 `/api/v1`（不宣稱存在）；採 JSON UTF-8，時間一律含時區的 RFC 3339／ISO 8601，顯示預設 `Asia/Taipei`，儲存 UTC。

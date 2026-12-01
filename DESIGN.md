@@ -1,7 +1,7 @@
 # AirGuard AI｜系統設計文件（可實作版 v3）
 
 **課程**：物聯網數據分析與應用（AIoT-DA）｜**第二組（三人團體）｜組長：林宏陽 7115056179；組員：蔡明憲 7115056013、許鈵昆 8114056002**｜**版本**：2026-11-24 v3  
-**定位**：依現存官方公開資料可合理實作並進行驗收的系統設計。**目前已完成 W1 資料工程、W2 Baseline（Persistence／Seasonal Naive）實作與本機臺中 6 站回測，以及 W3 ML 模型（Ridge／Random Forest／XGBoost）之無洩漏特徵、5 折擴張重擬合 Validation 實測與模型推論介面（W3 Test 預設密封，待專案負責人授權）；W4 Agent、W5 Web 與 P1 SHAP 尚未實作。**
+**定位**：依現存官方公開資料可合理實作並進行驗收的系統設計。**目前已完成 W1 資料工程、W2 Baseline（Persistence／Seasonal Naive）回測、W3 ML 模型（Ridge／Random Forest／XGBoost）Validation 五折前向實測與推論介面（W3 Test 維持密封），以及 W4 Domain Agent、環境部官方 AQI 規則（`moenv-aqi-rules-2025.1`）、8 項白名單工具與 Track B 30 題合成驗收（Rule-only 與 Mock LLM 各 30/30，真實外部 LLM 標記 `not_run`）；W5 FastAPI／Next.js Web UI 與 P1 SHAP 尚未實作。**
 
 ## 1. 研究問題與範圍
 

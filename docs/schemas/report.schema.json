@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/sam052003/AirGuard-AI/blob/main/docs/schemas/report.schema.json",
-  "title": "AirGuard v0.1 Agent Response (planned)",
+  "title": "AirGuard v0.2 Agent Response (W4 library contract; HTTP API not yet deployed)",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -12,6 +12,13 @@
         "needs_input",
         "unavailable",
         "out_of_horizon"
+      ]
+    },
+    "planner_mode": {
+      "enum": [
+        "rule_only",
+        "mock_llm",
+        "llm_tool_calling"
       ]
     },
     "interpreted_request": {
@@ -26,7 +33,31 @@
         "station_id": {
           "type": "string"
         },
+        "station_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "official_aqi": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "aqi_level": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "aqi_category": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observed_pm25_ug_m3": {
           "type": [
             "number",
             "null"
@@ -39,8 +70,31 @@
           ],
           "format": "date-time"
         },
+        "retrieved_at_utc": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "freshness_status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "is_cached": {
+          "type": "boolean"
+        },
         "source_id": {
           "const": "AQX_P_432"
+        },
+        "source_url": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uri"
         }
       },
       "required": [
@@ -50,6 +104,54 @@
         "source_id"
       ]
     },
+    "official_guidance": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "rule_version": {
+          "type": "string"
+        },
+        "effective_date": {
+          "type": "string"
+        },
+        "aqi_level": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "aqi_category": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "population_group": {
+          "type": "string"
+        },
+        "guidance_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "health_impact": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_url": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
     "forecasts": {
       "type": "array",
       "items": {
@@ -57,6 +159,12 @@
         "properties": {
           "station_id": {
             "type": "string"
+          },
+          "station_name": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "horizon_hours": {
             "enum": [
@@ -69,8 +177,26 @@
             "type": "number",
             "minimum": 0
           },
+          "unit": {
+            "type": "string"
+          },
+          "model_name": {
+            "type": "string"
+          },
           "model_version": {
             "type": "string"
+          },
+          "dataset_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "feature_schema_version": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "origin_at": {
             "type": "string",
@@ -79,6 +205,24 @@
           "target_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "error_reference": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "observation_age_hours": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "freshness_warning": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -97,11 +241,23 @@
         "type": "object"
       }
     },
+    "exposure_estimate": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "recommendation": {
       "type": [
         "string",
         "null"
       ]
+    },
+    "clarification_prompts": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     },
     "sources": {
       "type": "array",
@@ -118,6 +274,31 @@
           "retrieved_at_utc": {
             "type": "string",
             "format": "date-time"
+          },
+          "published_at_utc": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "rule_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effective_date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -132,6 +313,15 @@
       "items": {
         "type": "string"
       }
+    },
+    "tool_trace": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "verification": {
+      "type": "object"
     },
     "generated_at": {
       "type": "string",

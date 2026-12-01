@@ -20,4 +20,7 @@
     py -m airguard.ml --input data/fixtures/aqx_p_13_ml_synthetic.json --rolling-folds 2 --fast-grid --source-kind synthetic
     ```
   - 完整實測數據、5 折擴張重擬合結果、高污染與尖峰失敗案例及限制詳見 [docs/w3-ml-results.md](../docs/w3-ml-results.md)。
-- **W4 Agent 30 題與 W5 Web 實驗**：尚未實作與執行，規格見 [docs/evaluation-plan.md](../docs/evaluation-plan.md)。
+- **W4 Agent Track B 30 題（2026-12-01 已完成 Rule-only 與 Mock LLM 離線合成驗收；外部真實 LLM 標記 `not_run`）**：
+  - 執行指令：`py -m airguard.agent --eval-track-b --output experiments/outputs/w4_track_b_report.json`
+  - 規格與合成 fixtures：`docs/agent-acceptance-cases.json`＋`data/fixtures/agent/track_b_30_cases_fixtures.json`（`track-b-fixtures-v1.0`）；完整逐題結果與指標見 [docs/w4-agent-results.md](../docs/w4-agent-results.md)。
+- **W5 Web UI／FastAPI 與 P1 SHAP**：尚未實作，規格見 [docs/evaluation-plan.md](../docs/evaluation-plan.md)。
