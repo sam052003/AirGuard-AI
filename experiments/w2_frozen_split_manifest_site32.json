@@ -1,0 +1,55 @@
+{
+  "manifest_version": "w2.split.v2",
+  "backtest_mode": "reconstructed_from_observed_at",
+  "data_origin": "local_snapshot_integrity_verified",
+  "snapshot_integrity_verified": true,
+  "official_origin_independently_verified": false,
+  "official_origin_evidence": "self_recorded_moenv_capture_not_independently_verified",
+  "all_source_sha256s": [
+    "68e8247f2f3745bedbf30eb46e17755056dee23c08de77e9e0df50612de4c213"
+  ],
+  "station_ids": [
+    "32"
+  ],
+  "split_config": {
+    "split_by": "target_observed_at_utc",
+    "train_ratio": 0.7,
+    "val_ratio": 0.15,
+    "test_ratio": 0.15,
+    "rolling_origin_folds": 5
+  },
+  "qc_options": {
+    "on_duplicate": "dedup_identical",
+    "max_valid_pm25_ug_m3": 1000.0
+  },
+  "stations": {
+    "32": {
+      "station_id": "32",
+      "station_name": "西屯",
+      "source_sha256s": [
+        "68e8247f2f3745bedbf30eb46e17755056dee23c08de77e9e0df50612de4c213"
+      ],
+      "canonical_series_sha256": "0744893b77c941a3bfa93580c277e4a1410801ff04b57c85a1389bfd393ad516",
+      "first_observed_at_utc": "2024-03-10T16:00:00+00:00",
+      "last_observed_at_utc": "2026-11-23T15:00:00+00:00",
+      "total_timeline_hours": 23712,
+      "splits": {
+        "train": {
+          "start_utc": "2024-03-10T16:00:00+00:00",
+          "end_utc": "2026-01-31T05:00:00+00:00",
+          "timeline_hours": 16598
+        },
+        "validation": {
+          "start_utc": "2026-01-31T06:00:00+00:00",
+          "end_utc": "2026-06-28T09:00:00+00:00",
+          "timeline_hours": 3556
+        },
+        "test": {
+          "start_utc": "2026-06-28T10:00:00+00:00",
+          "end_utc": "2026-11-23T15:00:00+00:00",
+          "timeline_hours": 3558
+        }
+      }
+    }
+  }
+}

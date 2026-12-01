@@ -30,11 +30,12 @@ UTC = timezone.utc
 BASE_URL = "https://data.moenv.gov.tw/api/v2"
 DATASET_DETAIL_URL = "https://data.moenv.gov.tw/dataset/detail"
 ALLOWED_DATASETS = frozenset({"AQX_P_432", "AQX_P_488", "AQX_P_13", "AQX_P_07"})
+ALLOWED_DATA_ORIGINS = frozenset({"local_snapshot_integrity_verified", "local_unverified", "synthetic", "official_live_api"})
 MISSING_TOKENS = frozenset({"", "-", "--", "NA", "N/A", "NULL", "ND", "X", "*", "－"})
 ALLOWED_DUPLICATE_POLICIES = frozenset({"error", "dedup_identical", "flag_conflict"})
 VALID_PM25_UNITS = frozenset({"μg/m3", "μg/m³", "ug/m3", "ug/m³", "μg/m^3", "ug/m^3", "µg/m3", "µg/m³"})
-# 依據環境部 AQI 計算濃度分段表，PM2.5 最高等級（AQI 500）上限為 500.4 μg/m³，
-# 自動監測儀器量測物理上限通常為 1000 μg/m³；預設將 >1000 μg/m³ 視為儀器或傳輸異常（可透過參數調整或停用）。
+# 預設將 >1000 μg/m³ 視為可調整的 QC 啟發式異常門檻（configurable QC heuristic；可透過 --max-pm25 調整或以 None 停用）。
+# 註：環境部 AQI 計算分段表上限為 500.4 μg/m³（對應 AQI 500），此為 AQI 分級標準，不代表特定監測儀器之硬體物理上限。
 MAX_VALID_PM25_UG_M3 = 1000.0
 DEFAULT_DOTENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 STATION_ID_PATTERN = re.compile(r"^[0-9]{1,6}$")
@@ -121,6 +122,54 @@ def resolve_api_key(
             return file_key
 
     raise ValueError(missing_msg)
+
+
+def validate_max_valid_pm25(value: float | None) -> float | None:
+    """驗證 PM2.5 QC 啟發式上限門檻：必須為有限正數或 None，嚴格拒絕 NaN、Infinity、布林與 <= 0。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("max_valid_pm25_ug_m3 必須為有限正數或 None（不可為布林值）")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_valid_pm25_ug_m3 格式無效；必須為有限正數或 None") from exc
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise ValueError("max_valid_pm25_ug_m3 必須為有限正數或 None（不可為 NaN、Infinity 或 <= 0）")
+    return numeric
+
+
+def is_synthetic_payload(
+    *,
+    path: Path | None = None,
+    payload: Any = None,
+    manifest: Mapping[str, Any] | None = None,
+) -> bool:
+    """判斷輸入是否為離線合成測試資料（避免將 synthetic fixture 誤標為官方實測）。"""
+    if manifest is not None:
+        if str(manifest.get("data_origin") or "").strip().lower() == "synthetic":
+            return True
+        if manifest.get("is_synthetic") is True:
+            return True
+    if path is not None:
+        parts_lower = [p.lower() for p in path.parts]
+        if "fixtures" in parts_lower or "synthetic" in path.name.lower():
+            return True
+    if isinstance(payload, dict):
+        meta = str(payload.get("metadata") or "")
+        if "合成" in meta or "synthetic" in meta.lower():
+            return True
+    records: list[Any] = []
+    if isinstance(payload, list):
+        records = payload[:20]
+    elif isinstance(payload, dict) and isinstance(payload.get("records"), list):
+        records = payload["records"][:20]
+    for item in records:
+        if isinstance(item, Mapping):
+            name = str(item.get("SiteName") or item.get("sitename") or item.get("station_name") or "")
+            if "合成" in name or "synthetic" in name.lower():
+                return True
+    return False
 
 
 def validate_station_id(station_id: str) -> str:
@@ -244,7 +293,7 @@ def parse_stations(
 ) -> list[dict[str, Any]]:
     """解析 AQX_P_07 官方測站基本資料，支援縣市過濾（自動正規化台／臺）。"""
     fetched_at = fetched_at or datetime.now(UTC)
-    if fetched_at.tzinfo is None:
+    if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
         raise DataError("fetched_at 必須含時區")
     target_county = _normalize_county(county) if county else None
     output: list[dict[str, Any]] = []
@@ -305,8 +354,9 @@ def parse_aqi(
 ) -> list[dict[str, Any]]:
     """讀取 AQX_P_432；發布時間缺失會明示 unknown，不捏造為即時。"""
     fetched_at = fetched_at or datetime.now(UTC)
-    if fetched_at.tzinfo is None:
+    if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
         raise DataError("fetched_at 必須含時區")
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
     target_county = _normalize_county(county) if county else None
     target_station = validate_station_id(station_id) if station_id else None
     output: list[dict[str, Any]] = []
@@ -320,7 +370,7 @@ def parse_aqi(
         if target_county and _normalize_county(row.get("county")) != target_county:
             continue
         aqi, status = _number(row.get("aqi"))
-        pm25, pm_status = _number(row.get("pm2.5"), max_value=max_valid_pm25_ug_m3)
+        pm25, pm_status = _number(row.get("pm2.5"), max_value=max_pm25)
         timestamp = row.get("publishtime")
         published_at = None
         if timestamp is not None and str(timestamp).strip():
@@ -347,8 +397,9 @@ def parse_historical_aqi(
 ) -> list[dict[str, Any]]:
     """解析 AQX_P_488 歷史 AQI；嚴格區分官方 AQI、當小時 PM2.5 與移動平均 PM2.5_AVG。"""
     fetched_at = fetched_at or datetime.now(UTC)
-    if fetched_at.tzinfo is None:
+    if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
         raise DataError("fetched_at 必須含時區")
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
     target_county = _normalize_county(county) if county else None
     target_station = validate_station_id(station_id) if station_id else None
     output: list[dict[str, Any]] = []
@@ -365,8 +416,8 @@ def parse_historical_aqi(
         raw_time = row.get("datacreationdate") or row.get("publishtime")
         observed_at = _timestamp(raw_time).isoformat()
         aqi, aqi_status = _number(row.get("aqi"))
-        pm25, pm25_status = _number(row.get("pm2.5"), max_value=max_valid_pm25_ug_m3)
-        pm25_avg, pm25_avg_status = _number(row.get("pm2.5_avg"), max_value=max_valid_pm25_ug_m3)
+        pm25, pm25_status = _number(row.get("pm2.5"), max_value=max_pm25)
+        pm25_avg, pm25_avg_status = _number(row.get("pm2.5_avg"), max_value=max_pm25)
         wind_speed, _ = _number(row.get("windspeed") if row.get("windspeed") is not None else row.get("wind_speed"))
         wind_direc, _ = _number(row.get("winddirec") if row.get("winddirec") is not None else row.get("wind_direc"))
 
@@ -408,8 +459,7 @@ def parse_hourly_pm25(
     """
     if on_duplicate not in ALLOWED_DUPLICATE_POLICIES:
         raise ValueError(f"不支援的重複資料處理策略：{on_duplicate}")
-    if max_valid_pm25_ug_m3 is not None and max_valid_pm25_ug_m3 <= 0:
-        raise ValueError("max_valid_pm25_ug_m3 必須大於零或為 None")
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
     target_station = validate_station_id(station_id) if station_id else None
     slots_by_key: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -430,7 +480,7 @@ def parse_hourly_pm25(
         day = _timestamp(row.get("monitordate"), allow_date=True).astimezone(TW).date()
         for hour in range(24):
             raw = row.get(f"monitorvalue{hour:02d}")
-            value, status = _number(raw, max_value=max_valid_pm25_ug_m3)
+            value, status = _number(raw, max_value=max_pm25)
             local_dt = datetime(day.year, day.month, day.day, hour, tzinfo=TW)
             obs_utc = local_dt.astimezone(UTC).isoformat()
             key = (sid, obs_utc)
@@ -525,9 +575,12 @@ def station_month_quality_report(
     """計算每站 × 每月（以 Asia/Taipei 日曆月對齊）的資料完整率、最大連續缺失與 1/3/6h 有效預測樣本對數。
 
     明確區分：
-    - is_calendar_month_trainable：整月日曆完整率（valid_hours / expected_hours）>= min_trainable_coverage 且有效時數達標。
+    - is_full_calendar_span：觀測視窗涵蓋該日曆月完整首尾（月初 00:00 至月底 23:00）。
+    - is_calendar_coverage_trainable：整月日曆完整率（valid_hours / expected_hours）>= min_trainable_coverage 且有效時數達標（不含首尾完整要求）。
+    - is_full_calendar_month_trainable（同 is_calendar_month_trainable）：同時滿足 is_full_calendar_span 且 is_calendar_coverage_trainable。
     - is_window_trainable（同 is_trainable）：已觀測片段視窗內完整率（valid_hours / window_expected_hours）>= min_trainable_coverage 且有效時數達標。
     """
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
     by_station: dict[str, dict[datetime, dict[str, Any]]] = defaultdict(dict)
     by_station_month: dict[tuple[str, str], list[tuple[datetime, dict[str, Any]]]] = defaultdict(list)
     station_names: dict[str, str | None] = {}
@@ -579,12 +632,15 @@ def station_month_quality_report(
             and window_cov is not None
             and window_cov >= min_trainable_coverage
         )
-        is_calendar_month_trainable = bool(
+        is_calendar_coverage_trainable = bool(
             ok_count >= min_trainable_hours
             and calendar_cov is not None
             and calendar_cov >= min_trainable_coverage
         )
         is_full_calendar_span = bool(window_expected == calendar_expected)
+        is_full_calendar_month_trainable = bool(
+            is_full_calendar_span and is_calendar_coverage_trainable
+        )
 
         monthly_reports.append({
             "station_id": sid,
@@ -610,7 +666,9 @@ def station_month_quality_report(
             "max_consecutive_missing_hours": max_consecutive_missing,
             "horizon_valid_pairs": horizon_pairs,
             "is_full_calendar_span": is_full_calendar_span,
-            "is_calendar_month_trainable": is_calendar_month_trainable,
+            "is_calendar_coverage_trainable": is_calendar_coverage_trainable,
+            "is_full_calendar_month_trainable": is_full_calendar_month_trainable,
+            "is_calendar_month_trainable": is_full_calendar_month_trainable,
             "is_window_trainable": is_window_trainable,
             "is_trainable": is_window_trainable,
             "backtest_availability_note": "reconstructed_from_observed_at",
@@ -639,14 +697,17 @@ def station_month_quality_report(
                 and slot_map[dt_utc + delta].get("value_ug_m3") is not None
             )
         station_months_for_sid = [m for m in monthly_reports if m["station_id"] == sid]
-        full_cal_trainable = sum(1 for m in station_months_for_sid if m["is_calendar_month_trainable"])
+        full_cal_trainable = sum(1 for m in station_months_for_sid if m["is_full_calendar_month_trainable"])
+        cal_cov_trainable = sum(1 for m in station_months_for_sid if m["is_calendar_coverage_trainable"])
         window_trainable = sum(1 for m in station_months_for_sid if m["is_window_trainable"])
         station_summaries.append({
             "station_id": sid,
             "station_name": station_names.get(sid),
             "months_covered": len(station_months_for_sid),
             "full_calendar_months_trainable": full_cal_trainable,
-            "partial_window_only_trainable_months": window_trainable - full_cal_trainable,
+            "calendar_coverage_trainable_months": cal_cov_trainable,
+            "partial_span_calendar_coverage_trainable_months": cal_cov_trainable - full_cal_trainable,
+            "partial_window_only_trainable_months": window_trainable - cal_cov_trainable,
             "trainable_months": window_trainable,
             "window_expected_hours": window_expected,
             "actual_slots": actual_slots,
@@ -671,17 +732,20 @@ def station_month_quality_report(
         "backtest_mode": "reconstructed_from_observed_at",
         "qc_thresholds": {
             "min_valid_pm25_ug_m3": 0.0,
-            "max_valid_pm25_ug_m3": max_valid_pm25_ug_m3,
+            "max_valid_pm25_ug_m3": max_pm25,
+            "threshold_type": "configurable_qc_heuristic",
             "max_pm25_reference": (
-                "MOENV AQI PM2.5 breakpoint table upper bound is 500.4 ug/m3 (AQI 500); "
-                "1000.0 ug/m3 is the default hourly instrument anomaly threshold (configurable via --max-pm25)."
+                "1000.0 ug/m3 is a configurable QC heuristic threshold (adjustable via --max-pm25 or disabled with None); "
+                "the MOENV AQI breakpoint upper bound (500.4 ug/m3 for AQI 500) is an AQI scale reference, "
+                "not a proven hardware physical upper limit."
             ),
         },
         "trainable_criteria": {
             "min_trainable_coverage": min_trainable_coverage,
             "min_trainable_hours": min_trainable_hours,
             "window_trainable_definition": "valid_hours >= min_trainable_hours and (valid_hours / window_expected_hours) >= min_trainable_coverage",
-            "calendar_month_trainable_definition": "valid_hours >= min_trainable_hours and (valid_hours / expected_hours) >= min_trainable_coverage",
+            "calendar_coverage_trainable_definition": "valid_hours >= min_trainable_hours and (valid_hours / expected_hours) >= min_trainable_coverage",
+            "full_calendar_month_trainable_definition": "is_full_calendar_span and valid_hours >= min_trainable_hours and (valid_hours / expected_hours) >= min_trainable_coverage",
         },
         "duplicate_summary": {
             "duplicate_slots_detected": len(dup_entries),
@@ -703,13 +767,22 @@ def build_moenv_filters(*, station_id: str | None = None, item_eng_name: str | N
     return "|".join(clauses) if clauses else None
 
 
-def load_raw_snapshot(snapshot_path: Path) -> dict[str, Any]:
-    """從 --raw-dir 儲存的本機快照目錄（或 manifest.json）載入各頁原始 bytes 並驗證 SHA256。"""
+def load_raw_snapshot(snapshot_path: Path, *, expected_dataset: str | None = None) -> dict[str, Any]:
+    """從 --raw-dir 儲存的本機快照目錄（或 manifest.json）載入各頁原始 bytes 並驗證 source_id 與 SHA256。"""
     manifest_file = snapshot_path / "manifest.json" if snapshot_path.is_dir() else snapshot_path
     if not manifest_file.is_file():
         raise DataError(f"找不到原始快照 manifest：{manifest_file}")
     base_dir = manifest_file.parent
     manifest = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
+    manifest_source = str(manifest.get("source_id") or "").strip().upper()
+    if manifest_source not in ALLOWED_DATASETS:
+        raise DataError(f"原始快照 manifest 缺少合法的 source_id：{manifest_source or '(empty)'}")
+    if expected_dataset is not None:
+        expected_upper = str(expected_dataset).strip().upper()
+        if manifest_source != expected_upper:
+            raise DataError(
+                f"原始快照資料集不符：預期 {expected_upper}，但快照 manifest 的 source_id 為 {manifest_source}"
+            )
     pages = manifest.get("pages")
     if not isinstance(pages, list) or not pages:
         raise DataError("原始快照 manifest 缺少有效的 pages 清單")
@@ -744,16 +817,66 @@ def load_raw_snapshot(snapshot_path: Path) -> dict[str, Any]:
             f"原始快照批次 SHA256 不符（預期 {expected_batch_sha}，實得 {computed_batch_sha}）"
         )
 
+    synthetic_detected = is_synthetic_payload(
+        path=manifest_file, payload=combined_records, manifest=manifest
+    )
+    capture_meta = manifest.get("capture_metadata") if isinstance(manifest.get("capture_metadata"), Mapping) else {}
+    has_moenv_client_capture = (
+        capture_meta.get("tool") == "airguard.MOENVClient"
+        and capture_meta.get("endpoint_host") == "data.moenv.gov.tw"
+    ) or (
+        # 相容 W1 已保存之 MOENVClient 原始快照格式（具完整授權說明、官方 detail URL 與擷取參數）
+        str(manifest.get("source_url") or "") == f"{DATASET_DETAIL_URL}/{manifest_source}"
+        and bool(manifest.get("license_notes"))
+        and isinstance(manifest.get("query_params_without_api_key"), Mapping)
+        and "pages_fetched" in manifest.get("query_params_without_api_key", {})
+    )
+
+    if synthetic_detected:
+        data_origin = "synthetic"
+        official_origin_evidence = "synthetic_test_data"
+        source_url = None
+        source_id = f"synthetic_{manifest_source.lower()}"
+        authenticity_note = (
+            "Local snapshot SHA256 integrity verified, but payload is synthetic test data; "
+            "NOT official MOENV observations."
+        )
+    elif has_moenv_client_capture:
+        data_origin = "local_snapshot_integrity_verified"
+        official_origin_evidence = "self_recorded_moenv_capture_not_independently_verified"
+        source_url = manifest.get("source_url")
+        source_id = manifest_source
+        authenticity_note = (
+            "Snapshot page bytes match local manifest SHA256 (snapshot_integrity_verified=true). "
+            "Capture metadata indicates local MOENVClient fetch, but MOENV provides no official "
+            "cryptographic signature; official origin is self-recorded and NOT independently verified."
+        )
+    else:
+        data_origin = "local_snapshot_integrity_verified"
+        official_origin_evidence = "unverified_local_manifest_claim"
+        source_url = None
+        source_id = f"local_snapshot_{manifest_source.lower()}"
+        authenticity_note = (
+            "Snapshot page bytes match local manifest SHA256 (snapshot_integrity_verified=true), "
+            "but manifest lacks verifiable MOENVClient capture metadata; official origin is NOT verified."
+        )
+
     provenance = {
-        "source_id": manifest.get("source_id"),
-        "source_url": manifest.get("source_url"),
+        "dataset_schema": manifest_source,
+        "source_id": source_id,
+        "source_url": source_url,
+        "data_origin": data_origin,
+        "snapshot_integrity_verified": True,
+        "official_origin_independently_verified": False,
+        "official_origin_evidence": official_origin_evidence,
+        "authenticity_note": authenticity_note,
         "query_params_without_api_key": manifest.get("query_params_without_api_key"),
         "retrieved_at_utc": manifest.get("retrieved_at_utc"),
         "sha256": computed_batch_sha,
         "page_sha256s": page_sha256s,
         "record_count": len(combined_records),
         "station_id": manifest.get("station_id"),
-        "license_notes": manifest.get("license_notes", LICENSE_NOTES),
+        "license_notes": None if synthetic_detected else manifest.get("license_notes", LICENSE_NOTES),
         "schema_version": manifest.get("schema_version", SCHEMA_VERSION),
         "replayed_from_snapshot": str(manifest_file),
     }
@@ -954,10 +1077,16 @@ class MOENVClient:
             manifest_path = target_raw_dir / "manifest.json"
             manifest_payload = {
                 **provenance,
+                "capture_metadata": {
+                    "tool": "airguard.MOENVClient",
+                    "endpoint_host": "data.moenv.gov.tw",
+                    "transport": "https",
+                    "signed_by_moenv": False,
+                },
                 "pages": manifest_pages,
             }
             manifest_path.write_text(
-                json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
+                json.dumps(manifest_payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
                 encoding="utf-8",
             )
             provenance["raw_snapshot_manifest"] = str(manifest_path)
