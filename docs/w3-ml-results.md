@@ -207,8 +207,8 @@ py -m airguard.ml --input data/raw/aqx_p_13_site32 --split-manifest experiments/
 - **推論輸入契約（`w3.inference_input.v1`）**：`service.predict(station_id="32", origin_at_utc=..., observations=...)` 透過 `validate_inference_observations()` 強制校驗：
   - 僅保留 `observed_at_utc <= origin_at_utc`（自動忽略並於 `input_audit.future_observations_ignored` 記錄未來觀測）。
   - 嚴格核對 `pollutant = "PM2.5"`、`unit ∈ μg/m³`、`averaging_window = "hourly"`（拒絕 `moving_avg_24h` 等移動平均窗）、合法 `quality_flag`（`ok`/`missing`/`invalid`）、有限非負且符合 QC 上限之數值（拒絕 `NaN`/`Inf`/字串/負數/超門檻/重複時間戳）；違反契約時不拋出未處理例外，改回傳 `status = "unavailable"`、明確 `reason` 與 `validation_errors`。
-  - **新鮮度與稀疏度保護**（門檻皆可依產品與發布 SLA 調整）：預設 `max_observation_age_hours = 2` 與 `min_valid_history_24h = 6`。無近期有效觀測回 `no_recent_valid_observations`、最新有效觀測超過 `max_observation_age_hours`（例如僅有 `t - 23h` 一筆觀測）回 `stale_observations`、近 24h 有效數低於 `min_valid_history_24h` 回 `insufficient_recent_history`，絕不將過期或極稀疏資料冒充即時 `ok` 預測。
-  - **缺 `lag_0h` 延遲揭露**：若當小時 `lag_0h` 缺失但最新有效觀測仍在 `max_observation_age_hours` 內且具足夠歷史，回傳 `data_freshness.freshness_status = "delayed_missing_lag_0h"`、明確 `latest_valid_observed_at_utc`／`observation_age_hours`，並於 `limitations` 與每筆預測的 `freshness_warning` 註明缺少 `lag_0h` 情境之誤差尚未單獨實測。
+  - **新鮮度與稀疏度保護**（門檻皆強制驗證為有限整數且可依產品與發布 SLA 調整）：預設 `max_observation_age_hours = 2`（整數 `0..24`）與 `min_valid_history_24h = 6`（整數 `1..24`）。無近期有效觀測回 `no_recent_valid_observations`、最新有效觀測超過 `max_observation_age_hours`（例如僅有 `t - 23h` 一筆觀測）回 `stale_observations`、近 24h 有效數低於 `min_valid_history_24h` 回 `insufficient_recent_history`，絕不將過期或極稀疏資料冒充即時 `ok` 預測。
+  - **缺 `lag_0h` 延遲揭露與 Validation 門檻差異說明**：若當小時 `lag_0h` 缺失但最新有效觀測仍在 `max_observation_age_hours` 內且具足夠歷史，回傳 `data_freshness.freshness_status = "delayed_missing_lag_0h"`、明確 `latest_valid_observed_at_utc`／`observation_age_hours`，並於 `limitations` 與每筆預測的 `freshness_warning` 註明缺少 `lag_0h` 情境之誤差尚未單獨實測。請注意：W3 歷史 Validation 回測採 `min_valid_history_24h = 1`（且未施加 `max_observation_age_hours` 裁切）以對齊 W2 完整歷史覆蓋率，與線上推論預設（`max_observation_age_hours = 2`, `min_valid_history_24h = 6`）存在門檻差異；W4 正式整合前將補充相同推論門檻下的條件式 MAE 與覆蓋率評估。
   - 正常回傳 `DESIGN.md` 第 3.1 節相容之 1／3／6h `Forecast` 結構（含 `pm25_ug_m3`、`unit`、`model_name`、`model_version`、`dataset_version`、`feature_schema_version` 與 `error_reference`）。
   - 已於本機針對西屯 `32`（`origin = 2026-05-15T12:00+08:00`）完成端對端載入與 1／3／6h 推論驗證（`status = "ok"`）。
 
@@ -226,4 +226,4 @@ py -m airguard.ml --input data/raw/aqx_p_13_site32 --split-manifest experiments/
 - **研究限制**：
   1. 目前僅使用單站歷史 PM2.5 與時間週期特徵，未整合風速／風向、大氣邊界層高度或上游測站空間特徵，因此無法預警突發局部尖峰（如 `2026-04-21`），且在 6h 偏高濃度時段（`≥ 35.5 μg/m³`）表現劣於 Persistence。
   2. Validation 超參數選擇於相同 5 折資料上進行，已誠實揭露 post-selection 樂觀偏誤風險。
-  3. 歷史資料無真實 API 發布延遲時間戳（`backtest_mode = "reconstructed_from_observed_at"`），實務線上即時推論仍須處理測站最新一小時尚未發布之延遲情境（本特徵管線雖容許 `lag_0h` 缺失以近 24h 觀測運作，但缺 `lag_0h` 時誤差表現尚未單獨實測）。
+  3. 歷史資料無真實 API 發布延遲時間戳（`backtest_mode = "reconstructed_from_observed_at"`），且 W3 Validation 評估採 `min_valid_history_24h = 1` 與線上 `PM25ForecastService` 預設門檻（`max_observation_age_hours = 2`, `min_valid_history_24h = 6`）不同；`error_reference` 反映整體 Validation 基準，不可直接解讀為缺 `lag_0h` 或嚴格新鮮度過濾後之已實測誤差（列為 W4 前置驗證事項）。

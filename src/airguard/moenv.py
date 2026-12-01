@@ -139,6 +139,25 @@ def validate_max_valid_pm25(value: float | None) -> float | None:
     return numeric
 
 
+def has_synthetic_payload_content(payload: Any) -> bool:
+    """僅依資料本體（metadata 或前 20 筆 SiteName）判斷是否含合成測試標記，不依賴可任意命名的路徑或 manifest 自述。"""
+    if isinstance(payload, dict):
+        meta = str(payload.get("metadata") or "")
+        if "合成" in meta or "synthetic" in meta.lower():
+            return True
+    records: list[Any] = []
+    if isinstance(payload, list):
+        records = payload[:20]
+    elif isinstance(payload, dict) and isinstance(payload.get("records"), list):
+        records = payload["records"][:20]
+    for item in records:
+        if isinstance(item, Mapping):
+            name = str(item.get("SiteName") or item.get("sitename") or item.get("station_name") or "")
+            if "合成" in name or "synthetic" in name.lower():
+                return True
+    return False
+
+
 def is_synthetic_payload(
     *,
     path: Path | None = None,
@@ -155,21 +174,7 @@ def is_synthetic_payload(
         parts_lower = [p.lower() for p in path.parts]
         if "fixtures" in parts_lower or "synthetic" in path.name.lower():
             return True
-    if isinstance(payload, dict):
-        meta = str(payload.get("metadata") or "")
-        if "合成" in meta or "synthetic" in meta.lower():
-            return True
-    records: list[Any] = []
-    if isinstance(payload, list):
-        records = payload[:20]
-    elif isinstance(payload, dict) and isinstance(payload.get("records"), list):
-        records = payload["records"][:20]
-    for item in records:
-        if isinstance(item, Mapping):
-            name = str(item.get("SiteName") or item.get("sitename") or item.get("station_name") or "")
-            if "合成" in name or "synthetic" in name.lower():
-                return True
-    return False
+    return has_synthetic_payload_content(payload)
 
 
 def validate_station_id(station_id: str) -> str:
@@ -867,7 +872,9 @@ def load_raw_snapshot(snapshot_path: Path, *, expected_dataset: str | None = Non
         "source_id": source_id,
         "source_url": source_url,
         "data_origin": data_origin,
+        "is_raw_snapshot": True,
         "detected_synthetic": bool(synthetic_detected),
+        "payload_synthetic_marker": has_synthetic_payload_content(combined_records),
         "snapshot_integrity_verified": True,
         "official_origin_independently_verified": False,
         "official_origin_evidence": official_origin_evidence,

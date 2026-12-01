@@ -113,8 +113,13 @@ def extract_origin_features(
 
     回傳 (feature_vector, availability_metadata)。
     """
-    if min_valid_history_24h < 1 or min_valid_history_24h > 24:
-        raise ValueError("min_valid_history_24h 必須介於 1 與 24 之間")
+    if (
+        not isinstance(min_valid_history_24h, int)
+        or isinstance(min_valid_history_24h, bool)
+        or min_valid_history_24h < 1
+        or min_valid_history_24h > 24
+    ):
+        raise ValueError("min_valid_history_24h 必須為介於 1 與 24 之間的整數")
     origin_utc = _require_aware_utc(origin_at_utc, name="origin_at_utc")
 
     lag_values: list[float] = []

@@ -20,6 +20,7 @@ from airguard.baselines import (
     DataLeakageError,
     build_split_manifest,
     evaluate_station_baselines,
+    load_hourly_pm25_source,
 )
 from airguard.features import (
     FEATURE_NAMES,
@@ -396,7 +397,61 @@ class MLTests(unittest.TestCase):
             self.assertIn("--split-manifest", err_bypass_plain.getvalue())
             self.assertFalse((bypass_plain_out / "w3_ml_report.json").exists())
 
-            # 1d) 合法合成 fixture（data/fixtures/aqx_p_13_ml_synthetic.json）仍正常通過
+            # 1d) 原始快照複本在 manifest.json 加入 is_synthetic=True 或 data_origin="synthetic" -> 仍必須強制要求 Frozen Manifest
+            for extra_key, extra_val in (("is_synthetic", True), ("data_origin", "synthetic")):
+                with self.subTest(manifest_spoof=extra_key):
+                    spoof_dir = root / f"snap_spoof_{extra_key}"
+                    _write_snapshot_dir(spoof_dir, recs, station_id="32")
+                    mf_path = spoof_dir / "manifest.json"
+                    mf_obj = json.loads(mf_path.read_text(encoding="utf-8"))
+                    mf_obj[extra_key] = extra_val
+                    mf_path.write_text(json.dumps(mf_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+                    spoof_out = root / f"out_spoof_{extra_key}"
+                    err_spoof = io.StringIO()
+                    with redirect_stderr(err_spoof):
+                        rc_spoof = ml_cli_main([
+                            "--input", str(spoof_dir),
+                            "--source-kind", "auto",
+                            "--rolling-folds", "2",
+                            "--fast-grid",
+                            "--output-dir", str(spoof_out),
+                        ])
+                    self.assertEqual(rc_spoof, 1)
+                    self.assertIn("--split-manifest", err_spoof.getvalue())
+                    self.assertFalse((spoof_out / "w3_ml_report.json").exists())
+
+            # 1e) 原始快照放入名為 fixtures 的子目錄 -> 仍不得繞過 Frozen Manifest
+            fixtures_snap_dir = root / "fixtures" / "aqx_p_13_site32"
+            _write_snapshot_dir(fixtures_snap_dir, recs, station_id="32")
+            fixtures_snap_out = root / "out_fixtures_snap"
+            err_fix_snap = io.StringIO()
+            with redirect_stderr(err_fix_snap):
+                rc_fix_snap = ml_cli_main([
+                    "--input", str(fixtures_snap_dir),
+                    "--source-kind", "auto",
+                    "--rolling-folds", "2",
+                    "--fast-grid",
+                    "--output-dir", str(fixtures_snap_out),
+                ])
+            self.assertEqual(rc_fix_snap, 1)
+            self.assertIn("--split-manifest", err_fix_snap.getvalue())
+            self.assertFalse((fixtures_snap_out / "w3_ml_report.json").exists())
+
+            # 1f) 一般非合成真實 JSON 放入 fixtures 子目錄（本體無合成標記）-> 亦不得繞過 Frozen Manifest
+            fixtures_plain = root / "fixtures" / "site32_real_copy.json"
+            fixtures_plain.write_text(json.dumps({"records": recs}, ensure_ascii=False), encoding="utf-8")
+            err_fix_plain = io.StringIO()
+            with redirect_stderr(err_fix_plain):
+                rc_fix_plain = ml_cli_main([
+                    "--input", str(fixtures_plain),
+                    "--source-kind", "auto",
+                    "--rolling-folds", "2",
+                    "--fast-grid",
+                ])
+            self.assertEqual(rc_fix_plain, 1)
+            self.assertIn("--split-manifest", err_fix_plain.getvalue())
+
+            # 1g) 合法合成 JSON fixture（data/fixtures/aqx_p_13_ml_synthetic.json）仍正常通過
             with redirect_stdout(io.StringIO()):
                 rc_legit_syn = ml_cli_main([
                     "--input", str(FIXTURES_DIR / "aqx_p_13_ml_synthetic.json"),
@@ -661,6 +716,56 @@ class MLTests(unittest.TestCase):
             self.assertEqual(res_clean["status"], "ok")
             self.assertEqual(res_clean["forecasts"], res_future["forecasts"])
             self.assertEqual(res_future["input_audit"]["future_observations_ignored"], 2)
+
+            # 10) 防禦性參數驗證：max_observation_age_hours 與 min_valid_history_24h 拒絕 NaN／Inf／float／bool／超範圍
+            for bad_age in (float("nan"), float("inf"), float("-inf"), 1.5, True, False, -1, 25, "2"):
+                with self.subTest(bad_age=bad_age):
+                    with self.assertRaises(ValueError):
+                        service.predict("999", origin_dt, clean_obs, max_observation_age_hours=bad_age)  # type: ignore[arg-type]
+            for bad_min_hist in (float("nan"), float("inf"), 2.5, True, False, 0, 25, "6"):
+                with self.subTest(bad_min_hist=bad_min_hist):
+                    with self.assertRaises(ValueError):
+                        service.predict("999", origin_dt, clean_obs, min_valid_history_24h=bad_min_hist)  # type: ignore[arg-type]
+
+            # 11) JSONL -> load_hourly_pm25_source() -> PM25ForecastService.predict() 單位欄位一致性與錯誤單位拒絕
+            jsonl_ok = Path(tmpdir) / "normalized_site999.jsonl"
+            jsonl_lines = [
+                json.dumps({
+                    "source_id": "AQX_P_13",
+                    "station_id": "999",
+                    "station_name": "示例測站（合成資料）",
+                    "pollutant": "PM2.5",
+                    "value_ug_m3": 15.0 + h,
+                    "quality_flag": "ok",
+                    "observed_at_utc": (origin_dt - timedelta(hours=h)).isoformat(),
+                    "published_at_utc": None,
+                    "averaging_window": "hourly",
+                }, ensure_ascii=False)
+                for h in range(10)
+            ]
+            jsonl_ok.write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
+            loaded_jsonl_rows, _, _ = load_hourly_pm25_source(jsonl_ok)
+            self.assertTrue(all(r.get("unit") == "μg/m³" for r in loaded_jsonl_rows))
+            res_jsonl = service.predict("999", origin_dt, loaded_jsonl_rows)
+            self.assertEqual(res_jsonl["status"], "ok")
+            self.assertEqual(res_jsonl["forecasts"], res_clean["forecasts"])
+
+            jsonl_bad_unit = Path(tmpdir) / "bad_unit.jsonl"
+            jsonl_bad_unit.write_text(
+                json.dumps({
+                    "source_id": "AQX_P_13",
+                    "station_id": "999",
+                    "pollutant": "PM2.5",
+                    "value_ug_m3": 15.0,
+                    "unit": "ppb",
+                    "quality_flag": "ok",
+                    "observed_at_utc": origin_dt.isoformat(),
+                    "averaging_window": "hourly",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(DataError, "unit"):
+                load_hourly_pm25_source(jsonl_bad_unit)
 
     def test_zero_denominator_skill_invalid_models_and_bad_qc(self):
         # 全常數序列 -> Persistence MAE = 0.0 => 所有模型 skill_mae 為 None 且原因為 zero_persistence_mae

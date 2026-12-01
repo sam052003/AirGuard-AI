@@ -1324,10 +1324,20 @@ class PM25ForecastService:
                 raise ValueError(f"不支援的預測時距：{h}（僅允許 {ALLOWED_HORIZONS}）")
         if model_name is not None and model_name not in ML_MODELS:
             raise ValueError(f"不支援的 ML 模型：{model_name}（僅允許 {ML_MODELS}）")
-        if isinstance(max_observation_age_hours, bool) or max_observation_age_hours < 0 or max_observation_age_hours > 24:
-            raise ValueError("max_observation_age_hours 必須介於 0 與 24 之間")
-        if isinstance(min_valid_history_24h, bool) or min_valid_history_24h < 1 or min_valid_history_24h > 24:
-            raise ValueError("min_valid_history_24h 必須介於 1 與 24 之間")
+        if (
+            not isinstance(max_observation_age_hours, int)
+            or isinstance(max_observation_age_hours, bool)
+            or max_observation_age_hours < 0
+            or max_observation_age_hours > 24
+        ):
+            raise ValueError("max_observation_age_hours 必須為介於 0 與 24 之間的整數")
+        if (
+            not isinstance(min_valid_history_24h, int)
+            or isinstance(min_valid_history_24h, bool)
+            or min_valid_history_24h < 1
+            or min_valid_history_24h > 24
+        ):
+            raise ValueError("min_valid_history_24h 必須為介於 1 與 24 之間的整數")
 
         bundle_qc_max = (self.manifest.get("qc_options") or {}).get("max_valid_pm25_ug_m3", MAX_VALID_PM25_UG_M3)
         effective_max_pm25 = validate_max_valid_pm25(
@@ -1664,16 +1674,28 @@ def main(argv: list[str] | None = None) -> int:
 
         origin_summary = summarize_data_origin(provenances)
 
-        # 僅允許經實質偵測為合成 fixture（detected_synthetic=True 且 data_origin=="synthetic"）之測試資料免除 Frozen Split Manifest；
-        # 禁止對真實原始快照或一般本機非合成資料透過 --source-kind synthetic 繞過切分鎖。
-        all_verified_synthetic = bool(provenances) and all(
-            bool(p.get("detected_synthetic")) and p.get("data_origin") == "synthetic"
+        # 規則 1（無豁免）：任何具分頁 manifest 的原始快照（is_raw_snapshot=True），
+        # 無論路徑是否名為 fixtures、manifest 是否自述 is_synthetic: true／data_origin: synthetic，
+        # 一律強制提供並驗證既有 W2 Frozen Split Manifest（--split-manifest）。
+        has_any_raw_snapshot = any(bool(p.get("is_raw_snapshot")) for p in provenances)
+        if has_any_raw_snapshot and not args.split_manifest:
+            raise ValueError(
+                "原始快照輸入（具分頁 manifest）一律必須提供並驗證既有 W2 Frozen Split Manifest（--split-manifest），"
+                "不允許透過路徑名稱、manifest 自述（is_synthetic／data_origin）或 --source-kind 豁免"
+            )
+
+        # 規則 2：僅非原始快照且資料本體含合成測試標記（payload_synthetic_marker=True）之 JSON/JSONL fixture
+        # 允許免除 --split-manifest；單純將真實檔案放入 fixtures/ 目錄亦不得豁免。
+        all_verified_synthetic_fixtures = bool(provenances) and all(
+            (not bool(p.get("is_raw_snapshot")))
+            and p.get("data_origin") == "synthetic"
+            and bool(p.get("payload_synthetic_marker"))
             for p in provenances
         )
-        if not all_verified_synthetic and not args.split_manifest:
+        if not all_verified_synthetic_fixtures and not args.split_manifest:
             raise ValueError(
-                "非已核實之合成 fixture 資料執行 W3 必須提供既有 W2 Frozen Split Manifest（--split-manifest），"
-                "禁止透過 --source-kind synthetic 或未核實來源繞過凍結切分驗證"
+                "非已核實之合成 JSON fixture 輸入執行 W3 必須提供既有 W2 Frozen Split Manifest（--split-manifest），"
+                "禁止透過 --source-kind synthetic 或目錄命名繞過凍結切分驗證"
             )
 
         # 先核對 Frozen Split Manifest（驗證全部來源 SHA256、站點集合、canonical series SHA、QC 與 UTC 邊界）
