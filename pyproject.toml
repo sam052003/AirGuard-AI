@@ -4,12 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "airguard-ai"
-version = "0.1.0"
-description = "AirGuard AI 官方資料處理與驗證（W1）"
+version = "0.2.0"
+description = "AirGuard AI 官方資料驗證、時序 Baseline 與 PM2.5 ML 模型（W1–W3）"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "python-dotenv>=1.0.0,<2.0.0",
+    "numpy>=2.2.0,<3.0.0",
+    "scipy>=1.15.0,<2.0.0",
+    "scikit-learn>=1.7.0,<2.0.0",
+    "joblib>=1.5.0,<2.0.0",
+    "xgboost>=3.1.0,<4.0.0",
 ]
 
 [tool.setuptools.packages.find]

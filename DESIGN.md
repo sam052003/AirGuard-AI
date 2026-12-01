@@ -1,7 +1,7 @@
 # AirGuard AI｜系統設計文件（可實作版 v3）
 
 **課程**：物聯網數據分析與應用（AIoT-DA）｜**第二組（三人團體）｜組長：林宏陽 7115056179；組員：蔡明憲 7115056013、許鈵昆 8114056002**｜**版本**：2026-11-24 v3  
-**定位**：依現存官方公開資料可合理實作並進行驗收的系統設計。**目前已完成 W1 資料工程與 W2 Baseline（Persistence／Seasonal Naive）實作與本機臺中 6 站回測；W3 ML 模型、Agent 與 Web 尚未實作。**
+**定位**：依現存官方公開資料可合理實作並進行驗收的系統設計。**目前已完成 W1 資料工程、W2 Baseline（Persistence／Seasonal Naive）實作與本機臺中 6 站回測，以及 W3 ML 模型（Ridge／Random Forest／XGBoost）之無洩漏特徵、5 折擴張重擬合 Validation 實測與模型推論介面（W3 Test 預設密封，待專案負責人授權）；W4 Agent、W5 Web 與 P1 SHAP 尚未實作。**
 
 ## 1. 研究問題與範圍
 
@@ -73,7 +73,7 @@ Response:    status, official_aqi?, forecast[], activity_windows[],
 - **預測標的**：測站 `s` 在 `t+h` 的**逐時原始 PM2.5 濃度**，`h∈{1,3,6}`，單位 μg/m³；不得將不同平均窗的 PM2.5 直接混入標的。
 - **候選特徵**：僅用在 `t` 已可得的 PM2.5 lag 1／3／6／12／24h、過去 3／6／24h rolling 特徵、時刻／星期、經證實可得的風場。缺值旗標需保留，不能跨未來補值。
 - **Baselines（W2 已實作並完成本機 6 站回測）**：Persistence `ŷ(t+h)=y(t)`、Seasonal Naive `ŷ(t+h)=y(t+h−24h)`（嚴格依 UTC timestamp 查表，確保來源時間 `≤ t`，實測結果見 [docs/w2-baseline-results.md](docs/w2-baseline-results.md)）。
-- **ML（W3 待實作）**：Ridge、Random Forest、XGBoost；不將大型 Transformer、LSTM 視為必做。
+- **ML（W3 已實作並完成本機 Validation 5 折前向實測，Test 預設密封）**：`src/airguard/features.py`（42 維嚴格因果 UTC lag／rolling／週期性特徵，`w3.features.v1`）與 `src/airguard/ml.py`（Ridge、Random Forest、XGBoost 與 `PM25ForecastService` 推論介面），沿用 W2 Frozen Split Manifest（`w2.split.v2`）於本機完成 5 折擴張重擬合驗證，詳見 [docs/w3-ml-results.md](docs/w3-ml-results.md)；不將大型 Transformer、LSTM 視為必做。
 - **Protocol**：逐站時間先後約 70／15／15，開發區 Rolling-origin；validation 選模型，test 不參與調參。預先凍結預測起點、特徵與 scoring。
 - **Metrics**：MAE、RMSE、`Skill_MAE=1−MAE_model/MAE_Persistence`；基準 MAE 為 0 時回 N/A。分測站、時距、污染事件報告。
 - **P1 SHAP**：對最終適用的樹模型使用 TreeExplainer 或相容方法；Ridge 可用係數及相容的 SHAP 解釋。只解釋**模型行為**，非因果結論。
