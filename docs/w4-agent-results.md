@@ -3,7 +3,7 @@
 **更新日期**：2026-12-01  
 **對應規格**：Issue #14、`DESIGN.md` 第 5／7／9 節、`docs/requirements.md`（FR-04／05／11／12）、`docs/agent-test-plan.md`、`docs/agent-acceptance-cases.json`、`docs/api-contract.md`（v0.2）  
 **核心實作**：[`src/airguard/agent/`](../src/airguard/agent/)（`domain_rules.py`、`adapters.py`、`tools.py`、`planners.py`、`orchestrator.py`、`eval_track_b.py`）  
-**測試檔案**：[`tests/test_agent.py`](../tests/test_agent.py)（13 項 W4 測試組，全專案共 53 項離線測試通過）
+**測試檔案**：[`tests/test_agent.py`](../tests/test_agent.py)（14 項 W4 測試組，全專案共 54 項離線測試通過）
 
 > [!IMPORTANT]
 > **驗證層級與真實性聲明**
@@ -32,7 +32,7 @@
 - **受控白名單工具（`ToolRegistry`，`additionalProperties: false`、預設上限 10 次、單步真實 wall-clock 逾時 10s 與跨 Planner／工具整請求 deadline 30s、跨請求共享有界執行器 `BoundedTimeoutExecutor`、嚴格去敏 `trace_id`）**：
   - **資料信任與安全條件邊界（Intent-Only LLM Arguments + Server-Locked Safety Policy）**：
     - LLM／Planner 僅能傳遞查詢意圖參數（`station_id`、`horizons`、`population_group`、`duration_hours`、`source_preference` 等），**絕不允許 LLM 自行傳入或偽造 `official_aqi_record`、`observations`、`forecasts` 或 `segments` 原始證據**；所有原始證據僅在主執行緒確認工具於 deadline 內成功返回後寫入伺服器端證據區並自動注入下游工具，缺少前置證據時一律拒絕（`missing_verified_*_evidence`）。
-    - **官方 AQI 指引安全條件鎖定**：`get_official_guidance` 不接受 LLM 傳入 `as_of_utc` 或 `max_aqi_age_hours`，查詢基準時間與 3 小時新鮮度上限一律由原始 `interpret_query(request)` 與後端安全設定注入；`population_group` 不可覆寫使用者原始請求（`unspecified` 時嚴禁 LLM 擅自推定 `general`/`sensitive`，必回 `needs_input`）。`verify_output` 並對 AQI 時效（含未呼叫 guidance 之過期／快取 AQI）與族群一致性執行獨立複驗。
+    - **官方 AQI 指引與預測時間安全條件鎖定**：`get_official_guidance` 不接受 LLM 傳入 `as_of_utc` 或 `max_aqi_age_hours`，查詢基準時間與 3 小時新鮮度上限一律由原始 `interpret_query(request)` 與後端安全設定注入；`population_group` 不可覆寫使用者原始請求（`unspecified` 時嚴禁 LLM 擅自推定 `general`/`sensitive`，必回 `needs_input`）。`get_pm25_history.as_of_utc` 與 `forecast_pm25.origin_at_utc` 亦嚴格要求含明確時區且 UTC 換算等於原始查詢基準（拒絕改用其他歷史時間或無時區時間戳），且於 `_commit_verified_evidence` 與 `verify_output` 獨立核對 `origin_at == request_as_of_utc` 與 `target_at == origin_at + horizon`。`verify_output` 同時對 AQI 時效（含未呼叫 guidance 之過期／快取 AQI）與族群一致性執行獨立複驗。
   - **Trace 敏感資訊零洩漏**：未知工具與非白名單參數被拒絕時絕不保留原值，鍵名與外部 `trace_id` 亦經安全標籤／去敏過濾；對 `api_key`、`token`、`authorization`、`password`、`secret`、`cookie`、`session`、`credential`、`bearer` 等鍵名遞迴無條件遮罩（不依賴 `sk-` 前綴）。
   - **跨請求有界執行、無延遲污染與完整 Request Deadline**：
     - 跨請求共享之 `BoundedTimeoutExecutor`（工具與 Planner 各自有界隔離）防止多請求逾時造成背景執行緒無界堆積；逾時後才返回的 worker 結果直接捨棄，**絕不寫入已驗證工具證據區**。
@@ -61,8 +61,8 @@
 
 | 模式（Mode） | 執行狀態 | 總通過率 | Tool Selection Accuracy | Source Completeness | Rule Consistency | Safe Fallback Rate | P50 耗時 | P95 耗時 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **`rule_only`**（確定性規則編排） | `executed_synthetic` | **30 / 30 (100%)** | 30 / 30 (100%) | 18 / 18 (100%) | 3 / 3 (100%) | 23 / 23 (100%) | 1.388 ms | 3.017 ms |
-| **`mock_llm`**（Mock LLM Tool Calling，正常路徑委派確定性策略） | `executed_synthetic` | **30 / 30 (100%)** | 30 / 30 (100%) | 18 / 18 (100%) | 3 / 3 (100%) | 23 / 23 (100%) | 2.791 ms | 4.891 ms |
+| **`rule_only`**（確定性規則編排） | `executed_synthetic` | **30 / 30 (100%)** | 30 / 30 (100%) | 18 / 18 (100%) | 3 / 3 (100%) | 23 / 23 (100%) | 1.558 ms | 3.449 ms |
+| **`mock_llm`**（Mock LLM Tool Calling，正常路徑委派確定性策略） | `executed_synthetic` | **30 / 30 (100%)** | 30 / 30 (100%) | 18 / 18 (100%) | 3 / 3 (100%) | 23 / 23 (100%) | 2.429 ms | 4.744 ms |
 | **`external_llm`**（真實外部 LLM API） | **`not_run`** | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
 
 > **分母定義說明**：`tool_selection_accuracy`（30 題均具必要工具與禁用工具斷言）、`source_completeness`（18 題應回傳資料與官方來源）、`rule_consistency`（3 題具明確族群一般／敏感官方指引驗證）、`safe_fallback_rate`（23 題預期狀態為 `partial`／`needs_input`／`unavailable`／`out_of_horizon`）。
@@ -109,7 +109,7 @@
 ## 4. 可重現指令（Windows PowerShell）
 
 ```powershell
-# 1. 執行全專案 53 項離線測試（W1/W2/W3/W4/Contracts，不需任何 API Key）
+# 1. 執行全專案 54 項離線測試（W1/W2/W3/W4/Contracts，不需任何 API Key）
 py -m unittest discover -s tests -v
 
 # 2. 執行 Track B 30 題完整驗收並輸出逐題 JSON 報告（Git ignored）

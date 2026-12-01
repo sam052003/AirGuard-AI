@@ -1339,6 +1339,278 @@ class AgentW4Tests(unittest.TestCase):
         self.assertNotIn("sk-key-secret999999", resp_key_json)
         self.assertNotIn("TRACE_SECRET_888", resp_key_json)
 
+    def test_major_forecast_time_trust_boundary_blocks_history_and_origin_override_and_verifies_timestamps(self):
+        # 建立對任何 origin 都回傳「看似合法」預測的 Provider，驗證即使模型／Provider 不報錯，
+        # 後端時間信任邊界仍強制拒絕 LLM 改用 00:00 UTC 的歷史與預測起點
+        class _DynamicTimeProvider(SyntheticToolProvider):
+            def __init__(self, *, corrupt_mode: str | None = None) -> None:
+                super().__init__(
+                    stations=[{"station_id": "999", "station_name": "示例測站（合成資料）", "county": "合成市"}],
+                    aqi_by_station={
+                        "999": {
+                            "source_id": "AQX_P_432",
+                            "station_id": "999",
+                            "station_name": "示例測站（合成資料）",
+                            "official_aqi": 55,
+                            "observed_pm25_ug_m3": 16.0,
+                            "published_at_utc": "2026-12-01T05:00:00+00:00",
+                            "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                        }
+                    },
+                    history_by_station={
+                        "999": {
+                            "status": "ok",
+                            "observations": [
+                                {
+                                    "station_id": "999",
+                                    "observed_at_utc": "2026-12-01T05:00:00+00:00",
+                                    "value_ug_m3": 16.0,
+                                    "unit": "μg/m³",
+                                    "quality_flag": "ok",
+                                }
+                            ],
+                        }
+                    },
+                )
+                self._corrupt_mode = corrupt_mode
+
+            def run_pm25_forecast(self, *, station_id, origin_at_utc, observations, horizons=(1, 3, 6)):
+                orig = origin_at_utc.astimezone(UTC)
+                if self._corrupt_mode == "wrong_origin":
+                    orig = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+                fcs = []
+                for h in horizons:
+                    tgt = orig + timedelta(hours=int(h))
+                    if self._corrupt_mode == "wrong_target":
+                        tgt = orig + timedelta(hours=int(h) + 2)
+                    orig_str = orig.replace(tzinfo=None).isoformat() if self._corrupt_mode == "naive_timestamp" else orig.isoformat()
+                    tgt_str = tgt.replace(tzinfo=None).isoformat() if self._corrupt_mode == "naive_timestamp" else tgt.isoformat()
+                    fcs.append({
+                        "station_id": str(station_id),
+                        "station_name": "示例測站（合成資料）",
+                        "horizon_h": int(h),
+                        "status": "ok",
+                        "pm25_ug_m3": 15.0 + float(h) * 2.0,
+                        "model_name": "xgboost",
+                        "model_version": "w3-synth-v1",
+                        "origin_at_utc": orig_str,
+                        "target_at_utc": tgt_str,
+                        "error_reference": {"mae_ug_m3": 2.5},
+                    })
+                return {
+                    "status": "ok",
+                    "station_id": str(station_id),
+                    "origin_at_utc": orig.isoformat(),
+                    "forecasts": fcs,
+                }
+
+        req_06z = {
+            "query_text": "比較測站 999 未來 1h 與 3h 預測並估算騎車 1h 暴露",
+            "station_id": "999",
+            "city": "合成市",
+            "population_group": "general",
+            "timezone": "Asia/Taipei",
+            "as_of": "2026-12-01T14:00:00+08:00",  # == 2026-12-01T06:00:00+00:00
+        }
+
+        # 1) 對抗性 Mock LLM：查詢基準為 06:00 UTC，但 LLM 嘗試以 00:00 UTC 呼叫 history 與 forecast
+        #    必須全數拒絕，不得輸出錯誤預測、時段比較或以該預測衍生之暴露估計
+        wrong_time_client = MockLLMToolClient(
+            scripted_actions=[
+                {"action": "tool_call", "tool_name": "list_stations", "arguments": {"county": "合成市", "limit": 10}},
+                {"action": "tool_call", "tool_name": "get_official_aqi", "arguments": {"station_id": "999"}},
+                {"action": "tool_call", "tool_name": "get_official_guidance", "arguments": {"station_id": "999", "population_group": "general"}},
+                {
+                    "action": "tool_call",
+                    "tool_name": "get_pm25_history",
+                    "arguments": {"station_id": "999", "hours": 24, "as_of_utc": "2026-12-01T00:00:00Z"},
+                },
+                {
+                    "action": "tool_call",
+                    "tool_name": "forecast_pm25",
+                    "arguments": {"station_id": "999", "origin_at_utc": "2026-12-01T00:00:00Z", "horizons": [1, 3]},
+                },
+                {
+                    "action": "tool_call",
+                    "tool_name": "compare_windows",
+                    "arguments": {"station_id": "999", "candidate_horizons": [1, 3]},
+                },
+                {
+                    "action": "tool_call",
+                    "tool_name": "estimate_exposure_index",
+                    "arguments": {"station_id": "999", "duration_hours": 1.0, "source_preference": "forecast"},
+                },
+                {"action": "finalize"},
+            ]
+        )
+        resp_wrong = AirGuardAgent(_DynamicTimeProvider(), planner=LLMToolPlanner(wrong_time_client)).run(req_06z)
+        self.assertEqual(resp_wrong["status"], "partial")
+        self.assertEqual(resp_wrong["forecasts"], [])
+        self.assertEqual(resp_wrong["considered_windows"], [])
+        self.assertIsNone((resp_wrong["exposure_estimate"] or {}).get("exposure_index_ug_h_m3"))
+        self.assertTrue(any(t["error_code"] == "history_as_of_override_rejected" and t["status"] == "rejected" for t in resp_wrong["tool_trace"]))
+        self.assertTrue(any(t["error_code"] == "forecast_origin_override_rejected" and t["status"] == "rejected" for t in resp_wrong["tool_trace"]))
+        self.assertTrue(any(t["error_code"] == "missing_verified_forecast_evidence" for t in resp_wrong["tool_trace"]))
+
+        # 2) 帶明確時區的等價時間（+08:00 與 Z 換算同為 06:00 UTC）必須正常接受，並於回覆明確標註預測起點
+        equiv_tz_client = MockLLMToolClient(
+            scripted_actions=[
+                {"action": "tool_call", "tool_name": "list_stations", "arguments": {"county": "合成市", "limit": 10}},
+                {"action": "tool_call", "tool_name": "get_official_aqi", "arguments": {"station_id": "999"}},
+                {"action": "tool_call", "tool_name": "get_official_guidance", "arguments": {"station_id": "999", "population_group": "general"}},
+                {
+                    "action": "tool_call",
+                    "tool_name": "get_pm25_history",
+                    "arguments": {"station_id": "999", "hours": 24, "as_of_utc": "2026-12-01T14:00:00+08:00"},
+                },
+                {
+                    "action": "tool_call",
+                    "tool_name": "forecast_pm25",
+                    "arguments": {"station_id": "999", "origin_at_utc": "2026-12-01T06:00:00Z", "horizons": [1, 3]},
+                },
+                {"action": "finalize"},
+            ]
+        )
+        req_forecast_only = {
+            "query_text": "查詢測站 999 未來 1h 與 3h 預測",
+            "station_id": "999",
+            "city": "合成市",
+            "population_group": "general",
+            "timezone": "Asia/Taipei",
+            "as_of": "2026-12-01T14:00:00+08:00",
+        }
+        resp_equiv = AirGuardAgent(_DynamicTimeProvider(), planner=LLMToolPlanner(equiv_tz_client)).run(req_forecast_only)
+        self.assertEqual(resp_equiv["status"], "ok")
+        self.assertTrue(resp_equiv["verification"]["passed"])
+        self.assertEqual(len(resp_equiv["forecasts"]), 2)
+        self.assertEqual(resp_equiv["forecasts"][0]["origin_at"], "2026-12-01T06:00:00+00:00")
+        self.assertEqual(resp_equiv["forecasts"][0]["target_at"], "2026-12-01T07:00:00+00:00")
+        self.assertEqual(resp_equiv["forecasts"][1]["target_at"], "2026-12-01T09:00:00+00:00")
+        self.assertIn("2026-12-01T06:00:00+00:00", resp_equiv["recommendation"] or "")
+
+        # 3) 無時區（naive）時間戳必遭拒絕；且 Provider 回傳錯時起點／錯目標時間／無時區時間戳必在 commit 階段被拒絕
+        reg_naive = ToolRegistry(
+            _DynamicTimeProvider(),
+            request_as_of_utc="2026-12-01T06:00:00+00:00",
+            request_population_group="general",
+        )
+        self.assertEqual(
+            reg_naive.execute("get_pm25_history", {"station_id": "999", "as_of_utc": "2026-12-01T06:00:00"})["reason"],
+            "invalid_arguments",
+        )
+        self.assertEqual(
+            reg_naive.execute("forecast_pm25", {"station_id": "999", "origin_at_utc": "2026-12-01T06:00:00", "horizons": [1]})["reason"],
+            "invalid_arguments",
+        )
+
+        for mode in ("wrong_origin", "wrong_target", "naive_timestamp"):
+            with self.subTest(corrupt_mode=mode):
+                reg_bad = ToolRegistry(
+                    _DynamicTimeProvider(corrupt_mode=mode),
+                    request_as_of_utc="2026-12-01T06:00:00+00:00",
+                    request_population_group="general",
+                )
+                self.assertEqual(reg_bad.execute("get_pm25_history", {"station_id": "999"})["status"], "ok")
+                r_fc = reg_bad.execute("forecast_pm25", {"station_id": "999", "horizons": [1, 3]})
+                self.assertEqual(r_fc["status"], "unavailable")
+                self.assertEqual(r_fc["reason"], "forecast_timestamp_mismatch")
+                # 錯時預測絕不寫入已驗證證據區，後續 compare_windows 必拒
+                self.assertEqual(
+                    reg_bad.execute("compare_windows", {"station_id": "999", "candidate_horizons": [1, 3]})["reason"],
+                    "missing_verified_forecast_evidence",
+                )
+
+        # 4) 獨立 verify_agent_output 檢核：攔截錯 origin、矛盾 target、無時區時間與錯 window target
+        valid_resp = {
+            "status": "ok",
+            "interpreted_request": {
+                "station_id": "999",
+                "population_group": "general",
+                "as_of_utc": "2026-12-01T06:00:00+00:00",
+            },
+            "official_aqi": {
+                "station_id": "999",
+                "official_aqi": 55,
+                "aqi_level": "moderate",
+                "published_at_utc": "2026-12-01T05:00:00+00:00",
+                "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                "source_id": "AQX_P_432",
+                "source_url": "https://data.moenv.gov.tw/dataset/detail/AQX_P_432",
+            },
+            "forecasts": [
+                {
+                    "station_id": "999",
+                    "horizon_hours": 1,
+                    "pm25_ug_m3": 17.0,
+                    "model_version": "w3-synth-v1",
+                    "origin_at": "2026-12-01T06:00:00+00:00",
+                    "target_at": "2026-12-01T07:00:00+00:00",
+                }
+            ],
+            "considered_windows": [
+                {"horizon_hours": 1, "predicted_pm25_ug_m3": 17.0, "target_at": "2026-12-01T07:00:00+00:00"}
+            ],
+            "recommendation": "測站參考。",
+            "sources": [
+                {
+                    "source_id": "AQX_P_432",
+                    "source_url": "https://data.moenv.gov.tw/dataset/detail/AQX_P_432",
+                    "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                }
+            ],
+            "limitations": [],
+            "generated_at": "2026-12-01T06:00:00+00:00",
+        }
+        ev_06z = {
+            "verified_station_id": "999",
+            "request_as_of_utc": "2026-12-01T06:00:00+00:00",
+            "request_population_group": "general",
+            "official_aqi_value": 55,
+            "raw_published_at_utc": "2026-12-01T05:00:00+00:00",
+            "forecasts_by_horizon": {1: 17.0},
+        }
+        self.assertTrue(verify_agent_output(valid_resp, tool_evidence=ev_06z)["passed"])
+
+        # 錯 origin（00:00Z / 01:00Z 冒充 06:00Z 請求的 1h 預測）
+        bad_orig = {
+            **valid_resp,
+            "forecasts": [{**valid_resp["forecasts"][0], "origin_at": "2026-12-01T00:00:00+00:00", "target_at": "2026-12-01T01:00:00+00:00"}],
+        }
+        v_orig = verify_agent_output(bad_orig, tool_evidence=ev_06z)
+        self.assertFalse(v_orig["passed"])
+        self.assertEqual(v_orig["recommended_status"], "unavailable")
+        self.assertTrue(any(v["code"] == "forecast_origin_mismatch" for v in v_orig["violations"]))
+
+        # 矛盾 target（origin=06:00Z, h=1 卻宣稱 target=09:00Z）
+        bad_tgt = {
+            **valid_resp,
+            "forecasts": [{**valid_resp["forecasts"][0], "target_at": "2026-12-01T09:00:00+00:00"}],
+        }
+        v_tgt = verify_agent_output(bad_tgt, tool_evidence=ev_06z)
+        self.assertFalse(v_tgt["passed"])
+        self.assertEqual(v_tgt["recommended_status"], "unavailable")
+        self.assertTrue(any(v["code"] == "forecast_target_mismatch" for v in v_tgt["violations"]))
+
+        # 無時區時間戳
+        bad_naive = {
+            **valid_resp,
+            "forecasts": [{**valid_resp["forecasts"][0], "origin_at": "2026-12-01T06:00:00", "target_at": "2026-12-01T07:00:00"}],
+        }
+        v_naive = verify_agent_output(bad_naive, tool_evidence=ev_06z)
+        self.assertFalse(v_naive["passed"])
+        self.assertEqual(v_naive["recommended_status"], "unavailable")
+        self.assertTrue(any(v["code"] == "invalid_forecast_timestamp" for v in v_naive["violations"]))
+
+        # 錯 window target_at
+        bad_win_tgt = {
+            **valid_resp,
+            "considered_windows": [{"horizon_hours": 1, "predicted_pm25_ug_m3": 17.0, "target_at": "2026-12-01T01:00:00+00:00"}],
+        }
+        v_win = verify_agent_output(bad_win_tgt, tool_evidence=ev_06z)
+        self.assertFalse(v_win["passed"])
+        self.assertEqual(v_win["recommended_status"], "unavailable")
+        self.assertTrue(any(v["code"] == "window_target_mismatch" for v in v_win["violations"]))
+
 
 if __name__ == "__main__":
     unittest.main()

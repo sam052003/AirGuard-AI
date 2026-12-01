@@ -3,7 +3,7 @@
 **重要**：此處為前後端、Agent 與測試共用的正式資料契約；目前已完成 W1 資料解析 CLI、W2／W3 模型推論服務與 **W4 Python Agent／Domain Rules Library（`src/airguard/agent/`）**，以下 `/api/v1/*` HTTP 端點預計於 W5 實作，**目前仍非已上線 Web API**。若變更契約需於同一 PR 同步更新 `docs/schemas/` 與測試。JSON Schema 參考 [query](schemas/query.schema.json)、[response](schemas/report.schema.json)。
 
 ## 契約變更記錄
-- **v0.2（2026-12-01，W4）**：於 `report.schema.json` 擴充選填結構化欄位 `planner_mode`、`official_guidance`、`exposure_estimate`、`clarification_prompts`、`tool_trace`、`verification`，並擴充 `official_aqi`／`forecasts`／`sources` 之版本、新鮮度與誤差欄位；原有必填欄位與既有 `agent-query-response.json` 維持 100% 向後相容。同時確立 Agent 資料信任與安全邊界：LLM 僅可傳遞意圖參數（原始官方 AQI／歷史／預測／濃度證據及 `as_of_utc`／`max_aqi_age_hours`／`population_group` 安全條件皆由後端鎖定注入並由 `verify_output` 獨立複驗）、`tool_trace` 非白名單參數零留存且敏感鍵與惡意鍵名／`trace_id` 遮罩、跨請求有界執行（`BoundedTimeoutExecutor`）與逾時後絕不回寫已驗證證據、無狀態 per-call `MOENVClient` timeout，以及涵蓋 Planner＋LLM HTTP＋工具的完整整請求 30s wall-clock deadline。
+- **v0.2（2026-12-01，W4）**：於 `report.schema.json` 擴充選填結構化欄位 `planner_mode`、`official_guidance`、`exposure_estimate`、`clarification_prompts`、`tool_trace`、`verification`，並擴充 `official_aqi`／`forecasts`／`sources` 之版本、新鮮度與誤差欄位；原有必填欄位與既有 `agent-query-response.json` 維持 100% 向後相容。同時確立 Agent 資料與時間信任邊界：LLM 僅可傳遞意圖參數（原始官方 AQI／歷史／預測／濃度證據及 `as_of_utc`／`origin_at_utc`／`max_aqi_age_hours`／`population_group` 安全條件皆鎖定於原始查詢並由 `verify_output` 獨立複驗 `origin == request_as_of`、`target == origin + horizon` 與明確時區）、`tool_trace` 非白名單參數零留存且敏感鍵與惡意鍵名／`trace_id` 遮罩、跨請求有界執行（`BoundedTimeoutExecutor`）與逾時後絕不回寫已驗證證據、無狀態 per-call `MOENVClient` timeout，以及涵蓋 Planner＋LLM HTTP＋工具的完整整請求 30s wall-clock deadline。
 - **v0.1（2026-11-24）**：初版規劃契約。
 
 ## 基本規則

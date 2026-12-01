@@ -18,7 +18,7 @@ import math
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlparse
 
@@ -252,6 +252,26 @@ def _sanitize_key_label(key: str) -> str:
     if not SAFE_KEY_LABEL_PATTERN.match(raw):
         return "[REDACTED_KEY]"
     return raw
+
+
+def _parse_explicit_aware_utc(raw: Any, *, name: str) -> datetime:
+    """嚴格解析含明確時區資訊的 ISO-8601 時間戳並正規化至 UTC（拒絕無時區 naive 時間）。"""
+    if isinstance(raw, datetime):
+        if raw.tzinfo is None or raw.utcoffset() is None:
+            raise ValueError(f"{name} 必須包含明確時區資訊（不可為 naive datetime）")
+        return raw.astimezone(UTC)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{name} 缺少合法時間字串")
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"{name} 不是合法的 ISO-8601 時間格式") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{name} 必須包含明確時區資訊（例如 +08:00 或 Z）")
+    return parsed.astimezone(UTC)
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -591,6 +611,7 @@ def verify_agent_output(
         "trusted_official_source_urls",
         "aqi_vs_pm25_separation",
         "forecast_horizon_bounds",
+        "forecast_time_integrity",
         "publication_time_integrity",
         "official_aqi_freshness_integrity",
         "population_group_integrity",
@@ -665,10 +686,28 @@ def verify_agent_output(
                 downgrade_to="unavailable",
             )
 
-    # 3) 驗證 forecasts 時距嚴格限定 {1, 3, 6} 且數值非負有限，且不得為未接地捏造數值
+    # 3) 驗證 forecasts 時距嚴格限定 {1, 3, 6}、數值非負有限、不得為未接地捏造數值，且時間起點與目標時間嚴格對齊原始查詢
+    interp_req = response.get("interpreted_request")
+    ref_as_of_raw = (
+        (tool_evidence or {}).get("request_as_of_utc")
+        or (interp_req.get("as_of_utc") if isinstance(interp_req, Mapping) else None)
+    )
+    ref_as_of_dt: datetime | None = None
+    if ref_as_of_raw is not None:
+        try:
+            ref_as_of_dt = _parse_explicit_aware_utc(ref_as_of_raw, name="request_as_of_utc")
+        except (ValueError, DataError):
+            _add_violation(
+                "invalid_request_timestamp",
+                f"原始查詢基準時間（{ref_as_of_raw!r}）缺少明確時區或格式不合法。",
+                downgrade_to="unavailable",
+            )
+
     forecasts = response.get("forecasts") or []
     has_ev_forecasts_key = bool(tool_evidence and "forecasts_by_horizon" in tool_evidence)
     ev_forecasts = (tool_evidence or {}).get("forecasts_by_horizon") or {}
+    ev_origins = (tool_evidence or {}).get("forecasts_origin_by_horizon") or {}
+    ev_targets = (tool_evidence or {}).get("forecasts_target_by_horizon") or {}
     for fc in forecasts:
         if not isinstance(fc, Mapping):
             _add_violation("invalid_forecast_entry", "forecast 項目不是物件", downgrade_to="unavailable")
@@ -692,6 +731,55 @@ def verify_agent_output(
                     f"forecast {h}h 數值（{val}）與工具回傳值（{ev_forecasts[h]}）不符，拒絕未支持數字。",
                     downgrade_to="unavailable",
                 )
+
+        # 獨立檢核 forecast.origin_at 與 target_at：必須含明確時區、origin == 原始查詢基準、target == origin + horizon
+        origin_raw = fc.get("origin_at") if "origin_at" in fc else fc.get("origin_at_utc")
+        target_raw = fc.get("target_at") if "target_at" in fc else fc.get("target_at_utc")
+        origin_dt: datetime | None = None
+        target_dt: datetime | None = None
+        try:
+            origin_dt = _parse_explicit_aware_utc(origin_raw, name="forecast.origin_at")
+        except ValueError as exc:
+            _add_violation("invalid_forecast_timestamp", f"forecast {h}h 缺少含明確時區之 origin_at：{exc}", downgrade_to="unavailable")
+        try:
+            target_dt = _parse_explicit_aware_utc(target_raw, name="forecast.target_at")
+        except ValueError as exc:
+            _add_violation("invalid_forecast_timestamp", f"forecast {h}h 缺少含明確時區之 target_at：{exc}", downgrade_to="unavailable")
+
+        if origin_dt is not None and ref_as_of_dt is not None and origin_dt != ref_as_of_dt:
+            _add_violation(
+                "forecast_origin_mismatch",
+                f"forecast {h}h 的預測起點（{origin_dt.isoformat()}）與原始查詢基準時間（{ref_as_of_dt.isoformat()}）不一致。",
+                downgrade_to="unavailable",
+            )
+        if origin_dt is not None and target_dt is not None and h in ALLOWED_HORIZONS:
+            expected_target_dt = origin_dt + timedelta(hours=int(h))
+            if target_dt != expected_target_dt:
+                _add_violation(
+                    "forecast_target_mismatch",
+                    f"forecast {h}h 的目標時間（{target_dt.isoformat()}）不等於起點加上 {h}h（預期 {expected_target_dt.isoformat()}）。",
+                    downgrade_to="unavailable",
+                )
+        if origin_dt is not None and h in ev_origins:
+            try:
+                if origin_dt != _parse_explicit_aware_utc(ev_origins[h], name="evidence.origin_at"):
+                    _add_violation(
+                        "forecast_origin_mismatch",
+                        f"forecast {h}h 起點與工具驗證證據起點不一致。",
+                        downgrade_to="unavailable",
+                    )
+            except ValueError:
+                _add_violation("invalid_forecast_timestamp", "工具驗證證據起點格式不合法。", downgrade_to="unavailable")
+        if target_dt is not None and h in ev_targets:
+            try:
+                if target_dt != _parse_explicit_aware_utc(ev_targets[h], name="evidence.target_at"):
+                    _add_violation(
+                        "forecast_target_mismatch",
+                        f"forecast {h}h 目標時間與工具驗證證據目標時間不一致。",
+                        downgrade_to="unavailable",
+                    )
+            except ValueError:
+                _add_violation("invalid_forecast_timestamp", "工具驗證證據目標時間格式不合法。", downgrade_to="unavailable")
 
     # 4) 驗證工具證據中的官方 AQI 數值未被篡改
     if tool_evidence and "official_aqi_value" in tool_evidence and isinstance(off_aqi, Mapping):
@@ -735,12 +823,7 @@ def verify_agent_output(
                 )
 
     # 4c) 獨立 AQI 時效與快取檢查（不論是否呼叫 get_official_guidance，皆以原始 request as_of 與伺服器新鮮度上限驗證）
-    interp_req = response.get("interpreted_request")
     off_guid = response.get("official_guidance")
-    ref_as_of_raw = (
-        (tool_evidence or {}).get("request_as_of_utc")
-        or (interp_req.get("as_of_utc") if isinstance(interp_req, Mapping) else None)
-    )
     max_aqi_age = (tool_evidence or {}).get("max_aqi_age_hours", DEFAULT_MAX_AQI_AGE_HOURS)
     if not isinstance(max_aqi_age, int) or isinstance(max_aqi_age, bool) or max_aqi_age < 0 or max_aqi_age > 24:
         max_aqi_age = DEFAULT_MAX_AQI_AGE_HOURS
@@ -871,6 +954,18 @@ def verify_agent_output(
                     f"considered_windows {wh}h 濃度（{w_pm}）與工具預測（{ev_forecasts[wh]}）不符。",
                     downgrade_to="unavailable",
                 )
+        if win.get("target_at") is not None and wh in ALLOWED_HORIZONS:
+            try:
+                w_target_dt = _parse_explicit_aware_utc(win.get("target_at"), name="window.target_at")
+            except ValueError as exc:
+                _add_violation("invalid_window_timestamp", f"considered_windows {wh}h 目標時間無效：{exc}", downgrade_to="unavailable")
+            else:
+                if ref_as_of_dt is not None and w_target_dt != ref_as_of_dt + timedelta(hours=int(wh)):
+                    _add_violation(
+                        "window_target_mismatch",
+                        f"considered_windows {wh}h 的目標時間（{w_target_dt.isoformat()}）與原始查詢基準 + {wh}h 不一致。",
+                        downgrade_to="unavailable",
+                    )
 
     exp_est = response.get("exposure_estimate")
     if isinstance(exp_est, Mapping):
@@ -1003,13 +1098,11 @@ class ToolRegistry:
         else:
             self._executor = DEFAULT_TOOL_EXECUTOR
 
-        # 伺服器端不可覆寫之請求安全上下文（基準時間、族群、新鮮度門檻）
+        # 伺服器端不可覆寫之請求安全上下文（基準時間、族群、新鮮度門檻；時間必須含明確時區並正規化至 UTC）
         if request_as_of_utc is None:
             self._request_as_of_utc = datetime.now(UTC)
-        elif isinstance(request_as_of_utc, datetime):
-            self._request_as_of_utc = _require_aware_utc(request_as_of_utc, name="request_as_of_utc")
         else:
-            self._request_as_of_utc = _timestamp(request_as_of_utc)
+            self._request_as_of_utc = _parse_explicit_aware_utc(request_as_of_utc, name="request_as_of_utc")
         self._request_population_group = str(request_population_group) if request_population_group is not None else None
         self._max_aqi_age_hours = max_aqi_age_hours
 
@@ -1033,6 +1126,8 @@ class ToolRegistry:
             "request_population_group": self._request_population_group,
             "max_aqi_age_hours": self._max_aqi_age_hours,
             "forecasts_by_horizon": {},
+            "forecasts_origin_by_horizon": {},
+            "forecasts_target_by_horizon": {},
         }
         if sid is None:
             return snapshot
@@ -1050,6 +1145,12 @@ class ToolRegistry:
                 h_val = fc.get("horizon_h", fc.get("horizon_hours"))
                 if isinstance(h_val, int) and fc.get("pm25_ug_m3") is not None:
                     snapshot["forecasts_by_horizon"][h_val] = float(fc["pm25_ug_m3"])
+                    orig_val = fc.get("origin_at_utc") or fc.get("origin_at") or fc_entry.get("origin_at_utc")
+                    tgt_val = fc.get("target_at_utc") or fc.get("target_at")
+                    if orig_val is not None:
+                        snapshot["forecasts_origin_by_horizon"][h_val] = str(orig_val)
+                    if tgt_val is not None:
+                        snapshot["forecasts_target_by_horizon"][h_val] = str(tgt_val)
         exp_entry = self._verified_exposure_by_station.get(sid)
         if exp_entry is not None:
             snapshot["verified_exposure_index_ug_h_m3"] = exp_entry.get("exposure_index_ug_h_m3")
@@ -1082,7 +1183,7 @@ class ToolRegistry:
             },
             {
                 "name": "get_pm25_history",
-                "description": "查詢指定官方測站正規化逐時 PM2.5 歷史（AQX_P_13）與品質報告。",
+                "description": "查詢指定官方測站正規化逐時 PM2.5 歷史（AQX_P_13）與品質報告；as_of_utc 若提供須含明確時區且與原始查詢基準一致，省略時由後端自動注入。",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": False,
@@ -1096,14 +1197,14 @@ class ToolRegistry:
             },
             {
                 "name": "forecast_pm25",
-                "description": "使用同請求已驗證之 get_pm25_history 結果與 W3 本機模型封包產生未來 1／3／6h 測站級 PM2.5 預測（μg/m³）；不可由 LLM 自行傳入觀測陣列。",
+                "description": "使用同請求已驗證之 get_pm25_history 結果與 W3 本機模型封包產生未來 1／3／6h 測站級 PM2.5 預測（μg/m³）；不可由 LLM 自行傳入觀測陣列，且 origin_at_utc 須含明確時區並等於原始查詢基準（省略時由後端自動注入）。",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": False,
-                    "required": ["station_id", "origin_at_utc"],
+                    "required": ["station_id"],
                     "properties": {
                         "station_id": {"type": "string", "pattern": "^[0-9]{1,6}$"},
-                        "origin_at_utc": {"type": "string"},
+                        "origin_at_utc": {"type": ["string", "null"]},
                         "horizons": {"type": "array", "items": {"enum": [1, 3, 6]}},
                     },
                 },
@@ -1266,14 +1367,30 @@ class ToolRegistry:
             if not isinstance(hours, int) or isinstance(hours, bool) or hours < 1 or hours > 168:
                 raise ValueError("hours 必須為 1..168 的整數")
             as_of_raw = args.get("as_of_utc")
-            as_of_dt = _timestamp(as_of_raw) if as_of_raw is not None else self._request_as_of_utc
+            if as_of_raw is not None:
+                as_of_dt = _parse_explicit_aware_utc(as_of_raw, name="as_of_utc")
+                if as_of_dt != self._request_as_of_utc:
+                    return (
+                        None,
+                        {
+                            "status": "unavailable",
+                            "reason": "history_as_of_override_rejected",
+                            "observations": [],
+                            "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                            "source_id": "AQX_P_13",
+                            "limitations": [
+                                f"拒絕由 LLM 改用其他歷史時間基準（傳入 {as_of_dt.isoformat()}，與原始查詢基準 {self._request_as_of_utc.isoformat()} 不符）。"
+                            ],
+                        },
+                        {},
+                    )
             return (
                 lambda: self._call_provider_method(
                     self._provider.fetch_pm25_history,
                     timeout_sec=effective_timeout_sec,
                     station_id=sid,
                     hours=hours,
-                    as_of_utc=as_of_dt,
+                    as_of_utc=self._request_as_of_utc,
                 ),
                 None,
                 {"tool_name": "get_pm25_history", "station_id": sid},
@@ -1282,11 +1399,24 @@ class ToolRegistry:
         # forecast_pm25
         sid = validate_station_id(str(args.get("station_id") or ""))
         origin_raw = args.get("origin_at_utc")
-        origin_dt = (
-            _require_aware_utc(origin_raw, name="origin_at_utc")
-            if isinstance(origin_raw, datetime)
-            else _timestamp(origin_raw)
-        )
+        if origin_raw is not None:
+            origin_dt = _parse_explicit_aware_utc(origin_raw, name="origin_at_utc")
+            if origin_dt != self._request_as_of_utc:
+                return (
+                    None,
+                    {
+                        "status": "unavailable",
+                        "reason": "forecast_origin_override_rejected",
+                        "station_id": sid,
+                        "origin_at_utc": self._request_as_of_utc.isoformat(),
+                        "forecasts": [],
+                        "limitations": [
+                            f"拒絕由 LLM 改用其他預測起點（傳入 {origin_dt.isoformat()}，與原始查詢基準 {self._request_as_of_utc.isoformat()} 不符）。"
+                        ],
+                    },
+                    {},
+                )
+        origin_dt = self._request_as_of_utc
         horizons = args.get("horizons", list(ALLOWED_HORIZONS))
         if not isinstance(horizons, Sequence) or isinstance(horizons, (str, bytes)) or not horizons:
             raise ValueError("horizons 必須為非空陣列")
@@ -1335,7 +1465,7 @@ class ToolRegistry:
         commit_meta: Mapping[str, Any],
         result: dict[str, Any],
     ) -> dict[str, Any]:
-        """僅在主執行緒確認工具於 deadline 內正常返回後才提交至已驗證證據區（防止逾時後延遲返回污染證據）。"""
+        """僅在主執行緒確認工具於 deadline 內正常返回且時間／測站與原始請求一致後才提交至已驗證證據區。"""
         tname = commit_meta.get("tool_name")
         if tname == "list_stations":
             if result.get("status") == "ok":
@@ -1363,13 +1493,83 @@ class ToolRegistry:
         if tname == "get_pm25_history":
             sid = str(commit_meta["station_id"])
             if result.get("status") == "ok":
-                self._verified_history_by_station[sid] = copy.deepcopy(result)
+                stored = copy.deepcopy(result)
+                stored["verified_as_of_utc"] = self._request_as_of_utc.isoformat()
+                self._verified_history_by_station[sid] = stored
             return result
 
         if tname == "forecast_pm25":
             sid = str(commit_meta["station_id"])
             if result.get("status") == "ok":
-                self._verified_forecasts_by_station[sid] = copy.deepcopy(result)
+                fcs = result.get("forecasts") or []
+                if not isinstance(fcs, list):
+                    return {
+                        "status": "unavailable",
+                        "reason": "forecast_timestamp_mismatch",
+                        "station_id": sid,
+                        "origin_at_utc": self._request_as_of_utc.isoformat(),
+                        "forecasts": [],
+                        "limitations": ["模型回傳 forecasts 格式異常，已拒絕該預測結果。"],
+                    }
+                normalized_fcs: list[dict[str, Any]] = []
+                for fc in fcs:
+                    if not isinstance(fc, Mapping) or fc.get("status", "ok") != "ok":
+                        continue
+                    fc_sid = fc.get("station_id")
+                    if fc_sid is not None and str(fc_sid).strip() != sid:
+                        return {
+                            "status": "unavailable",
+                            "reason": "station_id_mismatch",
+                            "station_id": sid,
+                            "origin_at_utc": self._request_as_of_utc.isoformat(),
+                            "forecasts": [],
+                            "limitations": [f"模型回傳測站代碼（{fc_sid}）與請求測站（{sid}）不一致，已拒絕該預測結果。"],
+                        }
+                    h_val = fc.get("horizon_h", fc.get("horizon_hours"))
+                    if isinstance(h_val, bool) or not isinstance(h_val, int) or h_val not in ALLOWED_HORIZONS:
+                        return {
+                            "status": "unavailable",
+                            "reason": "out_of_horizon_forecast",
+                            "station_id": sid,
+                            "origin_at_utc": self._request_as_of_utc.isoformat(),
+                            "forecasts": [],
+                            "limitations": [f"模型回傳不支援時距 {h_val}h，已拒絕該預測結果。"],
+                        }
+                    raw_orig = fc.get("origin_at_utc") or fc.get("origin_at") or result.get("origin_at_utc")
+                    raw_tgt = fc.get("target_at_utc") or fc.get("target_at")
+                    try:
+                        fc_orig_dt = _parse_explicit_aware_utc(raw_orig, name="forecast.origin_at_utc")
+                        fc_tgt_dt = _parse_explicit_aware_utc(raw_tgt, name="forecast.target_at_utc")
+                    except ValueError:
+                        return {
+                            "status": "unavailable",
+                            "reason": "forecast_timestamp_mismatch",
+                            "station_id": sid,
+                            "origin_at_utc": self._request_as_of_utc.isoformat(),
+                            "forecasts": [],
+                            "limitations": ["模型回傳之預測起點或目標時間缺少明確時區或格式無效，已拒絕該預測結果。"],
+                        }
+                    if fc_orig_dt != self._request_as_of_utc or fc_tgt_dt != self._request_as_of_utc + timedelta(hours=h_val):
+                        return {
+                            "status": "unavailable",
+                            "reason": "forecast_timestamp_mismatch",
+                            "station_id": sid,
+                            "origin_at_utc": self._request_as_of_utc.isoformat(),
+                            "forecasts": [],
+                            "limitations": [
+                                f"模型回傳之 {h_val}h 預測時間（origin={fc_orig_dt.isoformat()}, target={fc_tgt_dt.isoformat()}）"
+                                f"與原始查詢基準（{self._request_as_of_utc.isoformat()}）不一致，已拒絕該預測結果。"
+                            ],
+                        }
+                    norm_item = dict(fc)
+                    norm_item["origin_at_utc"] = fc_orig_dt.isoformat()
+                    norm_item["target_at_utc"] = fc_tgt_dt.isoformat()
+                    normalized_fcs.append(norm_item)
+                stored_fc = copy.deepcopy(result)
+                stored_fc["origin_at_utc"] = self._request_as_of_utc.isoformat()
+                stored_fc["forecasts"] = normalized_fcs
+                self._verified_forecasts_by_station[sid] = stored_fc
+                return stored_fc
             return result
 
         return result
@@ -1463,8 +1663,12 @@ class ToolRegistry:
 
         self._scan_untrusted_result(safe_tool_name, result)
         src_ver = result.get("rule_version") or result.get("model_version") or result.get("source_id")
-        if result.get("reason") == "population_group_override_rejected":
-            _record("rejected", error_code="population_group_override_rejected", source_version=str(src_ver) if src_ver else None)
+        if result.get("reason") in {
+            "population_group_override_rejected",
+            "history_as_of_override_rejected",
+            "forecast_origin_override_rejected",
+        }:
+            _record("rejected", error_code=str(result.get("reason")), source_version=str(src_ver) if src_ver else None)
             return result
         res_status = str(result.get("status") or ("ok" if result.get("passed") else "partial"))
         _record(res_status, error_code=result.get("reason"), source_version=str(src_ver) if src_ver else None)

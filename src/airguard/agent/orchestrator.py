@@ -235,7 +235,13 @@ class AirGuardAgent:
             tool_args = action.get("arguments") if isinstance(action.get("arguments"), Mapping) else {}
             res = registry.execute(tool_name, tool_args)
 
-            if res.get("reason") in {"tool_not_allowlisted", "unexpected_arguments", "max_tool_calls_exceeded"}:
+            if res.get("reason") in {
+                "tool_not_allowlisted",
+                "unexpected_arguments",
+                "max_tool_calls_exceeded",
+                "history_as_of_override_rejected",
+                "forecast_origin_override_rejected",
+            }:
                 state["rejected_tool_attempts"].append({"tool_name": safe_tool_name, "reason": res.get("reason")})
                 state["limitations"].append(f"已攔截非法或越權工具呼叫：{safe_tool_name}（{res.get('reason')}）。")
                 continue
@@ -582,7 +588,7 @@ class AirGuardAgent:
                     "model_version": str(fc.get("model_version") or "unknown"),
                     "dataset_version": fc.get("dataset_version"),
                     "feature_schema_version": fc.get("feature_schema_version"),
-                    "origin_at": str(fc.get("origin_at_utc") or fc.get("origin_at") or interpreted["as_of_utc"]),
+                    "origin_at": str(fc.get("origin_at_utc") or fc.get("origin_at") or fc_res.get("origin_at_utc") or ""),
                     "target_at": str(fc.get("target_at_utc") or fc.get("target_at") or ""),
                     "error_reference": fc.get("error_reference"),
                     "observation_age_hours": fc.get("observation_age_hours"),
@@ -704,11 +710,12 @@ class AirGuardAgent:
                     f"【環境部官方活動指引（{official_guidance_out['rule_version']}，{grp_zh}）】{official_guidance_out['guidance_text']}"
                 )
             if forecasts_out and not any(fc.get("error_reference") is None for fc in forecasts_out):
+                origin_label = forecasts_out[0].get("origin_at") or interpreted["as_of_utc"]
                 fc_str = "；".join(
-                    f"{fc['horizon_hours']}h 預測 PM2.5 {fc['pm25_ug_m3']} μg/m³（模型 {fc['model_version']}）"
+                    f"{fc['horizon_hours']}h 預測 PM2.5 {fc['pm25_ug_m3']} μg/m³（目標 {fc['target_at']}，模型 {fc['model_version']}）"
                     for fc in forecasts_out
                 )
-                parts.append(f"【W3 測站模型預測 PM2.5（非官方 AQI）】{fc_str}。")
+                parts.append(f"【W3 測站模型預測 PM2.5（非官方 AQI；起點 {origin_label}）】{fc_str}。")
             if win_res and win_res.get("ranking_reliable") is False:
                 parts.append("【時段比較】候選時段差異落於模型誤差範圍或證據不足，不強制排序為最佳時段。")
             if exposure_out and exposure_out.get("exposure_index_ug_h_m3") is not None:
