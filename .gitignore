@@ -17,6 +17,11 @@ node_modules/
 dist/
 build/
 coverage/
+playwright-report/
+test-results/
+blob-report/
+*.tsbuildinfo
+next-env.d.ts
 
 # Local data and model artifacts
 /data/raw/

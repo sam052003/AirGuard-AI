@@ -216,6 +216,96 @@ class SyntheticToolProvider:
             "retrieved_at_utc": entry.get("retrieved_at_utc", self._retrieved_at_utc),
         }
 
+    def fetch_pm25_history_range(
+        self,
+        *,
+        station_id: str,
+        start_at_utc: datetime,
+        end_at_utc: datetime,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """查詢指定 UTC 時間區間之合成歷史觀測；若超出合成資料涵蓋範圍，明確回報 historical_range_not_supported。"""
+        start_dt = _require_aware_utc(start_at_utc, name="start_at_utc")
+        end_dt = _require_aware_utc(end_at_utc, name="end_at_utc")
+        fault = self._faults.get("get_pm25_history")
+        if fault:
+            return {
+                "status": "unavailable",
+                "reason": fault,
+                "observations": [],
+                "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                "accessible_range": None,
+                "source_id": "AQX_P_13",
+                "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
+                "retrieved_at_utc": self._retrieved_at_utc,
+            }
+        entry = self._history_by_station.get(str(station_id))
+        if entry is None or entry.get("status") == "unavailable":
+            return {
+                "status": "unavailable",
+                "reason": str((entry or {}).get("reason") or "pm25_history_unavailable"),
+                "observations": [],
+                "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                "accessible_range": None,
+                "source_id": "AQX_P_13",
+                "source_url": (entry or {}).get("source_url", f"{DATASET_DETAIL_URL}/AQX_P_13"),
+                "retrieved_at_utc": (entry or {}).get("retrieved_at_utc", self._retrieved_at_utc),
+            }
+        all_obs = [dict(r) for r in entry.get("observations", [])]
+        parsed_rows: list[tuple[datetime, dict[str, Any]]] = []
+        for r in all_obs:
+            raw_ts = r.get("observed_at_utc")
+            if isinstance(raw_ts, str) and raw_ts.strip():
+                ts_norm = raw_ts.strip()
+                if ts_norm.endswith(("Z", "z")):
+                    ts_norm = ts_norm[:-1] + "+00:00"
+                try:
+                    dt = _require_aware_utc(datetime.fromisoformat(ts_norm), name="observed_at_utc")
+                    parsed_rows.append((dt, r))
+                except ValueError:
+                    continue
+        if not parsed_rows:
+            return {
+                "status": "unavailable",
+                "reason": "pm25_history_unavailable",
+                "observations": [],
+                "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                "accessible_range": None,
+                "source_id": "AQX_P_13",
+                "source_url": entry.get("source_url", f"{DATASET_DETAIL_URL}/AQX_P_13"),
+                "retrieved_at_utc": entry.get("retrieved_at_utc", self._retrieved_at_utc),
+            }
+        parsed_rows.sort(key=lambda pair: pair[0])
+        min_dt = parsed_rows[0][0]
+        max_dt = parsed_rows[-1][0]
+        accessible = {
+            "min_observed_at_utc": min_dt.isoformat(),
+            "max_observed_at_utc": max_dt.isoformat(),
+        }
+        # 若查詢起點早於本資料集可取得範圍，或整個查詢區間落在可取得範圍之外，不可假裝「該時段沒有觀測值」
+        if start_dt < min_dt or end_dt < min_dt or start_dt > max_dt:
+            return {
+                "status": "unavailable",
+                "reason": "historical_range_not_supported",
+                "observations": [],
+                "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                "accessible_range": accessible,
+                "source_id": "AQX_P_13",
+                "source_url": entry.get("source_url", f"{DATASET_DETAIL_URL}/AQX_P_13"),
+                "retrieved_at_utc": entry.get("retrieved_at_utc", self._retrieved_at_utc),
+            }
+        in_range = [r for dt, r in parsed_rows if start_dt <= dt <= end_dt]
+        return {
+            "status": "ok",
+            "reason": None,
+            "observations": in_range,
+            "quality": quality_summary(in_range),
+            "accessible_range": accessible,
+            "source_id": "AQX_P_13",
+            "source_url": entry.get("source_url", f"{DATASET_DETAIL_URL}/AQX_P_13"),
+            "retrieved_at_utc": entry.get("retrieved_at_utc", self._retrieved_at_utc),
+        }
+
     def run_pm25_forecast(
         self,
         *,
@@ -453,6 +543,96 @@ class LiveW1W3ToolProvider:
                 "reason": f"moenv_history_failed:{type(exc).__name__}",
                 "observations": [],
                 "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                "source_id": "AQX_P_13",
+                "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
+                "retrieved_at_utc": now_iso,
+            }
+
+    def fetch_pm25_history_range(
+        self,
+        *,
+        station_id: str,
+        start_at_utc: datetime,
+        end_at_utc: datetime,
+        max_pages: int = 5,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """透過受控分頁查詢 MOENV AQX_P_13 指定 UTC 時間區間；若查詢區間超出可取得分頁範圍，明確回報 historical_range_not_supported。"""
+        now_iso = datetime.now(UTC).isoformat()
+        try:
+            sid = validate_station_id(station_id)
+            start_dt = _require_aware_utc(start_at_utc, name="start_at_utc")
+            end_dt = _require_aware_utc(end_at_utc, name="end_at_utc")
+            eff_timeout = self._resolve_effective_timeout(timeout_sec)
+            client = self._get_client()
+            fetched = self._call_client_method(
+                client.fetch_pages,
+                "AQX_P_13",
+                timeout=eff_timeout,
+                limit=500,
+                max_pages=max(1, min(int(max_pages), 10)),
+                station_id=sid,
+                item_eng_name="PM2.5",
+            )
+            rows = parse_hourly_pm25(
+                fetched["records"],
+                on_duplicate="dedup_identical",
+                station_id=sid,
+            )
+            retrieved_iso = fetched["provenance"].get("retrieved_at_utc", now_iso)
+            if not rows:
+                return {
+                    "status": "unavailable",
+                    "reason": "pm25_history_unavailable",
+                    "observations": [],
+                    "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                    "accessible_range": None,
+                    "source_id": "AQX_P_13",
+                    "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
+                    "retrieved_at_utc": retrieved_iso,
+                }
+            parsed_rows: list[tuple[datetime, dict[str, Any]]] = []
+            for r in rows:
+                raw_ts = str(r.get("observed_at_utc") or "")
+                if raw_ts.endswith(("Z", "z")):
+                    raw_ts = raw_ts[:-1] + "+00:00"
+                parsed_rows.append((_require_aware_utc(datetime.fromisoformat(raw_ts), name="observed_at_utc"), r))
+            parsed_rows.sort(key=lambda pair: pair[0])
+            min_dt = parsed_rows[0][0]
+            max_dt = parsed_rows[-1][0]
+            accessible = {
+                "min_observed_at_utc": min_dt.isoformat(),
+                "max_observed_at_utc": max_dt.isoformat(),
+            }
+            if start_dt < min_dt or end_dt < min_dt or start_dt > max_dt:
+                return {
+                    "status": "unavailable",
+                    "reason": "historical_range_not_supported",
+                    "observations": [],
+                    "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                    "accessible_range": accessible,
+                    "source_id": "AQX_P_13",
+                    "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
+                    "retrieved_at_utc": retrieved_iso,
+                }
+            in_range = [r for dt, r in parsed_rows if start_dt <= dt <= end_dt]
+            return {
+                "status": "ok",
+                "reason": None,
+                "observations": in_range,
+                "quality": quality_summary(in_range),
+                "accessible_range": accessible,
+                "source_id": "AQX_P_13",
+                "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
+                "retrieved_at_utc": retrieved_iso,
+            }
+        except (ValueError, DataError, FetchError, OSError) as exc:
+            return {
+                "status": "unavailable",
+                "reason": f"moenv_history_failed:{type(exc).__name__}",
+                "observations": [],
+                "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                "accessible_range": None,
                 "source_id": "AQX_P_13",
                 "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
                 "retrieved_at_utc": now_iso,
