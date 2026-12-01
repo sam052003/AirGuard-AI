@@ -32,8 +32,10 @@ from .moenv import (
     MAX_VALID_PM25_UG_M3,
     TW,
     UTC,
+    VALID_PM25_UNITS,
     DataError,
     _timestamp,
+    has_synthetic_payload_content,
     is_synthetic_payload,
     load_raw_snapshot,
     parse_hourly_pm25,
@@ -187,6 +189,8 @@ def _apply_source_kind_policy(
         raise ValueError(f"不支援的 source_kind：{source_kind}（允許 {ALLOWED_SOURCE_KINDS}）")
     updated = dict(provenance)
     updated["dataset_schema"] = "AQX_P_13"
+    updated["is_raw_snapshot"] = bool(is_integrity_verified_snapshot)
+    updated["detected_synthetic"] = bool(detected_synthetic)
     updated["snapshot_integrity_verified"] = bool(is_integrity_verified_snapshot)
     updated["official_origin_independently_verified"] = False
 
@@ -199,7 +203,22 @@ def _apply_source_kind_policy(
         updated.setdefault("official_origin_evidence", "unverified_local_manifest_claim")
         return updated
 
-    if source_kind == "synthetic" or (source_kind == "auto" and detected_synthetic):
+    if source_kind == "synthetic":
+        if is_integrity_verified_snapshot and not detected_synthetic:
+            raise DataError(
+                "拒絕將非合成原始快照強制標記為 synthetic（禁止透過 --source-kind synthetic 繞過來源核對與 Frozen Split Manifest 驗證）"
+            )
+        updated["data_origin"] = "synthetic"
+        updated["source_id"] = "synthetic_aqx_p_13"
+        updated["source_url"] = None
+        updated["license_notes"] = None
+        updated["official_origin_evidence"] = "synthetic_test_data"
+        updated["authenticity_note"] = (
+            "Synthetic fixture/snapshot for offline testing only; NOT official MOENV observations."
+        )
+        return updated
+
+    if source_kind == "auto" and detected_synthetic:
         updated["data_origin"] = "synthetic"
         updated["source_id"] = "synthetic_aqx_p_13"
         updated["source_url"] = None
@@ -251,6 +270,9 @@ def _load_normalized_jsonl(
             raise DataError(f"JSONL 第 {line_no} 行 pollutant 不是 PM2.5")
         if str(rec.get("averaging_window") or "").lower() != "hourly":
             raise DataError(f"JSONL 第 {line_no} 行 averaging_window 不是 hourly，不可混用移動平均窗")
+        raw_unit = rec.get("unit") if rec.get("unit") is not None else rec.get("itemunit")
+        if raw_unit is not None and str(raw_unit).strip().replace(" ", "") not in VALID_PM25_UNITS:
+            raise DataError(f"JSONL 第 {line_no} 行 unit={raw_unit!r} 不是可辨識的 μg/m³，拒絕自動換算")
         sid = str(rec.get("station_id") or "").strip()
         if not sid:
             raise DataError(f"JSONL 第 {line_no} 行缺少 station_id")
@@ -281,6 +303,7 @@ def _load_normalized_jsonl(
             "station_name": rec.get("station_name"),
             "pollutant": "PM2.5",
             "value_ug_m3": fval,
+            "unit": "μg/m³",
             "quality_flag": flag,
             "observed_at_utc": obs_iso,
             "published_at_utc": None,
@@ -288,6 +311,7 @@ def _load_normalized_jsonl(
         })
     rows.sort(key=lambda r: (r["station_id"], r["observed_at_utc"]))
     detected_synthetic = is_synthetic_payload(path=jsonl_path, payload=rows)
+    payload_synthetic = has_synthetic_payload_content(rows)
     unique_stations = sorted({r["station_id"] for r in rows})
     base_prov = {
         "query_params_without_api_key": {"input": str(jsonl_path), "input_format": "normalized_jsonl"},
@@ -296,6 +320,7 @@ def _load_normalized_jsonl(
         "record_count": len(rows),
         "station_id": target_station or (unique_stations[0] if len(unique_stations) == 1 else None),
         "station_ids_present": unique_stations,
+        "payload_synthetic_marker": payload_synthetic,
         "license_notes": LICENSE_NOTES,
         "schema_version": W2_SCHEMA_VERSION,
     }
@@ -384,6 +409,7 @@ def load_hourly_pm25_source(
         max_valid_pm25_ug_m3=max_pm25,
     )
     detected_synthetic = is_synthetic_payload(path=input_path, payload=payload)
+    payload_synthetic = has_synthetic_payload_content(payload)
     unique_stations = sorted({r["station_id"] for r in rows})
     base_prov = {
         "query_params_without_api_key": {"input": str(input_path), "input_format": "aqx_p_13_json"},
@@ -392,6 +418,7 @@ def load_hourly_pm25_source(
         "record_count": len(rows),
         "station_id": validated_station or (unique_stations[0] if len(unique_stations) == 1 else None),
         "station_ids_present": unique_stations,
+        "payload_synthetic_marker": payload_synthetic,
         "license_notes": LICENSE_NOTES,
         "schema_version": W2_SCHEMA_VERSION,
     }

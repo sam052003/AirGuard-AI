@@ -1,4 +1,23 @@
-# AirGuard AI W1 locked runtime dependencies
+# AirGuard AI W1-W3 locked runtime dependencies (single pip constraints lockfile)
 # Managed per docs/dependency-policy.md
-# Package: python-dotenv (BSD-3-Clause) — loads local .env without overriding existing system environment variables
+# Install via: python -m pip install -c requirements.lock.txt -e .
+#
+# Direct & transitive dependencies (licenses & compatibility verified for Python 3.10-3.14, Windows & Linux):
+# - python-dotenv (BSD-3-Clause): loads local .env without overriding non-empty system env vars
+# - numpy (BSD-3-Clause): numerical arrays for time-series features and ML inputs
+# - scipy (BSD-3-Clause): linear algebra / sparse support required by scikit-learn & xgboost
+# - scikit-learn (BSD-3-Clause): Pipeline, SimpleImputer, StandardScaler, Ridge, RandomForestRegressor
+# - joblib (BSD-3-Clause): model artifact serialization / parallel estimators
+# - threadpoolctl (BSD-3-Clause): BLAS/OpenMP threadpool control required by scikit-learn
+# - xgboost (Apache-2.0): XGBRegressor gradient boosted trees
+# - nvidia-nccl-cu12 (NVIDIA Proprietary / redistribution wheel): Linux-only runtime requirement declared by xgboost 3.2.0
 python-dotenv==1.2.4
+numpy==2.2.6; python_version < "3.11"
+numpy==2.4.4; python_version >= "3.11"
+scipy==1.15.3; python_version < "3.11"
+scipy==1.17.1; python_version >= "3.11"
+scikit-learn==1.7.2
+joblib==1.5.3
+threadpoolctl==3.8.0
+xgboost==3.2.0
+nvidia-nccl-cu12==2.32.7; platform_system == "Linux"
