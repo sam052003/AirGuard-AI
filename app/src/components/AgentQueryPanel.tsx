@@ -30,34 +30,76 @@ export function AgentQueryPanel({
   const [queryText, setQueryText] = useState("2 小時後慢跑 40 分鐘，目前適合嗎？");
   const [submitting, setSubmitting] = useState(false);
   const [response, setResponse] = useState<AgentQueryResponse | null>(null);
+  const [responseContextKey, setResponseContextKey] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showTrace, setShowTrace] = useState(false);
+
+  const reqSeqRef = React.useRef<number>(0);
+  const abortRef = React.useRef<AbortController | null>(null);
+  const currentContextKey = `${mode}|${scenario}|${stationId}|${populationGroup}`;
+
+  React.useEffect(() => {
+    // 切換測站／模式／情境／族群時，立即中止舊 Agent 查詢並清空前一情境回覆，防止跨模式／跨站污染
+    abortRef.current?.abort();
+    abortRef.current = null;
+    reqSeqRef.current += 1;
+    setSubmitting(false);
+    setResponse(null);
+    setResponseContextKey("");
+    setErrorMsg(null);
+    setShowTrace(false);
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [currentContextKey]);
 
   const runQuery = async (textToRun: string) => {
     const trimmed = textToRun.trim();
     if (!trimmed) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++reqSeqRef.current;
+    const capturedContextKey = currentContextKey;
+
     setSubmitting(true);
     setErrorMsg(null);
-    const res = await postAgentQuery({
-      query_text: trimmed,
-      station_id: stationId,
-      city: "臺中市",
-      activity_type: "jogging",
-      population_group: populationGroup,
-      mode,
-      scenario,
-    });
+    const res = await postAgentQuery(
+      {
+        query_text: trimmed,
+        station_id: stationId,
+        city: "臺中市",
+        activity_type: "jogging",
+        population_group: populationGroup,
+        mode,
+        scenario,
+      },
+      controller.signal,
+    );
+
+    if (controller.signal.aborted || seq !== reqSeqRef.current || res.aborted) {
+      return;
+    }
+
     setSubmitting(false);
     if (res.offline) {
       setErrorMsg(res.errorMessage);
       return;
     }
     if (res.data) {
+      const respStation = res.data.official_aqi?.station_id;
+      if (respStation && respStation !== stationId) {
+        setErrorMsg("後端回覆之測站與目前選取測站不一致，已拒絕顯示。");
+        return;
+      }
       setResponse(res.data);
+      setResponseContextKey(capturedContextKey);
     } else {
       setErrorMsg(res.errorMessage || "Agent 查詢失敗。");
     }
   };
+
+  const safeResponse = responseContextKey === currentContextKey ? response : null;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -127,57 +169,57 @@ export function AgentQueryPanel({
         </div>
       )}
 
-      {response && (
+      {safeResponse && (
         <div data-testid="agent-response-card" className="mt-5 space-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <span
                 data-testid="agent-status-badge"
                 className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                  response.status === "ok"
+                  safeResponse.status === "ok"
                     ? "bg-emerald-100 text-emerald-900"
-                    : response.status === "partial"
+                    : safeResponse.status === "partial"
                       ? "bg-amber-100 text-amber-950"
-                      : response.status === "out_of_horizon"
+                      : safeResponse.status === "out_of_horizon"
                         ? "bg-orange-100 text-orange-950"
                         : "bg-rose-100 text-rose-900"
                 }`}
               >
-                狀態：{response.status}
+                狀態：{safeResponse.status}
               </span>
               <span className="rounded-full border border-indigo-200 bg-white px-2.5 py-0.5 text-xs font-medium text-indigo-800">
-                Planner：{response.planner_mode === "rule_only" ? "Rule-only（確定性規則編排）" : response.planner_mode}
+                Planner：{safeResponse.planner_mode === "rule_only" ? "Rule-only（確定性規則編排）" : safeResponse.planner_mode}
               </span>
               <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600">
                 <ShieldCheck className="h-3.5 w-3.5 text-teal-600" aria-hidden="true" />
-                verify_output：{response.verification.passed ? "通過" : "已攔截降級"}
+                verify_output：{safeResponse.verification.passed ? "通過" : "已攔截降級"}
               </span>
             </div>
-            <span className="tabular-nums text-[11px] text-slate-500">trace_id：{response.trace_id}</span>
+            <span className="tabular-nums text-[11px] text-slate-500">trace_id：{safeResponse.trace_id}</span>
           </div>
 
-          {response.recommendation && (
+          {safeResponse.recommendation && (
             <div className="rounded-xl border border-slate-200 bg-white p-3.5 text-sm leading-relaxed text-slate-800">
-              {response.recommendation}
+              {safeResponse.recommendation}
             </div>
           )}
 
-          {response.clarification_prompts && response.clarification_prompts.length > 0 && (
+          {safeResponse.clarification_prompts && safeResponse.clarification_prompts.length > 0 && (
             <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
               <p className="font-semibold">需要補充條件：</p>
               <ul className="mt-1 list-disc space-y-0.5 pl-4">
-                {response.clarification_prompts.map((p, i) => (
+                {safeResponse.clarification_prompts.map((p, i) => (
                   <li key={i}>{p}</li>
                 ))}
               </ul>
             </div>
           )}
 
-          {response.limitations && response.limitations.length > 0 && (
+          {safeResponse.limitations && safeResponse.limitations.length > 0 && (
             <div className="rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-700">
               <p className="font-semibold text-slate-900">資料與安全限制說明：</p>
               <ul className="mt-1 list-disc space-y-0.5 pl-4">
-                {response.limitations.map((lim, i) => (
+                {safeResponse.limitations.map((lim, i) => (
                   <li key={i}>{lim}</li>
                 ))}
               </ul>
@@ -185,10 +227,10 @@ export function AgentQueryPanel({
           )}
 
           {/* 官方來源引用卡 */}
-          {response.sources && response.sources.length > 0 && (
+          {safeResponse.sources && safeResponse.sources.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="font-semibold text-slate-700">官方來源：</span>
-              {response.sources.map((src, i) => (
+              {safeResponse.sources.map((src, i) => (
                 <a
                   key={`${src.source_id}-${i}`}
                   href={src.source_url}
@@ -204,7 +246,7 @@ export function AgentQueryPanel({
           )}
 
           {/* 可展開之去敏 Tool Trace */}
-          {response.tool_trace && response.tool_trace.length > 0 && (
+          {safeResponse.tool_trace && safeResponse.tool_trace.length > 0 && (
             <div>
               <button
                 type="button"
@@ -212,7 +254,7 @@ export function AgentQueryPanel({
                 className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900"
               >
                 {showTrace ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                {showTrace ? "收合去敏 Tool Trace" : `展開去敏 Tool Trace（共 ${response.tool_trace.length} 步）`}
+                {showTrace ? "收合去敏 Tool Trace" : `展開去敏 Tool Trace（共 ${safeResponse.tool_trace.length} 步）`}
               </button>
               {showTrace && (
                 <div className="mt-2 overflow-x-auto rounded-lg border border-slate-200 bg-white p-2">
@@ -227,7 +269,7 @@ export function AgentQueryPanel({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 tabular-nums">
-                      {response.tool_trace.map((t) => (
+                      {safeResponse.tool_trace.map((t) => (
                         <tr key={t.step}>
                           <td className="py-1 pr-2 text-slate-500">{t.step}</td>
                           <td className="py-1 pr-2 font-mono text-slate-800">{t.tool_name}</td>

@@ -274,6 +274,12 @@ def _parse_explicit_aware_utc(raw: Any, *, name: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def align_utc_hour_slot(dt: datetime | str) -> datetime:
+    """將 UTC 伺服器當前時間對齊至已完成之 UTC 逐時整點（minute=second=microsecond=0），供 W3 逐時特徵查詢使用。"""
+    utc_dt = _parse_explicit_aware_utc(dt, name="server_time_utc")
+    return utc_dt.replace(minute=0, second=0, microsecond=0)
+
+
 def _is_sensitive_key(key: str) -> bool:
     """依參數鍵名判斷是否屬於敏感資訊欄位（不依賴值格式前綴）。"""
     norm = re.sub(r"[^a-z0-9]+", "_", str(key).lower()).strip("_")
@@ -703,6 +709,31 @@ def verify_agent_output(
                 downgrade_to="unavailable",
             )
 
+    ref_forecast_origin_raw = (
+        (tool_evidence or {}).get("request_forecast_origin_utc")
+        or (interp_req.get("forecast_origin_utc") if isinstance(interp_req, Mapping) else None)
+    )
+    ref_forecast_origin_dt: datetime | None = ref_as_of_dt
+    if ref_forecast_origin_raw is not None:
+        try:
+            ref_forecast_origin_dt = _parse_explicit_aware_utc(
+                ref_forecast_origin_raw, name="request_forecast_origin_utc"
+            )
+            if ref_as_of_dt is not None:
+                delta_sec = (ref_as_of_dt - ref_forecast_origin_dt).total_seconds()
+                if delta_sec < 0.0 or delta_sec >= 3600.0:
+                    _add_violation(
+                        "forecast_origin_mismatch",
+                        f"預測整點起點（{ref_forecast_origin_dt.isoformat()}）與伺服器基準時間（{ref_as_of_dt.isoformat()}）差距超出單小時時槽範圍。",
+                        downgrade_to="unavailable",
+                    )
+        except (ValueError, DataError):
+            _add_violation(
+                "invalid_forecast_timestamp",
+                f"伺服器預測整點起點（{ref_forecast_origin_raw!r}）格式不合法。",
+                downgrade_to="unavailable",
+            )
+
     forecasts = response.get("forecasts") or []
     has_ev_forecasts_key = bool(tool_evidence and "forecasts_by_horizon" in tool_evidence)
     ev_forecasts = (tool_evidence or {}).get("forecasts_by_horizon") or {}
@@ -746,10 +777,10 @@ def verify_agent_output(
         except ValueError as exc:
             _add_violation("invalid_forecast_timestamp", f"forecast {h}h 缺少含明確時區之 target_at：{exc}", downgrade_to="unavailable")
 
-        if origin_dt is not None and ref_as_of_dt is not None and origin_dt != ref_as_of_dt:
+        if origin_dt is not None and ref_forecast_origin_dt is not None and origin_dt != ref_forecast_origin_dt:
             _add_violation(
                 "forecast_origin_mismatch",
-                f"forecast {h}h 的預測起點（{origin_dt.isoformat()}）與原始查詢基準時間（{ref_as_of_dt.isoformat()}）不一致。",
+                f"forecast {h}h 的預測起點（{origin_dt.isoformat()}）與伺服器鎖定預測起點（{ref_forecast_origin_dt.isoformat()}）不一致。",
                 downgrade_to="unavailable",
             )
         if origin_dt is not None and target_dt is not None and h in ALLOWED_HORIZONS:
@@ -960,10 +991,10 @@ def verify_agent_output(
             except ValueError as exc:
                 _add_violation("invalid_window_timestamp", f"considered_windows {wh}h 目標時間無效：{exc}", downgrade_to="unavailable")
             else:
-                if ref_as_of_dt is not None and w_target_dt != ref_as_of_dt + timedelta(hours=int(wh)):
+                if ref_forecast_origin_dt is not None and w_target_dt != ref_forecast_origin_dt + timedelta(hours=int(wh)):
                     _add_violation(
                         "window_target_mismatch",
-                        f"considered_windows {wh}h 的目標時間（{w_target_dt.isoformat()}）與原始查詢基準 + {wh}h 不一致。",
+                        f"considered_windows {wh}h 的目標時間（{w_target_dt.isoformat()}）與伺服器鎖定預測起點 + {wh}h 不一致。",
                         downgrade_to="unavailable",
                     )
 
@@ -1048,6 +1079,7 @@ class ToolRegistry:
         executor: BoundedTimeoutExecutor | None = None,
         max_hung_workers: int | None = None,
         request_as_of_utc: datetime | str | None = None,
+        request_forecast_origin_utc: datetime | str | None = None,
         request_population_group: str | None = None,
         max_aqi_age_hours: int = DEFAULT_MAX_AQI_AGE_HOURS,
         trace_id: str | None = None,
@@ -1098,11 +1130,23 @@ class ToolRegistry:
         else:
             self._executor = DEFAULT_TOOL_EXECUTOR
 
-        # 伺服器端不可覆寫之請求安全上下文（基準時間、族群、新鮮度門檻；時間必須含明確時區並正規化至 UTC）
+        # 伺服器端不可覆寫之請求安全上下文（基準時間、整點預測起點、族群、新鮮度門檻；時間必須含明確時區並正規化至 UTC）
         if request_as_of_utc is None:
             self._request_as_of_utc = datetime.now(UTC)
         else:
             self._request_as_of_utc = _parse_explicit_aware_utc(request_as_of_utc, name="request_as_of_utc")
+        if request_forecast_origin_utc is None:
+            self._request_forecast_origin_utc = self._request_as_of_utc
+        else:
+            fc_orig = _parse_explicit_aware_utc(
+                request_forecast_origin_utc, name="request_forecast_origin_utc"
+            )
+            if fc_orig.minute != 0 or fc_orig.second != 0 or fc_orig.microsecond != 0:
+                raise ValueError("request_forecast_origin_utc 必須對齊 UTC 整點（minute=second=microsecond=0）")
+            delta_s = (self._request_as_of_utc - fc_orig).total_seconds()
+            if delta_s < 0.0 or delta_s >= 3600.0:
+                raise ValueError("request_forecast_origin_utc 必須為 request_as_of_utc 所屬之已完成 UTC 整點時槽")
+            self._request_forecast_origin_utc = fc_orig
         self._request_population_group = str(request_population_group) if request_population_group is not None else None
         self._max_aqi_age_hours = max_aqi_age_hours
 
@@ -1123,6 +1167,7 @@ class ToolRegistry:
         snapshot: dict[str, Any] = {
             "verified_station_id": sid,
             "request_as_of_utc": self._request_as_of_utc.isoformat(),
+            "request_forecast_origin_utc": self._request_forecast_origin_utc.isoformat(),
             "request_population_group": self._request_population_group,
             "max_aqi_age_hours": self._max_aqi_age_hours,
             "forecasts_by_horizon": {},
@@ -1396,27 +1441,27 @@ class ToolRegistry:
                 {"tool_name": "get_pm25_history", "station_id": sid},
             )
 
-        # forecast_pm25
+        # forecast_pm25（由伺服器鎖定整點預測起點，仍嚴格禁止 LLM 改寫或覆蓋起點）
         sid = validate_station_id(str(args.get("station_id") or ""))
         origin_raw = args.get("origin_at_utc")
         if origin_raw is not None:
             origin_dt = _parse_explicit_aware_utc(origin_raw, name="origin_at_utc")
-            if origin_dt != self._request_as_of_utc:
+            if origin_dt != self._request_forecast_origin_utc:
                 return (
                     None,
                     {
                         "status": "unavailable",
                         "reason": "forecast_origin_override_rejected",
                         "station_id": sid,
-                        "origin_at_utc": self._request_as_of_utc.isoformat(),
+                        "origin_at_utc": self._request_forecast_origin_utc.isoformat(),
                         "forecasts": [],
                         "limitations": [
-                            f"拒絕由 LLM 改用其他預測起點（傳入 {origin_dt.isoformat()}，與原始查詢基準 {self._request_as_of_utc.isoformat()} 不符）。"
+                            f"拒絕由 LLM 改用其他預測起點（傳入 {origin_dt.isoformat()}，與伺服器鎖定預測起點 {self._request_forecast_origin_utc.isoformat()} 不符）。"
                         ],
                     },
                     {},
                 )
-        origin_dt = self._request_as_of_utc
+        origin_dt = self._request_forecast_origin_utc
         horizons = args.get("horizons", list(ALLOWED_HORIZONS))
         if not isinstance(horizons, Sequence) or isinstance(horizons, (str, bytes)) or not horizons:
             raise ValueError("horizons 必須為非空陣列")
@@ -1500,14 +1545,51 @@ class ToolRegistry:
 
         if tname == "forecast_pm25":
             sid = str(commit_meta["station_id"])
+            expected_origin = self._request_forecast_origin_utc
             if result.get("status") == "ok":
+                # 防止 UTC 整點對齊（floor）掩蓋實際觀測已過期：以真實伺服器時間 server_now 複查最新有效觀測年齡
+                df_meta = result.get("data_freshness")
+                if isinstance(df_meta, Mapping) and df_meta.get("latest_valid_observed_at_utc"):
+                    try:
+                        latest_obs_dt = _parse_explicit_aware_utc(
+                            df_meta["latest_valid_observed_at_utc"],
+                            name="latest_valid_observed_at_utc",
+                        )
+                    except ValueError:
+                        return {
+                            "status": "unavailable",
+                            "reason": "forecast_timestamp_mismatch",
+                            "station_id": sid,
+                            "origin_at_utc": expected_origin.isoformat(),
+                            "forecasts": [],
+                            "limitations": ["模型回傳之最新有效觀測時間格式無效，已拒絕該預測結果。"],
+                        }
+                    max_age_h = float(df_meta.get("max_observation_age_hours") or 2)
+                    wall_age_h = (self._request_as_of_utc - latest_obs_dt).total_seconds() / 3600.0
+                    if wall_age_h > max_age_h + 1e-6:
+                        return {
+                            "status": "unavailable",
+                            "reason": "stale_observations",
+                            "station_id": sid,
+                            "origin_at_utc": expected_origin.isoformat(),
+                            "data_freshness": {
+                                **dict(df_meta),
+                                "freshness_status": "stale_observations",
+                                "wall_clock_observation_age_hours": round(wall_age_h, 3),
+                            },
+                            "forecasts": [],
+                            "limitations": [
+                                f"最新有效逐時觀測（{latest_obs_dt.isoformat()}）距伺服器當前時間（{self._request_as_of_utc.isoformat()}）"
+                                f"已逾 {wall_age_h:.2f} 小時（上限 {max_age_h:g} 小時）；UTC 整點對齊不可掩蓋過期資料，已拒絕預測。"
+                            ],
+                        }
                 fcs = result.get("forecasts") or []
                 if not isinstance(fcs, list):
                     return {
                         "status": "unavailable",
                         "reason": "forecast_timestamp_mismatch",
                         "station_id": sid,
-                        "origin_at_utc": self._request_as_of_utc.isoformat(),
+                        "origin_at_utc": expected_origin.isoformat(),
                         "forecasts": [],
                         "limitations": ["模型回傳 forecasts 格式異常，已拒絕該預測結果。"],
                     }
@@ -1521,7 +1603,7 @@ class ToolRegistry:
                             "status": "unavailable",
                             "reason": "station_id_mismatch",
                             "station_id": sid,
-                            "origin_at_utc": self._request_as_of_utc.isoformat(),
+                            "origin_at_utc": expected_origin.isoformat(),
                             "forecasts": [],
                             "limitations": [f"模型回傳測站代碼（{fc_sid}）與請求測站（{sid}）不一致，已拒絕該預測結果。"],
                         }
@@ -1531,7 +1613,7 @@ class ToolRegistry:
                             "status": "unavailable",
                             "reason": "out_of_horizon_forecast",
                             "station_id": sid,
-                            "origin_at_utc": self._request_as_of_utc.isoformat(),
+                            "origin_at_utc": expected_origin.isoformat(),
                             "forecasts": [],
                             "limitations": [f"模型回傳不支援時距 {h_val}h，已拒絕該預測結果。"],
                         }
@@ -1545,20 +1627,20 @@ class ToolRegistry:
                             "status": "unavailable",
                             "reason": "forecast_timestamp_mismatch",
                             "station_id": sid,
-                            "origin_at_utc": self._request_as_of_utc.isoformat(),
+                            "origin_at_utc": expected_origin.isoformat(),
                             "forecasts": [],
                             "limitations": ["模型回傳之預測起點或目標時間缺少明確時區或格式無效，已拒絕該預測結果。"],
                         }
-                    if fc_orig_dt != self._request_as_of_utc or fc_tgt_dt != self._request_as_of_utc + timedelta(hours=h_val):
+                    if fc_orig_dt != expected_origin or fc_tgt_dt != expected_origin + timedelta(hours=h_val):
                         return {
                             "status": "unavailable",
                             "reason": "forecast_timestamp_mismatch",
                             "station_id": sid,
-                            "origin_at_utc": self._request_as_of_utc.isoformat(),
+                            "origin_at_utc": expected_origin.isoformat(),
                             "forecasts": [],
                             "limitations": [
                                 f"模型回傳之 {h_val}h 預測時間（origin={fc_orig_dt.isoformat()}, target={fc_tgt_dt.isoformat()}）"
-                                f"與原始查詢基準（{self._request_as_of_utc.isoformat()}）不一致，已拒絕該預測結果。"
+                                f"與伺服器鎖定預測起點（{expected_origin.isoformat()}）不一致，已拒絕該預測結果。"
                             ],
                         }
                     norm_item = dict(fc)
@@ -1566,7 +1648,7 @@ class ToolRegistry:
                     norm_item["target_at_utc"] = fc_tgt_dt.isoformat()
                     normalized_fcs.append(norm_item)
                 stored_fc = copy.deepcopy(result)
-                stored_fc["origin_at_utc"] = self._request_as_of_utc.isoformat()
+                stored_fc["origin_at_utc"] = expected_origin.isoformat()
                 stored_fc["forecasts"] = normalized_fcs
                 self._verified_forecasts_by_station[sid] = stored_fc
                 return stored_fc

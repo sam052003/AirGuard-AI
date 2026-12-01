@@ -1,17 +1,24 @@
 """W5｜FastAPI HTTP 端點、安全邊界、失效降級與契約一致性測試（全離線合成，不需 API Key）。"""
 from __future__ import annotations
 
+import io
 import json
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from airguard.agent import SyntheticToolProvider
+from airguard.agent import LiveW1W3ToolProvider, SyntheticToolProvider, ToolRegistry
 from airguard.api import AirGuardAPIService, create_app
+from airguard.ml import main as ml_cli_main
+from airguard.moenv import UTC, parse_hourly_pm25
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+FIXTURES_DIR = REPO_ROOT / "data" / "fixtures"
 REPORT_SCHEMA = json.loads((REPO_ROOT / "docs" / "schemas" / "report.schema.json").read_text(encoding="utf-8"))
 W5_SCHEMA = json.loads((REPO_ROOT / "docs" / "schemas" / "w5-api.schema.json").read_text(encoding="utf-8"))
 
@@ -349,6 +356,379 @@ class FastAPIW5Tests(unittest.TestCase):
             "/api/v1/agent/query",
         ):
             self.assertIn(path, openapi["paths"])
+
+        # 5) Streaming body cap（無 Content-Length 時逐塊計數並於超過上限時回傳 413）
+        def _chunked_big():
+            yield b'{"query_text":"'
+            yield b"a" * 300
+            yield b'"}'
+
+        r_stream_big = small_client.post(
+            "/api/v1/agent/query",
+            content=_chunked_big(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(r_stream_big.status_code, 413)
+
+    def test_blocker1_future_activity_never_substitutes_current_or_history_observations(self):
+        # 1) ChatGPT Review 原始重現案例：missing_model + 未來 +1h + 1h -> 絕不可用當下 AQX_P_432 或歷史 AQX_P_13 冒充 100% 覆蓋
+        r_mm_1h = self.client.post(
+            "/api/v1/activity/estimate",
+            json={
+                "station_id": "32",
+                "population_group": "general",
+                "candidate_horizons": [1],
+                "duration_hours": 1.0,
+                "mode": "synthetic_demo",
+                "scenario": "missing_model",
+            },
+        )
+        self.assertEqual(r_mm_1h.status_code, 503)
+        b_mm_1h = r_mm_1h.json()
+        self.assertEqual(b_mm_1h["status"], "unavailable")
+        self.assertIsNone(b_mm_1h["window_comparison"])
+        exp1 = b_mm_1h["exposure_estimate"]
+        self.assertEqual(exp1["status"], "unavailable")
+        self.assertIsNone(exp1["exposure_index_ug_h_m3"])
+        self.assertEqual(exp1["coverage_ratio"], 0.0)
+        self.assertEqual(exp1["verified_future_coverage_ratio"], 0.0)
+        self.assertEqual(exp1["covered_duration_h"], 0.0)
+        self.assertIsNone(exp1["segments"][0]["concentration_ug_m3"])
+        self.assertNotIn("AQX_P_432", exp1["segments"][0]["concentration_source"])
+        self.assertNotIn("AQX_P_13", exp1["segments"][0]["concentration_source"])
+
+        # 2) missing_model + 未來 +1h + 2h -> 0% 覆蓋、兩段皆為 null
+        r_mm_2h = self.client.post(
+            "/api/v1/activity/estimate",
+            json={
+                "station_id": "32",
+                "population_group": "general",
+                "candidate_horizons": [1],
+                "duration_hours": 2.0,
+                "mode": "synthetic_demo",
+                "scenario": "missing_model",
+            },
+        )
+        self.assertEqual(r_mm_2h.status_code, 503)
+        exp2 = r_mm_2h.json()["exposure_estimate"]
+        self.assertIsNone(exp2["exposure_index_ug_h_m3"])
+        self.assertEqual(exp2["coverage_ratio"], 0.0)
+        self.assertEqual(exp2["missing_duration_h"], 2.0)
+
+        # 3) 明確傳入 source_preference="official_observed_pm25" 或 "history" 用於未來時段 -> 422 拒絕偷換
+        for bad_pref in ("official_observed_pm25", "history"):
+            r_pref = self.client.post(
+                "/api/v1/activity/estimate",
+                json={
+                    "station_id": "32",
+                    "population_group": "general",
+                    "candidate_horizons": [1],
+                    "duration_hours": 1.0,
+                    "source_preference": bad_pref,
+                    "mode": "synthetic_demo",
+                },
+            )
+            self.assertEqual(r_pref.status_code, 422)
+            bp = r_pref.json()
+            self.assertEqual(bp["status"], "needs_input")
+            self.assertEqual(bp["reason"], "future_window_requires_verified_forecast")
+            self.assertIsNone(bp["exposure_estimate"])
+
+        # 4) Live provider 僅有歷史與過期/快取 AQI、缺少未來預測 -> 503 unavailable、coverage_ratio=0
+        now_dt = datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC)
+        hist_only_provider = SyntheticToolProvider(
+            aqi_by_station={
+                "32": {
+                    "source_id": "AQX_P_432",
+                    "station_id": "32",
+                    "station_name": "西屯",
+                    "official_aqi": 72,
+                    "observed_pm25_ug_m3": 24.0,
+                    "published_at_utc": (now_dt - timedelta(hours=5)).isoformat(),
+                    "retrieved_at_utc": now_dt.isoformat(),
+                    "is_cached": True,
+                }
+            },
+            history_by_station={
+                "32": {
+                    "status": "ok",
+                    "observations": [
+                        {
+                            "station_id": "32",
+                            "observed_at_utc": (now_dt - timedelta(hours=i)).isoformat(),
+                            "value_ug_m3": 20.0 + i,
+                            "unit": "μg/m³",
+                            "quality_flag": "ok",
+                        }
+                        for i in range(24, -1, -1)
+                    ],
+                }
+            },
+            forecast_by_station={},
+        )
+        live_no_fc_svc = AirGuardAPIService(
+            default_mode="live",
+            live_provider=hist_only_provider,
+            now_fn=lambda: now_dt,
+            env_file=Path("nonexistent_test.env"),
+        )
+        live_client = TestClient(create_app(service=live_no_fc_svc))
+        r_live = live_client.post(
+            "/api/v1/activity/estimate",
+            json={"station_id": "32", "population_group": "general", "candidate_horizons": [1, 3], "duration_hours": 1.0, "mode": "live"},
+        )
+        self.assertEqual(r_live.status_code, 503)
+        bl = r_live.json()
+        self.assertEqual(bl["status"], "unavailable")
+        self.assertEqual(bl["exposure_estimate"]["coverage_ratio"], 0.0)
+        self.assertIsNone(bl["exposure_estimate"]["exposure_index_ug_h_m3"])
+
+        # 5) stale_aqi 情境下若有合法 W3 預測：官方指引降級，但未來暴露僅用模型預測（不混用過期 AQI PM2.5）
+        r_stale_with_fc = self.client.post(
+            "/api/v1/activity/estimate",
+            json={"station_id": "32", "population_group": "general", "candidate_horizons": [1, 3], "duration_hours": 1.0, "mode": "synthetic_demo", "scenario": "stale_aqi"},
+        )
+        self.assertEqual(r_stale_with_fc.status_code, 200)
+        bs = r_stale_with_fc.json()
+        self.assertEqual(bs["status"], "partial")
+        self.assertEqual(bs["official_guidance"]["status"], "unavailable")
+        self.assertTrue(bs["exposure_estimate"]["segments"][0]["concentration_source"].startswith("model_pm25:"))
+
+    def test_major3_live_forecast_utc_hourly_slot_alignment_and_anti_masking_staleness(self):
+        # 建立真實 W3 合成模型封包（測站 999），驗證 live 模式非整點伺服器時間（如 14:35:12 UTC）能正確對齊整點時槽並防止掩蓋過期
+        payload = json.loads((FIXTURES_DIR / "aqx_p_13_ml_synthetic.json").read_text(encoding="utf-8"))
+        # 取得合成 fixture 最後一筆合法觀測時間（2026-10-10T03:00:00+00:00 -> 將其平移對齊至 2026-12-01T14:00:00+00:00 進行整合測試）
+        # 更直接：直接以 fixture 原日期最後整點 2026-10-10T03:00:00Z + 35m12s -> server_now = 2026-10-10T03:35:12.654321Z！
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bundle_dir = Path(tmpdir) / "bundle_999"
+            with redirect_stdout(io.StringIO()):
+                rc = ml_cli_main([
+                    "--input", str(FIXTURES_DIR / "aqx_p_13_ml_synthetic.json"),
+                    "--rolling-folds", "2",
+                    "--fast-grid",
+                    "--source-kind", "synthetic",
+                    "--save-models-dir", str(bundle_dir),
+                ])
+            self.assertEqual(rc, 0)
+
+            class _FakeHourlyMOENVClient:
+                def fetch(self, dataset, **kwargs):
+                    if dataset == "AQX_P_07":
+                        return {"records": [{"siteid": "999", "sitename": "西屯測試站", "county": "臺中市", "twd97lon": "120.6169", "twd97lat": "24.1622"}]}
+                    if dataset == "AQX_P_432":
+                        # 2026-10-10 11:00 TST == 2026-10-10 03:00 UTC（與 server_now 03:35:12 UTC 相差 35 分鐘 -> current）
+                        return {"records": [{"siteid": "999", "sitename": "西屯測試站", "county": "臺中市", "aqi": "56", "pm2.5": "16.5", "publishtime": "2026/10/10 11:00:00"}]}
+                    raise AssertionError(f"Unexpected dataset {dataset}")
+
+                def fetch_pages(self, dataset, **kwargs):
+                    return {"records": payload["records"], "provenance": {"retrieved_at_utc": "2026-10-10T03:35:12+00:00"}}
+
+            live_provider = LiveW1W3ToolProvider(
+                client=_FakeHourlyMOENVClient(),  # type: ignore[arg-type]
+                model_bundle_dir=bundle_dir,
+            )
+
+            # 1) 非整點伺服器時間 03:35:12.654321 UTC，而觀測為 03:00 / 02:00 / ... 整點 -> 必須成功對齊 03:00 UTC 並產出 1/3/6h 預測
+            server_now_fresh = datetime(2026, 10, 10, 3, 35, 12, 654321, tzinfo=UTC)
+            svc_fresh = AirGuardAPIService(
+                default_mode="live",
+                live_provider=live_provider,
+                now_fn=lambda: server_now_fresh,
+                env_file=Path("nonexistent_test.env"),
+            )
+            client_fresh = TestClient(create_app(service=svc_fresh))
+            r_fc = client_fresh.post(
+                "/api/v1/forecast",
+                json={"station_id": "999", "horizons": [1, 3, 6], "mode": "live"},
+            )
+            self.assertEqual(r_fc.status_code, 200)
+            bf = r_fc.json()
+            self.assertEqual(bf["status"], "ok")
+            self.assertEqual(bf["server_time_utc"], server_now_fresh.isoformat())
+            self.assertEqual(bf["origin_at_utc"], "2026-10-10T03:00:00+00:00")
+            self.assertEqual(bf["latest_valid_observed_at_utc"], "2026-10-10T03:00:00+00:00")
+            self.assertGreater(bf["slot_alignment_lag_minutes"], 35.0)
+            self.assertEqual([f["horizon_hours"] for f in bf["forecasts"]], [1, 3, 6])
+            self.assertEqual([f["target_at"] for f in bf["forecasts"]], [
+                "2026-10-10T04:00:00+00:00",
+                "2026-10-10T06:00:00+00:00",
+                "2026-10-10T09:00:00+00:00",
+            ])
+
+            # 2) Agent 端點同步支援非整點 server_now + 整點 forecast_origin，並通過 verify_output
+            r_ag = client_fresh.post(
+                "/api/v1/agent/query",
+                json={
+                    "query_text": "查詢測站 999 未來 1h 與 3h 預測",
+                    "station_id": "999",
+                    "city": "臺中市",
+                    "population_group": "general",
+                    "timezone": "Asia/Taipei",
+                    "mode": "live",
+                },
+            )
+            self.assertEqual(r_ag.status_code, 200)
+            bag = r_ag.json()
+            self.assertEqual(bag["status"], "ok")
+            self.assertTrue(bag["verification"]["passed"])
+            self.assertEqual(bag["forecasts"][0]["origin_at"], "2026-10-10T03:00:00+00:00")
+
+            # 3) 防掩蓋過期測試：取得 fixture 最後一筆合法觀測時刻 last_valid_dt；
+            #    設 server_now = last_valid_dt + 2h35m12s（整點對齊後距 last_valid_dt 僅 2h，
+            #    但距真實伺服器時間已達 2.587h > 2.0h）-> 必須安全拒絕（503 stale_observations）！
+            parsed_rows = parse_hourly_pm25(payload)
+            last_valid_iso = max(
+                r["observed_at_utc"]
+                for r in parsed_rows
+                if r.get("quality_flag") == "ok" and r.get("value_ug_m3") is not None
+            )
+            last_valid_dt = datetime.fromisoformat(last_valid_iso)
+            server_now_border_stale = last_valid_dt + timedelta(hours=2, minutes=35, seconds=12)
+            svc_border = AirGuardAPIService(
+                default_mode="live",
+                live_provider=live_provider,
+                now_fn=lambda: server_now_border_stale,
+                env_file=Path("nonexistent_test.env"),
+            )
+            client_border = TestClient(create_app(service=svc_border))
+            r_border = client_border.post(
+                "/api/v1/forecast",
+                json={"station_id": "999", "horizons": [1, 3, 6], "mode": "live"},
+            )
+            self.assertEqual(r_border.status_code, 503)
+            self.assertEqual(r_border.json()["status"], "unavailable")
+            self.assertEqual(r_border.json()["reason"], "stale_observations")
+
+            # 4) 保留 W4 防止 LLM 改寫預測起點的安全限制
+            reg = ToolRegistry(
+                live_provider,
+                request_as_of_utc=server_now_fresh,
+                request_forecast_origin_utc=datetime(2026, 10, 10, 3, 0, 0, tzinfo=UTC),
+            )
+            reg.execute("get_pm25_history", {"station_id": "999", "hours": 48})
+            bad_override = reg.execute(
+                "forecast_pm25",
+                {"station_id": "999", "origin_at_utc": "2026-10-10T02:00:00+00:00", "horizons": [1]},
+            )
+            self.assertEqual(bad_override["status"], "unavailable")
+            self.assertEqual(bad_override["reason"], "forecast_origin_override_rejected")
+
+    def test_major4_history_real_range_bounds_and_historical_range_not_supported(self):
+        # 1) 合成 24h 視窗內的合法近期區間 -> 200 並回傳 requested_range 與 accessible_range
+        r_recent = self.client.get(
+            "/api/v1/history",
+            params={
+                "station_id": "32",
+                "start_at": "2026-11-30T12:00:00Z",
+                "end_at": "2026-12-01T06:00:00Z",
+                "mode": "synthetic_demo",
+            },
+        )
+        self.assertEqual(r_recent.status_code, 200)
+        br = r_recent.json()
+        self.assertEqual(br["quality"]["slots"], 19)
+        self.assertEqual(br["requested_range"]["start_at_utc"], "2026-11-30T12:00:00+00:00")
+        self.assertIsNotNone(br["accessible_range"])
+
+        # 2) 一週前的合法日期範圍超出合成 24h 視窗 -> 必須回 503 historical_range_not_supported（不得誤報 0 筆）
+        r_week_ago = self.client.get(
+            "/api/v1/history",
+            params={
+                "station_id": "32",
+                "start_at": "2026-11-23T06:00:00Z",
+                "end_at": "2026-11-24T06:00:00Z",
+                "mode": "synthetic_demo",
+            },
+        )
+        self.assertEqual(r_week_ago.status_code, 503)
+        bw = r_week_ago.json()
+        self.assertEqual(bw["status"], "unavailable")
+        self.assertEqual(bw["reason"], "historical_range_not_supported")
+        self.assertIsNotNone(bw["accessible_range"])
+
+        # 3) 單側僅提供 start_at（超過 168h 前）-> 422 history_window_exceeds_168h
+        r_start_too_old = self.client.get(
+            "/api/v1/history",
+            params={"station_id": "32", "start_at": "2026-11-20T00:00:00Z", "mode": "synthetic_demo"},
+        )
+        self.assertEqual(r_start_too_old.status_code, 422)
+        self.assertEqual(r_start_too_old.json()["reason"], "history_window_exceeds_168h")
+
+        # 4) 單側僅提供 start_at（12h 內）-> 成功回傳 [start_at, as_of_utc]
+        r_only_start = self.client.get(
+            "/api/v1/history",
+            params={"station_id": "32", "start_at": "2026-11-30T18:00:00Z", "mode": "synthetic_demo"},
+        )
+        self.assertEqual(r_only_start.status_code, 200)
+        self.assertEqual(r_only_start.json()["quality"]["slots"], 13)
+
+        # 5) 單側僅提供 end_at + hours=6 -> 成功回傳 [end_at - 6h, end_at]
+        r_only_end = self.client.get(
+            "/api/v1/history",
+            params={"station_id": "32", "end_at": "2026-12-01T00:00:00Z", "hours": 6, "mode": "synthetic_demo"},
+        )
+        self.assertEqual(r_only_end.status_code, 200)
+        self.assertEqual(r_only_end.json()["quality"]["slots"], 7)
+
+        # 6) end_at 落在未來 -> 422 out_of_horizon
+        r_future = self.client.get(
+            "/api/v1/history",
+            params={"station_id": "32", "end_at": "2026-12-02T00:00:00Z", "mode": "synthetic_demo"},
+        )
+        self.assertEqual(r_future.status_code, 422)
+        self.assertEqual(r_future.json()["status"], "out_of_horizon")
+        self.assertEqual(r_future.json()["reason"], "future_history_timestamp_rejected")
+
+        # 7) 雙側區間超過 168h -> 422 history_window_exceeds_168h
+        r_gt_168 = self.client.get(
+            "/api/v1/history",
+            params={
+                "station_id": "32",
+                "start_at": "2026-11-20T00:00:00Z",
+                "end_at": "2026-11-30T00:00:00Z",
+                "mode": "synthetic_demo",
+            },
+        )
+        self.assertEqual(r_gt_168.status_code, 422)
+        self.assertEqual(r_gt_168.json()["reason"], "history_window_exceeds_168h")
+
+        # 8) 具備 10 天資料的 provider 真正可查一週前的 24h 區間（不被 hours=24 截斷）
+        anchor = datetime(2026, 12, 1, 6, 0, 0, tzinfo=UTC)
+        ten_day_obs = [
+            {
+                "station_id": "32",
+                "observed_at_utc": (anchor - timedelta(hours=h)).isoformat(),
+                "value_ug_m3": 15.0 + (h % 10),
+                "unit": "μg/m³",
+                "quality_flag": "ok",
+            }
+            for h in range(240, -1, -1)
+        ]
+        wide_provider = SyntheticToolProvider(
+            history_by_station={"32": {"status": "ok", "observations": ten_day_obs}}
+        )
+        wide_svc = AirGuardAPIService(
+            default_mode="live",
+            live_provider=wide_provider,
+            now_fn=lambda: anchor,
+            env_file=Path("nonexistent_test.env"),
+        )
+        wide_client = TestClient(create_app(service=wide_svc))
+        r_hist_ok = wide_client.get(
+            "/api/v1/history",
+            params={
+                "station_id": "32",
+                "start_at": "2026-11-23T06:00:00Z",
+                "end_at": "2026-11-24T06:00:00Z",
+                "mode": "live",
+            },
+        )
+        self.assertEqual(r_hist_ok.status_code, 200)
+        b_ok = r_hist_ok.json()
+        self.assertEqual(b_ok["status"], "ok")
+        self.assertEqual(b_ok["quality"]["slots"], 25)
+        self.assertEqual(b_ok["observations"][0]["observed_at_utc"], "2026-11-23T06:00:00+00:00")
+        self.assertEqual(b_ok["observations"][-1]["observed_at_utc"], "2026-11-24T06:00:00+00:00")
 
 
 if __name__ == "__main__":

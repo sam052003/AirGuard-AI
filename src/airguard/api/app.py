@@ -123,18 +123,25 @@ def create_app(
             except ValueError:
                 pass
         if request.method in {"POST", "PUT", "PATCH"}:
-            body_bytes = await request.body()
-            if len(body_bytes) > max_body_bytes:
-                tid = f"err-{uuid.uuid4().hex[:12]}"
-                return _json_response(
-                    413,
-                    {
-                        "status": "needs_input",
-                        "reason": "payload_too_large",
-                        "limitations": [f"請求主體超過大小上限（{max_body_bytes} bytes）。"],
-                        "trace_id": tid,
-                    },
-                )
+            # 串流逐塊計數至 max_body_bytes+1 即中止，避免無 Content-Length 時將大型 payload 無界緩衝進記憶體
+            received_chunks: list[bytes] = []
+            total_bytes = 0
+            async for chunk in request.stream():
+                total_bytes += len(chunk)
+                if total_bytes > max_body_bytes:
+                    tid = f"err-{uuid.uuid4().hex[:12]}"
+                    return _json_response(
+                        413,
+                        {
+                            "status": "needs_input",
+                            "reason": "payload_too_large",
+                            "limitations": [f"請求主體超過大小上限（{max_body_bytes} bytes）。"],
+                            "trace_id": tid,
+                        },
+                    )
+                received_chunks.append(chunk)
+            # 僅針對已確認 <= max_body_bytes 的安全小主體回填供 FastAPI 路由解析
+            request._body = b"".join(received_chunks)
 
         # 2) 昂貴端點滑動視窗 Rate Limiting
         if request.url.path in RATE_LIMITED_PATHS and request.method == "POST":

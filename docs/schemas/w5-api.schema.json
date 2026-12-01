@@ -79,6 +79,66 @@
         "mode": { "$ref": "#/$defs/DataMode" },
         "scenario": { "type": ["string", "null"] }
       }
+    },
+    "HistoryResponse": {
+      "type": "object",
+      "required": ["status", "data_mode", "is_synthetic", "station_id", "averaging_window", "unit", "observations", "quality", "sources", "limitations", "trace_id"],
+      "properties": {
+        "status": { "$ref": "#/$defs/AppStatus" },
+        "reason": { "type": ["string", "null"] },
+        "data_mode": { "$ref": "#/$defs/DataMode" },
+        "is_synthetic": { "type": "boolean" },
+        "station_id": { "type": "string" },
+        "as_of_utc": { "type": "string", "format": "date-time" },
+        "requested_range": { "type": ["object", "null"] },
+        "accessible_range": { "type": ["object", "null"] },
+        "averaging_window": { "const": "hourly" },
+        "unit": { "type": "string" },
+        "observations": { "type": "array" },
+        "quality": { "type": "object" },
+        "sources": { "type": "array" },
+        "limitations": { "type": "array", "items": { "type": "string" } },
+        "trace_id": { "type": "string" }
+      }
+    },
+    "ForecastResponse": {
+      "type": "object",
+      "required": ["status", "data_mode", "is_synthetic", "station_id", "server_time_utc", "origin_at_utc", "forecasts", "sources", "limitations", "trace_id"],
+      "properties": {
+        "status": { "$ref": "#/$defs/AppStatus" },
+        "reason": { "type": ["string", "null"] },
+        "data_mode": { "$ref": "#/$defs/DataMode" },
+        "is_synthetic": { "type": "boolean" },
+        "station_id": { "type": "string" },
+        "server_time_utc": { "type": "string", "format": "date-time" },
+        "origin_at_utc": { "type": "string", "format": "date-time" },
+        "latest_valid_observed_at_utc": { "type": ["string", "null"], "format": "date-time" },
+        "observation_age_hours": { "type": ["number", "null"] },
+        "slot_alignment_lag_minutes": { "type": ["number", "null"] },
+        "forecasts": { "type": "array" },
+        "sources": { "type": "array" },
+        "limitations": { "type": "array", "items": { "type": "string" } },
+        "trace_id": { "type": "string" }
+      }
+    },
+    "ActivityEstimateResponse": {
+      "type": "object",
+      "required": ["status", "data_mode", "is_synthetic", "station_id", "as_of_utc", "window_comparison", "exposure_estimate", "official_guidance", "sources", "limitations", "trace_id"],
+      "properties": {
+        "status": { "$ref": "#/$defs/AppStatus" },
+        "reason": { "type": ["string", "null"] },
+        "data_mode": { "$ref": "#/$defs/DataMode" },
+        "is_synthetic": { "type": "boolean" },
+        "station_id": { "type": "string" },
+        "as_of_utc": { "type": "string", "format": "date-time" },
+        "forecast_origin_utc": { "type": "string", "format": "date-time" },
+        "window_comparison": { "type": ["object", "null"] },
+        "exposure_estimate": { "type": ["object", "null"] },
+        "official_guidance": { "type": ["object", "null"] },
+        "sources": { "type": "array" },
+        "limitations": { "type": "array", "items": { "type": "string" } },
+        "trace_id": { "type": "string" }
+      }
     }
   }
 }

@@ -102,6 +102,7 @@ class AirGuardAgent:
         request: Mapping[str, Any],
         *,
         trace_id: str | None = None,
+        forecast_origin_utc: datetime | str | None = None,
     ) -> dict[str, Any]:
         """執行單次查詢，回傳嚴格符合 `docs/schemas/report.schema.json` 的結構化回覆。"""
         tid = redact_sensitive_text(str(trace_id)[:64]) if trace_id else f"ag-{uuid.uuid4().hex[:12]}"
@@ -143,10 +144,13 @@ class AirGuardAgent:
             request_deadline=request_deadline,
             executor=self._tool_executor,
             request_as_of_utc=interpreted["as_of_utc"],
+            request_forecast_origin_utc=forecast_origin_utc,
             request_population_group=interpreted["population_group"],
             max_aqi_age_hours=self._max_aqi_age_hours,
             trace_id=tid,
         )
+        if forecast_origin_utc is not None:
+            interpreted["forecast_origin_utc"] = registry._request_forecast_origin_utc.isoformat()
         tool_schemas = registry.get_tool_schemas()
 
         state: dict[str, Any] = {

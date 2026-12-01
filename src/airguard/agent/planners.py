@@ -299,7 +299,7 @@ class RuleOnlyPlanner:
                 "tool_name": "forecast_pm25",
                 "arguments": {
                     "station_id": sid,
-                    "origin_at_utc": interpreted["as_of_utc"],
+                    "origin_at_utc": interpreted.get("forecast_origin_utc") or interpreted["as_of_utc"],
                     "horizons": list(interpreted["requested_horizons"]),
                 },
             }

@@ -3,7 +3,7 @@
 > **對應 Issue**：[#16](https://github.com/sam052003/AirGuard-AI/issues/16)｜**分支**：`feat/16-web-dashboard`｜**API 契約**：[`docs/api-contract.md`](api-contract.md)（v0.3）與 [`docs/schemas/w5-api.schema.json`](schemas/w5-api.schema.json)
 >
 > **誠實狀態揭露**：
-> - **離線合成 CI（`synthetic_ci`）**：Python 62 項測試（含 8 項 W5 FastAPI 測試）、前端 8 項 Vitest 元件測試、3 組 Playwright 桌面／手機 E2E 測試均已通過。
+> - **離線合成 CI（`synthetic_ci`）**：Python **65 項**測試（含 11 項 W5 FastAPI 測試）、前端 **11 項** Vitest 元件與非同步競態測試、**4 組** Playwright 桌面／手機／競態 E2E 測試均已通過。
 > - **本機真實環境部 API 煙霧檢查（`local_verified`）**：於專案負責人本機使用 `.env`（`MOENV_API_KEY`）與受信任模型封包（`models/w3_taichung6/`）實測單站（西屯 `32`），詳見第 5 節。
 > - **外部公開部署（`deployment=not_run`）**：本次 W5 未申請或宣稱外部公開 Live Demo URL；所有展示截圖與指令皆為本機可重現之 FastAPI + Next.js 實測結果。
 
@@ -38,7 +38,11 @@ FastAPI Backend (src/airguard/api/, 127.0.0.1:8000)
 | **嚴格 `live` vs `synthetic_demo` 隔離** | `service.py`、`synthetic_demo.py`、`ModeBanner.tsx` | 合成模式頂部強制顯示「合成示範資料，非即時監測」與固定基準時間；`live` 模式強制使用後端伺服器當前 UTC 時間（Server Time Policy）並拒絕過舊 `as_of` |
 | **語意嚴格分離** | `OfficialAqiCard.tsx`、`ForecastCards.tsx`、`ActivityEstimatorPanel.tsx` | 官方 AQI（`AQX_P_432`）≠ 模型 1／3／6h 逐時 PM2.5（`μg/m³`）≠ 測站尺度濃度×時間估算指數（`μg·h/m³`，明示「非個人吸入劑量」） |
 | **反內插與缺值保護** | `Pm25TrendChart.tsx`、`service.py` | 圖表僅繪製 1／3／6h 離散菱形點並標明「虛線僅作視覺連接，不代表 2／4／5h 預測」；缺值處折線斷開不補 0；活動時長 `2h` 僅覆蓋離散 `1h` 時回報 `partial`（`50%`） |
-| **HTTP 防護與狀態碼契約** | `src/airguard/api/app.py` | CORS 白名單、64 KiB 請求上限（`413`）、滑動視窗速率限制（`429`）、`Cache-Control: no-store`、Pydantic `extra="forbid"`（拒絕客戶端偽造觀測值）、`200 ok/partial`、`422 needs_input/out_of_horizon`、`503 unavailable` |
+| **HTTP 防護與狀態碼契約** | `src/airguard/api/app.py` | CORS 白名單、**串流計數** 64 KiB 請求上限（`413`，無 Content-Length 時不無界緩衝）、滑動視窗速率限制（`429`，單行程本機原型，部署前需改接 reverse proxy / Redis 識別真實 IP）、`Cache-Control: no-store`、Pydantic `extra="forbid"`、`200 ok/partial`、`422 needs_input/out_of_horizon`、`503 unavailable` |
+| **未來活動嚴禁歷史代未來** | `src/airguard/api/service.py` | 未來 `+1/+3/+6h` 活動缺少 W3 預測時回傳 `503 unavailable`、`exposure_index_ug_h_m3=null`、`coverage_ratio=0`、`verified_future_coverage_ratio=0`；拒絕以 `official_observed_pm25`/`history` 替代未來濃度 |
+| **非同步競態與模式隔離** | `DashboardClient.tsx`、`ActivityEstimatorPanel.tsx`、`AgentQueryPanel.tsx`、`api.ts` | 全請求綁定 `AbortController` ＋單調遞增序號；切換模式／測站／情境／族群立即清空舊資料並核對 `data_mode`/`is_synthetic`/`station_id`，杜絕舊 Synthetic 回覆覆蓋 Live 模式 |
+| **UTC 整點時槽對齊與防掩蓋過期** | `service.py`、`agent/tools.py`、`orchestrator.py` | 分離 `server_time_utc`、`origin_at_utc`（UTC 整點時槽）與 `latest_valid_observed_at_utc`；對齊後仍以真實 `server_time_utc` 檢核觀測新鮮度，並保留 W4 禁止 LLM 改寫起點防護 |
+| **歷史真區間與不支援揭露** | `service.py`、`agent/adapters.py` | 支援 `start_at`/`end_at`（單雙側 `<=168h`、拒未來時間）受控分頁查詢；超出資料來源範圍回傳 `503 unavailable`（`reason="historical_range_not_supported"`）與 `accessible_range`，絕不誤報 0 筆 |
 | **Rule-only 誠實揭露** | `ModeBanner.tsx`、`AgentQueryPanel.tsx` | 未設定外部 LLM Key 時明確標示 `Planner：Rule-only（確定性規則編排）`，絕不將 Mock LLM 冒充真實 LLM |
 
 ---
@@ -76,19 +80,20 @@ Playwright 實測 `scrollWidth <= clientWidth + 2`（無水平爆版）；於 `a
 | 測試層級 | 指令 | 結果 | 涵蓋重點 |
 |---|---|---|---|
 | **Python 編譯檢查** | `py -m compileall -q src tests` | Pass（exit 0） | W1–W5 全模組語法檢查 |
-| **Python 單元與整合測試** | `py -m unittest discover -s tests -v` | **62 / 62 OK**（~11.5s） | 保留 W1–W4 54 項＋新增 W5 FastAPI 8 項（全端點、CORS、413、429、無洩漏、Server Time Policy、OpenAPI 一致性）與 `w5-api.schema.json` Draft 2020-12 檢查 |
-| **前端 ESLint** | `npm.cmd --prefix app run lint` | Pass（0 warnings / 0 errors） | Next.js / React / Accessibility 規範 |
+| **Python 單元與整合測試** | `py -m unittest discover -s tests -v` | **65 / 65 OK**（~12.4s） | 保留 W1–W4 54 項＋W5 API 11 項（含 BLOCKER 1 嚴禁歷史代未來、MAJOR 3 Live UTC 整點對齊＋防掩蓋過期、MAJOR 4 歷史真區間＋`historical_range_not_supported`、串流 64 KiB 上限） |
+| **前端 ESLint** | `npm.cmd --prefix app run lint` | Pass（0 warnings / 0 errors） | Next.js `15.5.29` / React `19.3.1` / Accessibility 規範 |
 | **前端 TypeScript** | `npm.cmd --prefix app run typecheck` | Pass（exit 0） | 嚴格型別對齊 `api-contract.md` v0.3 |
-| **前端 Vitest 元件測試** | `npm.cmd --prefix app test` | **8 / 8 Passed**（~3.5s） | 合成橫幅、離線警示、AQI vs PM2.5 分離、過期／503 降級、離散圖表反插值與缺值斷點、2h 部分覆蓋、Rule-only Tool Trace |
-| **前端正式建置** | `npm.cmd --prefix app run build` | Pass（`First Load JS 119 kB`） | 確認生產編譯與靜態優化無錯誤 |
-| **Playwright 真實瀏覽器 E2E** | `npm.cmd --prefix app run test:e2e` | **3 / 3 Passed**（~18.4s） | 桌面正常主流程（換站、`2h` `50%` 覆蓋、`1h` `100%`、Agent 與 Tool Trace）、桌面四大失敗路徑（MOENV 503、缺 W3 模型、AQI 過期、`>6h out_of_horizon`）、手機 `390×844` 無爆版＋失效降級 |
+| **前端 Vitest 元件與競態測試** | `npm.cmd --prefix app test` | **11 / 11 Passed**（~3.3s） | 8 項 UI 元件測試 ＋ 3 項 Deferred-Promise 亂序競態對抗測試（Synthetic vs Live、Station 32 vs 30、Activity/Agent 切換情境） |
+| **前端正式建置** | `npm.cmd --prefix app run build` | Pass（`First Load JS 122 kB`） | Next.js `15.5.29` 生產編譯與靜態優化無錯誤 |
+| **Playwright 真實瀏覽器 E2E** | `npm.cmd --prefix app run test:e2e` | **4 / 4 Passed**（~17.3s） | 桌面正常主流程、四大失敗路徑（含 `missing_model` `0%` 覆蓋）、手機 `390×844` 無爆版＋降級、及 700ms 延遲路由亂序競態防護 |
 
 ---
 
 ## 4. 新增依賴與鎖檔說明
 
 - **Python**（統一鎖定於單一 [`requirements.lock.txt`](../requirements.lock.txt)，`pyproject.toml` 升至 `0.3.0`）：新增直接依賴 `fastapi>=0.115.0,<1.0.0`（`0.142.2`，MIT）、`uvicorn>=0.32.0,<1.0.0`（`0.54.0`，BSD-3-Clause）、`httpx>=0.27.0,<1.0.0`（`0.28.1`，BSD-3-Clause），均為 OSI 授權並支援 Python 3.10–3.14。
-- **Frontend**（唯一鎖檔 [`app/package-lock.json`](../app/package-lock.json)）：`next@15.2.8`、`react@19.0.0`、`leaflet@^1.9.4`、`lucide-react@^0.469.0`、`tailwindcss@^3.4.17`、`vitest@^3.0.7`、`@testing-library/react@^16.2.0`、`@playwright/test@^1.51.1`。
+- **Frontend**（唯一鎖檔 [`app/package-lock.json`](../app/package-lock.json)）：升級至安全修補版 `next@15.5.29`、`eslint-config-next@15.5.29`、`react@19.3.1`、`react-dom@19.3.1`、`vitest@^5.1.2`、`@vitejs/plugin-react@^5.0.0`，搭配 `leaflet@^1.9.4`、`lucide-react@^0.469.0`、`tailwindcss@^3.4.17`、`@playwright/test@^1.51.1`。
+- **`npm audit` 結果（2026-12-01）**：升級後已清零原本 3 項 Critical（Next.js 執行期、`tinypool`）與 `sharp` High；剩餘 2 項（1 high / 1 moderate）為 `next@15.5.29` 內建編譯期 `postcss <= 8.5.22`（`npm` 建議升至重大版本 `next@16.4.6`），僅於靜態 CSS 建置期使用，列為公開部署前追蹤項。
 - 完整清單見 [`docs/dependency-policy.md`](dependency-policy.md)。
 
 ---
@@ -141,6 +146,6 @@ npm.cmd --prefix app run dev
 
 ## 7. 尚未完成與後續 W6 項目
 
-- **外部公開部署（`deployment=not_run`）**：尚未部署至公開網址，文件與 README 均不宣稱假 Demo URL。
+- **外部公開部署（`deployment=not_run`）**：尚未部署至公開網址，文件與 README 均不宣稱假 Demo URL；公開部署前須於反向代理／雲端平台層設定真實用戶端 IP 速率限制（避免透過 Next.js Server-side Rewrite 時所有用戶共用單一來源 IP）及檢視 `next@16` 重大升版以清零編譯期 `postcss` 警示。
 - **即時 `live` W3 推論滾動時序緩衝**：目前 `AQX_P_13` 存在約 1 日批次延遲，`live` 預測依安全策略誠實降級為 `503 unavailable`。
 - **P1 可選功能與 W6 期末整合**：SHAP 可解釋性、手動活動紀錄、真實外部 LLM 驗收、以及經負責人授權後解封之 W3 最終 Test 評分與期末報告，均留待後續階段處理，不在 W5 PR 範圍內。

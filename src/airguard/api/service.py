@@ -7,7 +7,7 @@ import threading
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ..agent import (
     AirGuardAgent,
@@ -32,6 +32,7 @@ from ..agent.tools import (
     DEFAULT_PLANNER_EXECUTOR,
     DEFAULT_TOOL_EXECUTOR,
     _parse_explicit_aware_utc,
+    align_utc_hour_slot,
 )
 from ..baselines import ALLOWED_HORIZONS
 from ..ml import ModelCompatibilityError, PM25ForecastService
@@ -98,11 +99,13 @@ class AirGuardAPIService:
         tool_executor: BoundedTimeoutExecutor | None = None,
         planner_executor: BoundedTimeoutExecutor | None = None,
         max_aqi_age_hours: int = DEFAULT_MAX_AQI_AGE_HOURS,
+        now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._env_file = Path(env_file) if env_file is not None else None
         self._tool_executor = tool_executor or DEFAULT_TOOL_EXECUTOR
         self._planner_executor = planner_executor or DEFAULT_PLANNER_EXECUTOR
         self._max_aqi_age_hours = max_aqi_age_hours
+        self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._bundle_lock = threading.Lock()
         self._bundle_checked = False
         self._forecast_service: PM25ForecastService | None = None
@@ -162,22 +165,33 @@ class AirGuardAPIService:
     def _resolve_mode(self, requested_mode: DataMode | None) -> DataMode:
         return requested_mode or self._default_mode
 
-    def _get_provider(self, mode: DataMode, scenario: str | None) -> tuple[DataToolProvider, datetime, bool]:
-        """回傳 (provider, server_as_of_utc, is_synthetic)。絕不在 live 模式偷偷改用合成資料。"""
+    def _get_provider(
+        self, mode: DataMode, scenario: str | None
+    ) -> tuple[DataToolProvider, datetime, datetime, bool]:
+        """回傳 (provider, server_time_utc, forecast_origin_utc, is_synthetic)。
+
+        - server_time_utc：精確伺服器當前時間（供官方 AQI 新鮮度與歷史上限驗證）。
+        - forecast_origin_utc：對齊已完成 UTC 整點時槽（供 W3 逐時特徵查詢），絕不允許客戶端或 LLM 自行覆寫。
+        絕不在 live 模式偷偷改用合成資料。
+        """
         if mode == "synthetic_demo":
+            demo_dt = datetime.fromisoformat(DEMO_AS_OF_UTC)
             return (
                 build_synthetic_demo_provider(scenario or "normal"),
-                datetime.fromisoformat(DEMO_AS_OF_UTC),
+                demo_dt,
+                align_utc_hour_slot(demo_dt),
                 True,
             )
+        server_now = _parse_explicit_aware_utc(self._now_fn(), name="server_time_utc")
+        fc_origin = align_utc_hour_slot(server_now)
         if self._live_provider_override is not None:
-            return self._live_provider_override, datetime.now(UTC), False
+            return self._live_provider_override, server_now, fc_origin, False
         if self._live_provider_instance is None:
             self._live_provider_instance = LiveW1W3ToolProvider(
                 forecast_service=self._get_trusted_forecast_service(),
                 env_file=self._env_file,
             )
-        return self._live_provider_instance, datetime.now(UTC), False
+        return self._live_provider_instance, server_now, fc_origin, False
 
     def _new_trace_id(self, prefix: str = "agw") -> str:
         return f"{prefix}-{uuid.uuid4().hex[:12]}"
@@ -244,7 +258,7 @@ class AirGuardAPIService:
     ) -> tuple[int, dict[str, Any]]:
         tid = self._new_trace_id("stn")
         resolved_mode = self._resolve_mode(mode)
-        provider, as_of_utc, is_synthetic = self._get_provider(resolved_mode, scenario)
+        provider, as_of_utc, _fc_origin, is_synthetic = self._get_provider(resolved_mode, scenario)
         registry = ToolRegistry(
             provider,
             executor=self._tool_executor,
@@ -306,7 +320,7 @@ class AirGuardAPIService:
             }
 
         resolved_mode = self._resolve_mode(mode)
-        provider, as_of_utc, is_synthetic = self._get_provider(resolved_mode, scenario)
+        provider, as_of_utc, _fc_origin, is_synthetic = self._get_provider(resolved_mode, scenario)
         registry = ToolRegistry(
             provider,
             executor=self._tool_executor,
@@ -412,24 +426,21 @@ class AirGuardAPIService:
     ) -> tuple[int, dict[str, Any]]:
         tid = self._new_trace_id("hist")
         resolved_mode = self._resolve_mode(mode)
-        is_synthetic = resolved_mode == "synthetic_demo"
+        provider, as_of_utc, _fc_origin, is_synthetic = self._get_provider(resolved_mode, scenario)
         try:
             sid = validate_station_id(station_id)
             if not isinstance(hours, int) or isinstance(hours, bool) or not (1 <= hours <= 168):
                 raise ValueError("hours 必須為 1..168 的整數")
             start_dt = _parse_explicit_aware_utc(start_at, name="start_at") if start_at else None
             end_dt = _parse_explicit_aware_utc(end_at, name="end_at") if end_at else None
-            if start_dt is not None and end_dt is not None:
-                if end_dt < start_dt:
-                    raise ValueError("end_at 不可早於 start_at")
-                if (end_dt - start_dt).total_seconds() > 168 * 3600:
-                    raise ValueError("歷史查詢時間窗不可超過 168 小時")
         except ValueError as exc:
             return 422, {
                 "status": "needs_input",
+                "reason": "invalid_history_parameters",
                 "data_mode": resolved_mode,
                 "is_synthetic": is_synthetic,
                 "station_id": str(station_id),
+                "as_of_utc": as_of_utc.isoformat(),
                 "averaging_window": "hourly",
                 "unit": "μg/m³",
                 "observations": [],
@@ -439,15 +450,111 @@ class AirGuardAPIService:
                 "trace_id": tid,
             }
 
-        provider, as_of_utc, is_synthetic = self._get_provider(resolved_mode, scenario)
-        registry = ToolRegistry(
-            provider,
-            executor=self._tool_executor,
-            request_as_of_utc=as_of_utc,
-            trace_id=tid,
-        )
-        res = registry.execute("get_pm25_history", {"station_id": sid, "hours": hours})
+        # 嚴格檢查未來時間與單側／雙側 168h 時間窗上限
+        if (start_dt is not None and start_dt > as_of_utc) or (end_dt is not None and end_dt > as_of_utc):
+            return 422, {
+                "status": "out_of_horizon",
+                "reason": "future_history_timestamp_rejected",
+                "data_mode": resolved_mode,
+                "is_synthetic": is_synthetic,
+                "station_id": sid,
+                "as_of_utc": as_of_utc.isoformat(),
+                "averaging_window": "hourly",
+                "unit": "μg/m³",
+                "observations": [],
+                "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                "sources": [],
+                "limitations": ["歷史查詢 start_at／end_at 不可晚於伺服器基準時間（未來時段請使用 /api/v1/forecast）。"],
+                "trace_id": tid,
+            }
+
+        eff_start: datetime | None = None
+        eff_end: datetime | None = None
+        if start_dt is not None or end_dt is not None:
+            eff_end = end_dt if end_dt is not None else as_of_utc
+            eff_start = start_dt if start_dt is not None else (eff_end - timedelta(hours=hours))
+            if eff_end < eff_start:
+                return 422, {
+                    "status": "needs_input",
+                    "reason": "invalid_time_range",
+                    "data_mode": resolved_mode,
+                    "is_synthetic": is_synthetic,
+                    "station_id": sid,
+                    "as_of_utc": as_of_utc.isoformat(),
+                    "averaging_window": "hourly",
+                    "unit": "μg/m³",
+                    "observations": [],
+                    "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                    "sources": [],
+                    "limitations": ["end_at 不可早於 start_at。"],
+                    "trace_id": tid,
+                }
+            if (eff_end - eff_start).total_seconds() > 168 * 3600 + 1e-6:
+                return 422, {
+                    "status": "needs_input",
+                    "reason": "history_window_exceeds_168h",
+                    "data_mode": resolved_mode,
+                    "is_synthetic": is_synthetic,
+                    "station_id": sid,
+                    "as_of_utc": as_of_utc.isoformat(),
+                    "averaging_window": "hourly",
+                    "unit": "μg/m³",
+                    "observations": [],
+                    "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                    "sources": [],
+                    "limitations": ["歷史查詢時間窗（含單側提供 start_at 至基準時間之區間）不可超過 168 小時。"],
+                    "trace_id": tid,
+                }
+
         limitations = self._demo_notice(is_synthetic, scenario)
+        requested_range: dict[str, str] | None = (
+            {"start_at_utc": eff_start.isoformat(), "end_at_utc": eff_end.isoformat()}
+            if (eff_start is not None and eff_end is not None)
+            else None
+        )
+        accessible_range: dict[str, str] | None = None
+
+        if eff_start is not None and eff_end is not None:
+            range_fn = getattr(provider, "fetch_pm25_history_range", None)
+            if not callable(range_fn):
+                limitations.append("目前後端歷史資料來源不支援自訂歷史時間區間查詢（historical_range_not_supported），絕不誤報為該時段無觀測值。")
+                return 503, {
+                    "status": "unavailable",
+                    "reason": "historical_range_not_supported",
+                    "data_mode": resolved_mode,
+                    "is_synthetic": is_synthetic,
+                    "station_id": sid,
+                    "as_of_utc": as_of_utc.isoformat(),
+                    "requested_range": requested_range,
+                    "accessible_range": None,
+                    "averaging_window": "hourly",
+                    "unit": "μg/m³",
+                    "observations": [],
+                    "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                    "sources": [],
+                    "limitations": limitations,
+                    "trace_id": tid,
+                }
+            res = self._tool_executor.run_with_deadline(
+                lambda: range_fn(
+                    station_id=sid,
+                    start_at_utc=eff_start,
+                    end_at_utc=eff_end,
+                    timeout_sec=10.0,
+                ),
+                timeout_sec=10.0,
+                label=f"{tid}:history_range",
+            )
+            accessible_range = res.get("accessible_range")
+        else:
+            registry = ToolRegistry(
+                provider,
+                executor=self._tool_executor,
+                request_as_of_utc=as_of_utc,
+                trace_id=tid,
+            )
+            res = registry.execute("get_pm25_history", {"station_id": sid, "hours": hours})
+
         sources = [
             {
                 "source_id": "AQX_P_13",
@@ -456,13 +563,28 @@ class AirGuardAPIService:
             }
         ]
         if res.get("status") != "ok":
-            limitations.append(f"逐時 PM2.5 歷史資料無法取得（{res.get('reason') or 'unavailable'}），缺值絕不補 0。")
+            err_reason = str(res.get("reason") or "unavailable")
+            if err_reason == "historical_range_not_supported":
+                span_txt = (
+                    f"（目前資料來源可存取範圍：{accessible_range['min_observed_at_utc']} ～ {accessible_range['max_observed_at_utc']}）"
+                    if isinstance(accessible_range, Mapping)
+                    else ""
+                )
+                limitations.append(
+                    f"查詢之歷史區間超出目前資料來源可存取範圍（historical_range_not_supported）{span_txt}；"
+                    "不將資料來源無法存取誤報為該時段不存在觀測值。"
+                )
+            else:
+                limitations.append(f"逐時 PM2.5 歷史資料無法取得（{err_reason}），缺值絕不補 0。")
             return 503, {
                 "status": "unavailable",
+                "reason": err_reason,
                 "data_mode": resolved_mode,
                 "is_synthetic": is_synthetic,
                 "station_id": sid,
                 "as_of_utc": as_of_utc.isoformat(),
+                "requested_range": requested_range,
+                "accessible_range": accessible_range,
                 "averaging_window": "hourly",
                 "unit": "μg/m³",
                 "observations": [],
@@ -473,20 +595,6 @@ class AirGuardAPIService:
             }
 
         obs = list(res.get("observations") or [])
-        if start_dt is not None or end_dt is not None:
-            filtered: list[dict[str, Any]] = []
-            for row in obs:
-                try:
-                    odt = _parse_explicit_aware_utc(row.get("observed_at_utc"), name="observed_at_utc")
-                except ValueError:
-                    continue
-                if start_dt is not None and odt < start_dt:
-                    continue
-                if end_dt is not None and odt > end_dt:
-                    continue
-                filtered.append(row)
-            obs = filtered
-
         ok_cnt = sum(1 for r in obs if r.get("quality_flag") == "ok" and r.get("value_ug_m3") is not None)
         missing_cnt = sum(1 for r in obs if r.get("quality_flag") == "missing" or r.get("value_ug_m3") is None)
         invalid_cnt = sum(1 for r in obs if r.get("quality_flag") == "invalid")
@@ -509,10 +617,13 @@ class AirGuardAPIService:
 
         return app_status_to_http_code(app_status), {
             "status": app_status,
+            "reason": None if app_status == "ok" else ("partial_missing_values" if app_status == "partial" else "no_valid_observations"),
             "data_mode": resolved_mode,
             "is_synthetic": is_synthetic,
             "station_id": sid,
             "as_of_utc": as_of_utc.isoformat(),
+            "requested_range": requested_range,
+            "accessible_range": accessible_range,
             "averaging_window": "hourly",
             "unit": "μg/m³",
             "observations": obs,
@@ -528,8 +639,9 @@ class AirGuardAPIService:
     def run_forecast(self, req: ForecastRequest) -> tuple[int, dict[str, Any]]:
         tid = self._new_trace_id("fc")
         resolved_mode = self._resolve_mode(req.mode)
-        provider, as_of_utc, is_synthetic = self._get_provider(resolved_mode, req.scenario)
+        provider, server_time_utc, forecast_origin_utc, is_synthetic = self._get_provider(resolved_mode, req.scenario)
         limitations = self._demo_notice(is_synthetic, req.scenario)
+        slot_lag_min = round((server_time_utc - forecast_origin_utc).total_seconds() / 60.0, 2)
 
         # 嚴格檢查時距白名單 {1, 3, 6}：禁止內插 2/4/5h 或外插 >6h
         unsupported = [h for h in req.horizons if h not in ALLOWED_HORIZONS]
@@ -540,7 +652,11 @@ class AirGuardAPIService:
                 "data_mode": resolved_mode,
                 "is_synthetic": is_synthetic,
                 "station_id": req.station_id,
-                "origin_at_utc": as_of_utc.isoformat(),
+                "server_time_utc": server_time_utc.isoformat(),
+                "origin_at_utc": forecast_origin_utc.isoformat(),
+                "latest_valid_observed_at_utc": None,
+                "observation_age_hours": None,
+                "slot_alignment_lag_minutes": slot_lag_min,
                 "forecasts": [],
                 "sources": [],
                 "limitations": limitations + [
@@ -552,7 +668,8 @@ class AirGuardAPIService:
         registry = ToolRegistry(
             provider,
             executor=self._tool_executor,
-            request_as_of_utc=as_of_utc,
+            request_as_of_utc=server_time_utc,
+            request_forecast_origin_utc=forecast_origin_utc,
             trace_id=tid,
         )
         hist_res = registry.execute("get_pm25_history", {"station_id": req.station_id, "hours": 48})
@@ -571,7 +688,11 @@ class AirGuardAPIService:
                 "data_mode": resolved_mode,
                 "is_synthetic": is_synthetic,
                 "station_id": req.station_id,
-                "origin_at_utc": as_of_utc.isoformat(),
+                "server_time_utc": server_time_utc.isoformat(),
+                "origin_at_utc": forecast_origin_utc.isoformat(),
+                "latest_valid_observed_at_utc": None,
+                "observation_age_hours": None,
+                "slot_alignment_lag_minutes": slot_lag_min,
                 "forecasts": [],
                 "sources": sources,
                 "limitations": limitations,
@@ -586,6 +707,16 @@ class AirGuardAPIService:
             if lim not in limitations:
                 limitations.append(lim)
 
+        df_meta = fc_res.get("data_freshness") if isinstance(fc_res.get("data_freshness"), Mapping) else {}
+        latest_valid_obs_iso = df_meta.get("latest_valid_observed_at_utc")
+        wall_obs_age_h: float | None = None
+        if isinstance(latest_valid_obs_iso, str) and latest_valid_obs_iso.strip():
+            try:
+                latest_dt = _parse_explicit_aware_utc(latest_valid_obs_iso, name="latest_valid_observed_at_utc")
+                wall_obs_age_h = round((server_time_utc - latest_dt).total_seconds() / 3600.0, 3)
+            except ValueError:
+                wall_obs_age_h = None
+
         if fc_res.get("status") != "ok":
             return 503, {
                 "status": "unavailable",
@@ -593,7 +724,11 @@ class AirGuardAPIService:
                 "data_mode": resolved_mode,
                 "is_synthetic": is_synthetic,
                 "station_id": req.station_id,
-                "origin_at_utc": as_of_utc.isoformat(),
+                "server_time_utc": server_time_utc.isoformat(),
+                "origin_at_utc": forecast_origin_utc.isoformat(),
+                "latest_valid_observed_at_utc": latest_valid_obs_iso,
+                "observation_age_hours": wall_obs_age_h,
+                "slot_alignment_lag_minutes": slot_lag_min,
                 "forecasts": [],
                 "sources": sources,
                 "limitations": limitations,
@@ -617,7 +752,7 @@ class AirGuardAPIService:
                 "model_version": str(fc.get("model_version") or "unknown"),
                 "dataset_version": fc.get("dataset_version"),
                 "feature_schema_version": fc.get("feature_schema_version"),
-                "origin_at": str(fc.get("origin_at_utc") or as_of_utc.isoformat()),
+                "origin_at": str(fc.get("origin_at_utc") or forecast_origin_utc.isoformat()),
                 "target_at": str(fc.get("target_at_utc") or ""),
                 "error_reference": fc.get("error_reference"),
                 "observation_age_hours": fc.get("observation_age_hours"),
@@ -625,6 +760,11 @@ class AirGuardAPIService:
                 "is_official_aqi": False,
             })
 
+        if slot_lag_min > 0.0:
+            limitations.append(
+                f"預測起點已由伺服器時間（{server_time_utc.isoformat()}）對齊至已完成 UTC 整點時槽（{forecast_origin_utc.isoformat()}，偏移 {slot_lag_min:g} 分鐘）；"
+                "資料新鮮度仍嚴格依真實伺服器時間檢核，未以整點對齊掩蓋延遲。"
+            )
         limitations.append("模型輸出為測站尺度逐時 PM2.5 預測（μg/m³），絕不等於官方未來 AQI；error_reference 為離線 Validation MAE，非校準預測區間。")
         app_status = "partial" if (has_delay_warning or len(forecasts_out) < len(set(req.horizons))) else "ok"
         return app_status_to_http_code(app_status), {
@@ -632,7 +772,11 @@ class AirGuardAPIService:
             "data_mode": resolved_mode,
             "is_synthetic": is_synthetic,
             "station_id": req.station_id,
-            "origin_at_utc": as_of_utc.isoformat(),
+            "server_time_utc": server_time_utc.isoformat(),
+            "origin_at_utc": forecast_origin_utc.isoformat(),
+            "latest_valid_observed_at_utc": latest_valid_obs_iso,
+            "observation_age_hours": wall_obs_age_h,
+            "slot_alignment_lag_minutes": slot_lag_min,
             "forecasts": forecasts_out,
             "sources": sources,
             "limitations": limitations,
@@ -645,7 +789,7 @@ class AirGuardAPIService:
     def estimate_activity(self, req: ActivityEstimateRequest) -> tuple[int, dict[str, Any]]:
         tid = self._new_trace_id("act")
         resolved_mode = self._resolve_mode(req.mode)
-        provider, as_of_utc, is_synthetic = self._get_provider(resolved_mode, req.scenario)
+        provider, as_of_utc, forecast_origin_utc, is_synthetic = self._get_provider(resolved_mode, req.scenario)
         limitations = self._demo_notice(is_synthetic, req.scenario)
 
         # 1) 未指定族群時依安全原則回傳 needs_input（絕不擅自推定一般民眾）
@@ -657,11 +801,33 @@ class AirGuardAPIService:
                 "is_synthetic": is_synthetic,
                 "station_id": req.station_id,
                 "as_of_utc": as_of_utc.isoformat(),
+                "forecast_origin_utc": forecast_origin_utc.isoformat(),
                 "window_comparison": None,
                 "exposure_estimate": None,
                 "official_guidance": None,
                 "sources": [],
                 "limitations": limitations + ["請先選擇活動對象為「一般民眾（general）」或「敏感族群（sensitive）」，不自行推測個人健康條件。"],
+                "trace_id": tid,
+            }
+
+        # 1b) 嚴禁對未來候選時段（+1/+3/+6h）以當下或過去觀測值（official_observed_pm25／history）冒充未來濃度
+        if req.source_preference in {"official_observed_pm25", "history"}:
+            return 422, {
+                "status": "needs_input",
+                "reason": "future_window_requires_verified_forecast",
+                "data_mode": resolved_mode,
+                "is_synthetic": is_synthetic,
+                "station_id": req.station_id,
+                "as_of_utc": as_of_utc.isoformat(),
+                "forecast_origin_utc": forecast_origin_utc.isoformat(),
+                "window_comparison": None,
+                "exposure_estimate": None,
+                "official_guidance": None,
+                "sources": [],
+                "limitations": limitations + [
+                    f"拒絕以 source_preference='{req.source_preference}' 將當下或歷史觀測 PM2.5 替代未來 +1／+3／+6h 活動濃度；"
+                    "未來活動估算僅允許使用對應時點已驗證之 W3 模型預測。"
+                ],
                 "trace_id": tid,
             }
 
@@ -722,6 +888,7 @@ class AirGuardAPIService:
             provider,
             executor=self._tool_executor,
             request_as_of_utc=as_of_utc,
+            request_forecast_origin_utc=forecast_origin_utc,
             request_population_group=req.population_group,
             max_aqi_age_hours=self._max_aqi_age_hours,
             trace_id=tid,
@@ -786,40 +953,32 @@ class AirGuardAPIService:
                 if lim not in limitations:
                     limitations.append(lim)
 
-        # 5) 確定性測站尺度濃度×時間估算（嚴格依單點最多涵蓋 1h、缺段標 null 不補 0）
+        # 5) 確定性測站尺度濃度×時間估算（嚴禁以當下 AQX_P_432 或歷史 AQX_P_13 冒充未來濃度；僅能使用對應未來時點已驗證 W3 預測）
         selected_h = (
             win_comp.get("preferred_horizon_hours")
             if (win_comp and win_comp.get("ranking_reliable") and win_comp.get("preferred_horizon_hours") is not None)
             else dedup_horizons[0]
         )
         conc_val: float | None = None
-        conc_src = "unknown"
-        if req.source_preference in {"auto", "forecast"} and fc_res.get("status") == "ok":
+        conc_src = "missing_future_forecast"
+        if fc_res.get("status") == "ok":
             for fc in fc_res.get("forecasts") or []:
                 if fc.get("status", "ok") == "ok" and int(fc.get("horizon_h", fc.get("horizon_hours", -1))) == int(selected_h):
-                    conc_val = float(fc["pm25_ug_m3"])
-                    conc_src = f"model_pm25:{fc.get('model_version')} (+{selected_h}h)"
+                    val_candidate = fc.get("pm25_ug_m3")
+                    if val_candidate is not None and not isinstance(val_candidate, bool) and math.isfinite(float(val_candidate)) and float(val_candidate) >= 0.0:
+                        conc_val = float(val_candidate)
+                        conc_src = f"model_pm25:{fc.get('model_version')} (+{selected_h}h)"
                     break
-        if conc_val is None and req.source_preference in {"auto", "official_observed_pm25"} and aqi_res.get("status") == "ok":
-            obs_pm = (aqi_res.get("record") or {}).get("observed_pm25_ug_m3")
-            if obs_pm is not None:
-                conc_val = float(obs_pm)
-                conc_src = "AQX_P_432_observed_pm25"
-        if conc_val is None and req.source_preference in {"auto", "history"} and hist_res.get("status") == "ok":
-            ok_rows = [r for r in (hist_res.get("observations") or []) if r.get("quality_flag") == "ok" and r.get("value_ug_m3") is not None]
-            if ok_rows:
-                conc_val = float(ok_rows[-1]["value_ug_m3"])
-                conc_src = "AQX_P_13_hourly_pm25"
 
         covered_slot_h = min(float(req.duration_hours), 1.0)
         segments: list[dict[str, Any]] = [
             {
-                "segment_label": f"+{selected_h}h 時段（前 {covered_slot_h:g}h）",
+                "segment_label": f"+{selected_h}h 未來時段（前 {covered_slot_h:g}h）",
                 "station_id": req.station_id,
                 "concentration_ug_m3": conc_val,
                 "duration_h": round(covered_slot_h, 4),
                 "unit": "μg/m³",
-                "concentration_source": conc_src if conc_val is not None else "missing_concentration",
+                "concentration_source": conc_src if conc_val is not None else "missing_future_forecast",
             }
         ]
         if float(req.duration_hours) > 1.0:
@@ -836,13 +995,24 @@ class AirGuardAPIService:
         exposure = estimate_exposure_index_deterministic(station_id=req.station_id, segments=segments)
         exposure["segments"] = segments
         exposure["evaluated_horizon_hours"] = int(selected_h)
+        exposure["verified_future_coverage_ratio"] = exposure["coverage_ratio"]
+        if conc_val is None:
+            exposure["reason"] = str(fc_res.get("reason") or "missing_future_forecast")
+            no_fc_msg = (
+                f"未來 +{selected_h}h 時段缺少已驗證之 W3 模型預測，無法計算未來暴露指數（coverage_ratio=0）；"
+                "絕不以當下 AQX_P_432 或歷史 AQX_P_13 觀測濃度冒充未來數值。"
+            )
+            if no_fc_msg not in exposure.get("limitations", []):
+                exposure.setdefault("limitations", []).append(no_fc_msg)
         for lim in exposure.get("limitations") or []:
             if lim not in limitations:
                 limitations.append(lim)
 
-        # 6) 決定整體狀態（任何來源不可用、缺模型、過期 AQI 或不完整覆蓋皆誠實降級）
+        # 6) 決定整體狀態（未來時段缺乏已驗證預測即為 unavailable，不得回報誤導性 ok/100% 覆蓋）
+        top_reason: str | None = None
         if exposure["status"] == "unavailable" and (win_comp is None or win_comp.get("status") == "unavailable"):
             app_status = "unavailable"
+            top_reason = str(fc_res.get("reason") or "future_forecast_unavailable")
         elif (
             exposure["status"] == "partial"
             or (win_comp is not None and win_comp.get("status") == "partial")
@@ -850,17 +1020,25 @@ class AirGuardAPIService:
             or (guid_res is not None and guid_res.get("status") != "ok")
         ):
             app_status = "partial"
+            top_reason = str(
+                (win_comp or {}).get("reason")
+                or exposure.get("reason")
+                or (guid_res or {}).get("reason")
+                or "partial_evidence"
+            )
         else:
             app_status = "ok"
 
         return app_status_to_http_code(app_status), {
             "status": app_status,
+            "reason": top_reason,
             "data_mode": resolved_mode,
             "is_synthetic": is_synthetic,
             "station_id": req.station_id,
             "activity_type": req.activity_type,
             "population_group": req.population_group,
             "as_of_utc": as_of_utc.isoformat(),
+            "forecast_origin_utc": forecast_origin_utc.isoformat(),
             "window_comparison": win_comp,
             "exposure_estimate": exposure,
             "official_guidance": guid_res,
@@ -875,7 +1053,7 @@ class AirGuardAPIService:
     def run_agent_query(self, req: AgentQueryRequest) -> tuple[int, dict[str, Any], DataMode]:
         tid = self._new_trace_id("ag")
         resolved_mode = self._resolve_mode(req.mode)
-        provider, server_as_of_utc, is_synthetic = self._get_provider(resolved_mode, req.scenario)
+        provider, server_as_of_utc, forecast_origin_utc, is_synthetic = self._get_provider(resolved_mode, req.scenario)
 
         # Server Time Policy：live 模式強制使用伺服器受信任 now_utc，拒絕客戶端提供過舊的 as_of 冒充即時
         effective_as_of = server_as_of_utc.isoformat()
@@ -927,7 +1105,7 @@ class AirGuardAPIService:
             "timezone": req.timezone,
             "as_of": effective_as_of,
         }
-        report = agent.run(query_payload, trace_id=tid)
+        report = agent.run(query_payload, trace_id=tid, forecast_origin_utc=forecast_origin_utc)
         if is_synthetic:
             for notice in self._demo_notice(True, req.scenario):
                 if notice not in report["limitations"]:

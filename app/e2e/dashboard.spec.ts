@@ -79,10 +79,12 @@ test.describe("AirGuard AI W5 Dashboard E2E (Synthetic Demo)", () => {
     await scenarioSelect.selectOption("api_unavailable");
     await expect(page.getByTestId("aqi-unavailable-state")).toBeVisible();
 
-    // Failure Path 2: 缺少 W3 模型封包（僅保留現況，預測誠實降級）
+    // Failure Path 2: 缺少 W3 模型封包（僅保留現況，預測誠實降級且未來暴露不可用、覆蓋率 0%）
     await scenarioSelect.selectOption("missing_model");
     await expect(page.getByTestId("forecast-unavailable-state")).toBeVisible();
     await expect(page.getByTestId("official-aqi-value")).toBeVisible();
+    await expect(page.getByTestId("exposure-index-value")).toContainText("無法計算");
+    await expect(page.getByTestId("exposure-coverage")).toContainText("0%");
 
     // Failure Path 3: 官方 AQI 過期（>3h，停止輸出即時建議）
     await scenarioSelect.selectOption("stale_aqi");
@@ -140,5 +142,45 @@ test.describe("AirGuard AI W5 Dashboard E2E (Synthetic Demo)", () => {
         fullPage: true,
       });
     }
+  });
+
+  test("Desktop race-condition guard: delayed synthetic/old-station response never overwrites live/new-station UI", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // 刻意讓測站 32 的 AQI 回覆延遲 700ms，而測站 30 立即回應，驗證快速換站不出現舊站資料覆蓋
+    let delayStation32 = false;
+    await page.route("**/api/v1/aqi*", async (route) => {
+      const url = route.request().url();
+      if (delayStation32 && url.includes("station_id=32")) {
+        await new Promise((r) => setTimeout(r, 700));
+      }
+      await route.continue();
+    });
+
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("station-btn-32")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("official-aqi-value")).toBeVisible();
+    const station32AqiText = (await page.getByTestId("official-aqi-value").textContent())?.trim();
+
+    // 切換至大里（30）確認其 AQI 值
+    await page.getByTestId("station-btn-30").click();
+    await expect(page.getByTestId("station-btn-30")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("official-aqi-value")).toBeVisible();
+    const station30AqiText = (await page.getByTestId("official-aqi-value").textContent())?.trim();
+    expect(station30AqiText).not.toEqual(station32AqiText);
+
+    // 啟用延遲：先點西屯（32，會延遲 700ms），立即點回大里（30，立刻回應）
+    delayStation32 = true;
+    await page.getByTestId("station-btn-32").click();
+    await page.getByTestId("station-btn-30").click();
+
+    await expect(page.getByTestId("station-btn-30")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("official-aqi-value")).toHaveText(station30AqiText!);
+
+    // 等待超過 700ms 讓延遲的西屯請求到達，確認畫面仍維持大里（30）不被舊請求覆蓋
+    await page.waitForTimeout(1000);
+    await expect(page.getByTestId("official-aqi-value")).toHaveText(station30AqiText!);
   });
 });

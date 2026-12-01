@@ -30,10 +30,37 @@ export function ActivityEstimatorPanel({
   const [result, setResult] = useState<ActivityEstimateResponse | null>(initialResult);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const reqSeqRef = React.useRef<number>(0);
+  const abortRef = React.useRef<AbortController | null>(null);
+
+  const matchesContext = React.useCallback(
+    (data: ActivityEstimateResponse | null): ActivityEstimateResponse | null => {
+      if (!data) return null;
+      const expectSynthetic = mode === "synthetic_demo";
+      if (
+        data.data_mode !== mode ||
+        Boolean(data.is_synthetic) !== expectSynthetic ||
+        data.station_id !== stationId
+      ) {
+        return null;
+      }
+      return data;
+    },
+    [mode, stationId],
+  );
+
   React.useEffect(() => {
-    setResult(initialResult);
+    // 切換測站／模式／情境／族群時，立即中止舊的手動估算請求並清空過期結果
+    abortRef.current?.abort();
+    abortRef.current = null;
+    reqSeqRef.current += 1;
+    setSubmitting(false);
+    setResult(matchesContext(initialResult));
     setErrorMsg(null);
-  }, [initialResult, stationId, mode, scenario, populationGroup]);
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [initialResult, stationId, mode, scenario, populationGroup, matchesContext]);
 
   const toggleHorizon = (h: number) => {
     setSelectedHorizons((prev) =>
@@ -43,31 +70,57 @@ export function ActivityEstimatorPanel({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++reqSeqRef.current;
+
+    const reqMode = mode;
+    const reqStation = stationId;
+
     setSubmitting(true);
     setErrorMsg(null);
-    const res = await postActivityEstimate({
-      station_id: stationId,
-      activity_type: activityType,
-      population_group: populationGroup,
-      candidate_horizons: selectedHorizons,
-      duration_hours: durationHours,
-      mode,
-      scenario,
-    });
+    const res = await postActivityEstimate(
+      {
+        station_id: reqStation,
+        activity_type: activityType,
+        population_group: populationGroup,
+        candidate_horizons: selectedHorizons,
+        duration_hours: durationHours,
+        mode: reqMode,
+        scenario,
+      },
+      controller.signal,
+    );
+
+    if (controller.signal.aborted || seq !== reqSeqRef.current || res.aborted) {
+      return;
+    }
+
     setSubmitting(false);
     if (res.offline) {
       setErrorMsg(res.errorMessage);
       return;
     }
     if (res.data) {
+      const expectSynthetic = reqMode === "synthetic_demo";
+      if (
+        res.data.data_mode !== reqMode ||
+        Boolean(res.data.is_synthetic) !== expectSynthetic ||
+        res.data.station_id !== reqStation
+      ) {
+        setErrorMsg("後端回覆之模式或測站與目前畫面不一致，已拒絕寫入。");
+        return;
+      }
       setResult(res.data);
     } else {
       setErrorMsg(res.errorMessage || "活動估算請求失敗。");
     }
   };
 
-  const winComp = result?.window_comparison ?? null;
-  const exp = result?.exposure_estimate ?? null;
+  const safeResult = matchesContext(result);
+  const winComp = safeResult?.window_comparison ?? null;
+  const exp = safeResult?.exposure_estimate ?? null;
 
   return (
     <section
@@ -161,7 +214,7 @@ export function ActivityEstimatorPanel({
         </div>
       )}
 
-      {result && (
+      {safeResult && (
         <div className="mt-5 grid grid-cols-1 gap-4 lg:grid-cols-2">
           {/* 左側：保守時段比較 */}
           <div className="rounded-xl border border-slate-200 p-4">
@@ -170,20 +223,20 @@ export function ActivityEstimatorPanel({
               <span
                 data-testid="activity-status-badge"
                 className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                  result.status === "ok"
+                  safeResult.status === "ok"
                     ? "bg-emerald-50 text-emerald-800"
-                    : result.status === "partial"
+                    : safeResult.status === "partial"
                       ? "bg-amber-50 text-amber-900"
                       : "bg-rose-50 text-rose-800"
                 }`}
               >
-                狀態：{result.status}
+                狀態：{safeResult.status}
               </span>
             </div>
 
-            {result.status === "needs_input" || result.status === "out_of_horizon" ? (
+            {safeResult.status === "needs_input" || safeResult.status === "out_of_horizon" ? (
               <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
-                {(result.limitations || []).map((lim, i) => (
+                {(safeResult.limitations || []).map((lim, i) => (
                   <p key={i}>{lim}</p>
                 ))}
               </div>

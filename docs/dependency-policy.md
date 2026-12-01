@@ -39,14 +39,16 @@ python -m pip install -c requirements.lock.txt -e .
 
 | 套件 | 類型 | `app/package.json` 版本 | 授權 | 用途 |
 |---|---|---|---|---|
-| `next` | 執行期 | `15.2.8` | MIT | App Router 前端框架與 `/api/v1/*` Server-side Rewrite |
-| `react` / `react-dom` | 執行期 | `19.0.0` | MIT | UI 元件與客戶端互動狀態 |
+| `next` | 執行期 | `15.5.29` | MIT | App Router 前端框架與 `/api/v1/*` Server-side Rewrite（已升級至 2026-11 安全修補版） |
+| `react` / `react-dom` | 執行期 | `19.3.1` | MIT | UI 元件與客戶端互動狀態（2026 最新 React 19 修補版） |
 | `leaflet` | 執行期 | `^1.9.4` | BSD-2-Clause | 臺中官方測站地圖與 OpenStreetMap 圖磚顯示 |
 | `lucide-react` | 執行期 | `^0.469.0` | ISC | 一致性向量圖示 |
 | `tailwindcss` / `postcss` / `autoprefixer` | 開發依賴 | `^3.4.17` / `^8.5.3` / `^10.4.20` | MIT | 響應式版面樣式系統 |
-| `typescript` / `eslint` / `eslint-config-next` | 開發依賴 | `^5.7.3` / `^9.21.0` / `15.2.8` | Apache-2.0 / MIT | 靜態型別與程式碼品質檢查 |
-| `vitest` / `@testing-library/react` / `jsdom` | 開發依賴 | `^3.0.7` / `^16.2.0` / `^26.0.0` | MIT | 前端元件單元測試（8 項） |
-| `@playwright/test` | 開發依賴 | `^1.51.1` | Apache-2.0 | 桌面／手機真實瀏覽器 E2E 與失效路徑驗證 |
+| `typescript` / `eslint` / `eslint-config-next` | 開發依賴 | `^5.7.3` / `^9.21.0` / `15.5.29` | Apache-2.0 / MIT | 靜態型別與程式碼品質檢查 |
+| `vitest` / `@vitejs/plugin-react` / `@testing-library/react` / `jsdom` | 開發依賴 | `^5.1.2` / `^5.0.0` / `^16.2.0` / `^26.0.0` | MIT | 前端元件與非同步競態單元測試（11 項；升級至 Vitest 5.1.2 移除 `tinypool`/`@vitest/mocker` 風險） |
+| `@playwright/test` | 開發依賴 | `^1.51.1` | Apache-2.0 | 桌面／手機真實瀏覽器 E2E、失效與延遲競態驗證（4 組） |
+
+> **`npm audit` 核實紀錄（2026-12-01）**：升級 `next@15.5.29`、`eslint-config-next@15.5.29`、`react@19.3.1`、`vitest@5.1.2` 後，已清除原本全部 3 項 Critical（Next.js 執行期、`tinypool`）與 `sharp` High 風險。目前 `npm audit` 剩餘 2 項（1 high / 1 moderate），皆為 `next@15.5.29` 內建編譯期子依賴 `postcss <= 8.5.22`（`npm` 建議升至重大版本 `next@16.4.6`），僅於靜態 CSS 建置期執行，不處理任何不可信外部 CSS；列為 W6 公開部署前升版追蹤項。
 
 ## 3. 專案治理規範
 

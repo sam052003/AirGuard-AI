@@ -172,7 +172,11 @@ export interface ForecastResponse {
   data_mode: DataMode;
   is_synthetic: boolean;
   station_id: string;
+  server_time_utc?: string;
   origin_at_utc: string;
+  latest_valid_observed_at_utc?: string | null;
+  observation_age_hours?: number | null;
+  slot_alignment_lag_minutes?: number | null;
   forecasts: ForecastItem[];
   sources: SourceCitation[];
   limitations: string[];
@@ -205,6 +209,7 @@ export interface ExposureEstimate {
   exposure_index_ug_h_m3: number | null;
   unit: string;
   coverage_ratio: number;
+  verified_future_coverage_ratio?: number;
   covered_duration_h: number;
   missing_duration_h?: number;
   total_duration_h: number;

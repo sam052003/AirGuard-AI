@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type {
   ActivityEstimateResponse,
   AqiResponse,
@@ -28,6 +28,44 @@ import { Pm25TrendChart } from "./Pm25TrendChart";
 import { ActivityEstimatorPanel } from "./ActivityEstimatorPanel";
 import { AgentQueryPanel } from "./AgentQueryPanel";
 
+function matchesMode<T extends { data_mode: DataMode; is_synthetic: boolean }>(
+  data: T | null,
+  expectedMode: DataMode,
+): T | null {
+  if (!data) return null;
+  const expectSynthetic = expectedMode === "synthetic_demo";
+  if (data.data_mode !== expectedMode || Boolean(data.is_synthetic) !== expectSynthetic) {
+    return null;
+  }
+  return data;
+}
+
+function matchesStationAndMode<T extends { data_mode: DataMode; is_synthetic: boolean; station_id?: string }>(
+  data: T | null,
+  expectedMode: DataMode,
+  expectedStationId: string,
+): T | null {
+  const modeChecked = matchesMode(data, expectedMode);
+  if (!modeChecked) return null;
+  if (modeChecked.station_id && modeChecked.station_id !== expectedStationId) {
+    return null;
+  }
+  return modeChecked;
+}
+
+function matchesAqiContext(
+  data: AqiResponse | null,
+  expectedMode: DataMode,
+  expectedStationId: string,
+): AqiResponse | null {
+  const modeChecked = matchesMode(data, expectedMode);
+  if (!modeChecked) return null;
+  if (modeChecked.official_aqi?.station_id && modeChecked.official_aqi.station_id !== expectedStationId) {
+    return null;
+  }
+  return modeChecked;
+}
+
 export function DashboardClient() {
   const [mode, setMode] = useState<DataMode>("synthetic_demo");
   const [scenario, setScenario] = useState<DemoScenario>("normal");
@@ -47,84 +85,154 @@ export function DashboardClient() {
   const [activityResult, setActivityResult] = useState<ActivityEstimateResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(true);
 
-  const loadStationsAndHealth = useCallback(async () => {
+  const stationsSeqRef = useRef<number>(0);
+  const detailSeqRef = useRef<number>(0);
+  const selectedStationRef = useRef<string>(selectedStationId);
+  selectedStationRef.current = selectedStationId;
+
+  // 1. 載入健康檢查與測站清單（綁定 AbortController ＋ monotonic sequence id，切換 mode／scenario 立即清除舊狀態）
+  useEffect(() => {
+    const seq = ++stationsSeqRef.current;
+    const controller = new AbortController();
+
     setStationsLoading(true);
     setStationsError(null);
-    const [healthRes, stationsRes] = await Promise.all([
-      fetchHealth(mode),
-      fetchStations(mode, scenario, "臺中市"),
-    ]);
+    setHealth(null);
+    setStations([]);
 
-    if (healthRes.offline || stationsRes.offline) {
-      setOffline(true);
-      setStationsLoading(false);
-      setStationsError("無法連線至 FastAPI 後端服務。");
-      return;
-    }
+    const run = async () => {
+      const [healthRes, stationsRes] = await Promise.all([
+        fetchHealth(mode, controller.signal),
+        fetchStations(mode, scenario, "臺中市", controller.signal),
+      ]);
 
-    setOffline(false);
-    if (healthRes.data) setHealth(healthRes.data);
-    if (stationsRes.data && stationsRes.data.stations.length > 0) {
-      setStations(stationsRes.data.stations);
-      if (!stationsRes.data.stations.some((s) => s.station_id === selectedStationId)) {
-        setSelectedStationId(stationsRes.data.stations[0].station_id);
+      if (controller.signal.aborted || seq !== stationsSeqRef.current) {
+        return;
       }
-    } else {
-      setStations([]);
-      setStationsError(stationsRes.data?.limitations?.[0] || "目前無法載入臺中市官方測站清單。");
-    }
-    setStationsLoading(false);
-  }, [mode, scenario, selectedStationId]);
+      if (healthRes.aborted || stationsRes.aborted) {
+        return;
+      }
 
-  const loadStationDetail = useCallback(async () => {
-    if (!selectedStationId) return;
-    setDetailLoading(true);
+      if (healthRes.offline || stationsRes.offline) {
+        setOffline(true);
+        setStationsLoading(false);
+        setStationsError("無法連線至 FastAPI 後端服務。");
+        return;
+      }
 
-    const [aqiRes, histRes, fcRes, actRes] = await Promise.all([
-      fetchAqi(selectedStationId, populationGroup, mode, scenario),
-      fetchHistory(selectedStationId, 24, mode, scenario),
-      postForecast({ station_id: selectedStationId, horizons: [1, 3, 6], mode, scenario }),
-      postActivityEstimate({
-        station_id: selectedStationId,
-        activity_type: "jogging",
-        population_group: populationGroup,
-        candidate_horizons: [1, 3],
-        duration_hours: 1.0,
-        mode,
-        scenario,
-      }),
-    ]);
-
-    if (aqiRes.offline || histRes.offline) {
-      setOffline(true);
-    } else {
       setOffline(false);
-    }
+      const validHealth = matchesMode(healthRes.data, mode);
+      setHealth(validHealth);
 
-    setAqiResponse(aqiRes.data);
-    setHistoryResponse(histRes.data);
-    setForecastResponse(fcRes.data);
-    setActivityResult(actRes.data);
-    setDetailLoading(false);
+      const validStations = matchesMode(stationsRes.data, mode);
+      if (validStations && validStations.stations.length > 0) {
+        setStations(validStations.stations);
+        if (!validStations.stations.some((s) => s.station_id === selectedStationRef.current)) {
+          setSelectedStationId(validStations.stations[0].station_id);
+        }
+      } else {
+        setStations([]);
+        setStationsError(
+          validStations?.limitations?.[0] ||
+            stationsRes.data?.limitations?.[0] ||
+            "目前無法載入臺中市官方測站清單。",
+        );
+      }
+      setStationsLoading(false);
+    };
+
+    void run();
+
+    return () => {
+      controller.abort();
+    };
+  }, [mode, scenario]);
+
+  // 2. 載入指定測站細節（AQI、History、Forecast、Activity），切換測站／模式／情境／族群時立即清空舊結果並中止舊請求
+  useEffect(() => {
+    if (!selectedStationId) return;
+    const seq = ++detailSeqRef.current;
+    const controller = new AbortController();
+
+    setDetailLoading(true);
+    setAqiResponse(null);
+    setHistoryResponse(null);
+    setForecastResponse(null);
+    setActivityResult(null);
+
+    const reqStation = selectedStationId;
+    const reqMode = mode;
+    const reqScenario = scenario;
+    const reqPop = populationGroup;
+
+    const run = async () => {
+      const [aqiRes, histRes, fcRes, actRes] = await Promise.all([
+        fetchAqi(reqStation, reqPop, reqMode, reqScenario, controller.signal),
+        fetchHistory(reqStation, 24, reqMode, reqScenario, controller.signal),
+        postForecast({ station_id: reqStation, horizons: [1, 3, 6], mode: reqMode, scenario: reqScenario }, controller.signal),
+        postActivityEstimate(
+          {
+            station_id: reqStation,
+            activity_type: "jogging",
+            population_group: reqPop,
+            candidate_horizons: [1, 3],
+            duration_hours: 1.0,
+            mode: reqMode,
+            scenario: reqScenario,
+          },
+          controller.signal,
+        ),
+      ]);
+
+      if (controller.signal.aborted || seq !== detailSeqRef.current) {
+        return;
+      }
+      if (aqiRes.aborted || histRes.aborted || fcRes.aborted || actRes.aborted) {
+        return;
+      }
+
+      if (aqiRes.offline || histRes.offline) {
+        setOffline(true);
+        setAqiResponse(null);
+        setHistoryResponse(null);
+        setForecastResponse(null);
+        setActivityResult(null);
+        setDetailLoading(false);
+        return;
+      }
+
+      setOffline(false);
+      // 嚴格核對 data_mode / is_synthetic / station_id，防止合成結果滲入 Live 模式或舊站資料覆寫新站
+      setAqiResponse(matchesAqiContext(aqiRes.data, reqMode, reqStation));
+      setHistoryResponse(matchesStationAndMode(histRes.data, reqMode, reqStation));
+      setForecastResponse(matchesStationAndMode(fcRes.data, reqMode, reqStation));
+      setActivityResult(matchesStationAndMode(actRes.data, reqMode, reqStation));
+      setDetailLoading(false);
+    };
+
+    void run();
+
+    return () => {
+      controller.abort();
+    };
   }, [selectedStationId, populationGroup, mode, scenario]);
-
-  useEffect(() => {
-    void loadStationsAndHealth();
-  }, [loadStationsAndHealth]);
-
-  useEffect(() => {
-    void loadStationDetail();
-  }, [loadStationDetail]);
 
   const selectedStation = stations.find((s) => s.station_id === selectedStationId);
   const selectedStationName = selectedStation?.station_name || `測站 ${selectedStationId}`;
+
+  // Render-level defense-in-depth：再次確保任何傳入卡片的資料均吻合當前 mode 與 stationId
+  const safeHealth = matchesMode(health, mode);
+  const safeAqi = matchesAqiContext(aqiResponse, mode, selectedStationId);
+  const safeHistory = matchesStationAndMode(historyResponse, mode, selectedStationId);
+  const safeForecast = matchesStationAndMode(forecastResponse, mode, selectedStationId);
+  const safeActivity = matchesStationAndMode(activityResult, mode, selectedStationId);
 
   return (
     <div className="min-h-screen bg-[#f5f7fa]">
       <ModeBanner
         mode={mode}
         scenario={scenario}
-        health={health}
+        health={safeHealth}
         offline={offline}
         onModeChange={(nextMode) => setMode(nextMode)}
         onScenarioChange={(nextScenario) => setScenario(nextScenario)}
@@ -144,22 +252,22 @@ export function DashboardClient() {
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
           <div className="xl:col-span-6">
             <OfficialAqiCard
-              aqiResponse={aqiResponse}
+              aqiResponse={safeAqi}
               populationGroup={populationGroup}
               loading={detailLoading}
               onPopulationChange={(g) => setPopulationGroup(g)}
             />
           </div>
           <div className="xl:col-span-6">
-            <ForecastCards forecastResponse={forecastResponse} loading={detailLoading} />
+            <ForecastCards forecastResponse={safeForecast} loading={detailLoading} />
           </div>
         </div>
 
         {/* 3. PM2.5 24h 歷史趨勢與 1/3/6h 離散預測圖 */}
         <Pm25TrendChart
-          historyResponse={historyResponse}
-          forecasts={forecastResponse?.forecasts ?? []}
-          originAtUtc={forecastResponse?.origin_at_utc ?? historyResponse?.as_of_utc ?? null}
+          historyResponse={safeHistory}
+          forecasts={safeForecast?.forecasts ?? []}
+          originAtUtc={safeForecast?.origin_at_utc ?? safeHistory?.as_of_utc ?? null}
           loading={detailLoading}
         />
 
@@ -169,7 +277,7 @@ export function DashboardClient() {
           populationGroup={populationGroup}
           mode={mode}
           scenario={scenario}
-          initialResult={activityResult}
+          initialResult={safeActivity}
         />
 
         {/* 5. W4 Domain Agent 自然語言查詢面板 */}
