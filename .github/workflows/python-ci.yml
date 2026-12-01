@@ -31,11 +31,11 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install local AirGuard package with locked W1-W3 constraints
+      - name: Install local AirGuard package with locked W1-W5 constraints
         run: python -m pip install -c requirements.lock.txt -e .
       - name: Compile Python modules
         run: python -m compileall -q src tests
-      - name: Run offline tests (W1/W2/W3/W4 synthetic)
+      - name: Run offline tests (W1/W2/W3/W4/W5 synthetic)
         run: python -m unittest discover -s tests -v
       - name: Smoke-test W1 CLI with synthetic fixture
         run: python -m airguard --dataset AQX_P_13 --input data/fixtures/aqx_p_13_synthetic.json

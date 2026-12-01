@@ -1,7 +1,7 @@
 # AirGuard AI｜系統設計文件（可實作版 v3）
 
 **課程**：物聯網數據分析與應用（AIoT-DA）｜**第二組（三人團體）｜組長：林宏陽 7115056179；組員：蔡明憲 7115056013、許鈵昆 8114056002**｜**版本**：2026-11-24 v3  
-**定位**：依現存官方公開資料可合理實作並進行驗收的系統設計。**目前已完成 W1 資料工程、W2 Baseline（Persistence／Seasonal Naive）回測、W3 ML 模型（Ridge／Random Forest／XGBoost）Validation 五折前向實測與推論介面（W3 Test 維持密封），以及 W4 Domain Agent、環境部官方 AQI 規則（`moenv-aqi-rules-2025.1`）、8 項白名單工具與 Track B 30 題合成驗收（Rule-only 與 Mock LLM 各 30/30，真實外部 LLM 標記 `not_run`）；W5 FastAPI／Next.js Web UI 與 P1 SHAP 尚未實作。**
+**定位**：依現存官方公開資料可合理實作並進行驗收的系統設計。**目前已完成 W1 資料工程、W2 Baseline（Persistence／Seasonal Naive）回測、W3 ML 模型（Ridge／Random Forest／XGBoost）Validation 五折前向實測與推論介面（W3 Test 維持密封）、W4 Domain Agent／環境部官方 AQI 規則（`moenv-aqi-rules-2025.1`）／Track B 30 題合成驗收（Rule-only 與 Mock LLM 各 30/30，真實外部 LLM 標記 `not_run`），以及 W5 FastAPI 後端（`src/airguard/api/`）與 Next.js 響應式 Web Dashboard（`app/`，Python 62 項、Vitest 8 項與 Playwright E2E 3 組通過，外部公開部署標記 `deployment=not_run`）；P1 SHAP 與 W6 期末整合報告尚未實作。**
 
 ## 1. 研究問題與範圍
 
@@ -145,18 +145,18 @@ flowchart TD
 
 **失效例**：站點歧義、空值、資料延遲、API 失敗、沒有足夠歷史、LLM／模型不可用、請求超出 6h、誤把 PM2.5 當 AQI。若 LLM 不可用仍能用固定工具與官方規則提供**非 Agent**降級版，必須明確標示服務模式。
 
-## 8. 預計實作對應與 API 介面
+## 8. 實作對應與 API 介面（W5 已完成本機原型，`deployment=not_run`）
 
-| 層 | 技術與用途 | API 草案 |
+| 層 | 技術與用途 | 已實作介面／路徑 |
 |---|---|---|
-| Web | Next.js／React、地圖與折線圖 | 站點／活動表單、官方來源與預測卡 |
-| Backend | Python／FastAPI | `GET /stations`、`GET /aqi` |
-| ML | scikit-learn／XGBoost／版本化模型 | `POST /forecast` |
-| Agent | Function Calling、Tool Allowlist、規則引擎 | `POST /agent/query` |
-| Activity | 確定性濃度×時間計算 | `POST /activity/estimate` |
-| QA | pytest、固定資料快照、Rolling-origin | `tests/`、`experiments/` |
+| Web | Next.js 15（App Router）／React 19／Tailwind CSS／Leaflet 地圖與 SVG 離散預測圖表 | `app/`（透過 Next.js Server-side Rewrite 呼叫同源 `/api/v1/*`） |
+| Backend | Python／FastAPI + Uvicorn（`src/airguard/api/`） | `GET /api/v1/health`、`GET /api/v1/stations`、`GET /api/v1/aqi`、`GET /api/v1/history` |
+| ML | scikit-learn／XGBoost／版本化模型封包（`PM25ForecastService`） | `POST /api/v1/forecast`（僅支援 `1/3/6h` 離散時點） |
+| Agent | 8 項白名單工具、`RuleOnlyPlanner`／可替換 LLM Tool Calling、`verify_output` | `POST /api/v1/agent/query`（完全符合 `report.schema.json`） |
+| Activity | FR-06 保守時段比較 ＋ FR-08 測站尺度濃度×時間估算（`μg·h/m³`） | `POST /api/v1/activity/estimate` |
+| QA | `unittest`（62 項）、Vitest（8 項）、Playwright E2E（3 組）、GitHub Actions Python & Web CI | `tests/`、`app/e2e/`、`.github/workflows/` |
 
-所有路徑**尚未部署**。API Key 只在 Server 端使用；前端不直接暴露環境部金鑰。
+目前為本機可重現之開發與示範原型，**外部公開環境尚未部署（`deployment=not_run`）**。API Key 只在 Server 端使用；前端與瀏覽器回應絕不暴露環境部金鑰或本機路徑。
 
 ## 9. 驗收設計、風險及範圍決策
 

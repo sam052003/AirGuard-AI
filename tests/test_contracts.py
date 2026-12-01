@@ -16,7 +16,7 @@ def load(relative):
 
 class ContractSmokeTests(unittest.TestCase):
     def test_schema_files_are_valid_draft202012_json(self):
-        for name in ("query.schema.json", "report.schema.json"):
+        for name in ("query.schema.json", "report.schema.json", "w5-api.schema.json"):
             with self.subTest(schema=name):
                 schema = load(f"schemas/{name}")
                 self.assertEqual(schema["$schema"], "https://json-schema.org/draft/2020-12/schema")

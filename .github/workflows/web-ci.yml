@@ -1,0 +1,70 @@
+name: Web CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web-lint-build-e2e:
+    name: web-ci (Next.js + FastAPI synthetic E2E)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "app/package-lock.json"
+
+      - name: Set up Python (for FastAPI synthetic demo backend)
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install locked Python backend
+        run: python -m pip install -c requirements.lock.txt -e .
+
+      - name: Install locked frontend dependencies (npm ci)
+        working-directory: app
+        run: npm ci
+
+      - name: Frontend ESLint check
+        working-directory: app
+        run: npm run lint
+
+      - name: Frontend TypeScript check
+        working-directory: app
+        run: npm run typecheck
+
+      - name: Frontend Vitest component tests
+        working-directory: app
+        run: npm test
+
+      - name: Frontend production build
+        working-directory: app
+        run: npm run build
+
+      - name: Install Playwright Chromium
+        working-directory: app
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E (synthetic demo happy + failure paths)
+        working-directory: app
+        env:
+          CI: "true"
+        run: npm run test:e2e

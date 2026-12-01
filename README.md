@@ -5,7 +5,7 @@
 **第二組｜組長：林宏陽（7115056179）｜組員：蔡明憲（7115056013）、許鈵昆（8114056002）**  
 **研究與設計修訂：2026-11-24｜版本：v3（依公開資料重新收斂可實作範圍）**
 
-> **目前為 W4 Domain Agent 與官方 AQI 規則完成、待審查與進入 W5 Web 原型階段**：已完成 W1 環境部 `AQX_P_07`/`432`/`488`/`13` 驗證與快照重算、W2 Baseline（[docs/w2-baseline-results.md](docs/w2-baseline-results.md)）、W3 `Ridge`/`Random Forest`/`XGBoost` 5 折 Validation 實測與推論服務（[docs/w3-ml-results.md](docs/w3-ml-results.md)；Test 未用於 W3 訓練、調參或評分，完整原始資料僅用於 Frozen Manifest 雜湊核對），以及 **W4 官方 AQI 規則（`moenv-aqi-rules-2025.1`）、8 項白名單工具、伺服器端資料與時間信任邊界、跨請求有界執行與完整 request deadline、Rule-only／可替換 LLM Tool Calling Planner 與 Track B 30 題合成驗收**（[docs/w4-agent-results.md](docs/w4-agent-results.md)；Rule-only 與 Mock LLM 各 30/30，真實外部 LLM 標記 `not_run`），共 54 項離線測試通過；W5 FastAPI／Next.js Web、P1 SHAP 與正式 Demo 尚未開發。原始與 v3 提案文件均保留於 `docs/proposal/`。
+> **目前為 W5 FastAPI + Next.js Web Dashboard 完成、待審查與進入 W6 期末整合階段**：已完成 W1 環境部 `AQX_P_07`/`432`/`488`/`13` 驗證與快照重算、W2 Baseline（[docs/w2-baseline-results.md](docs/w2-baseline-results.md)）、W3 `Ridge`/`Random Forest`/`XGBoost` 5 折 Validation 實測與推論服務（[docs/w3-ml-results.md](docs/w3-ml-results.md)；Test 維持密封未評分）、W4 官方 AQI 規則（`moenv-aqi-rules-2025.1`）與 Domain Agent Track B 30 題合成驗收（[docs/w4-agent-results.md](docs/w4-agent-results.md)；Rule-only 與 Mock LLM 各 30/30，真實外部 LLM 標記 `not_run`），以及 **W5 FastAPI 後端（`src/airguard/api/`，7 項 `/api/v1/*` 端點）與 Next.js 響應式 Web Dashboard（`app/`）**（[docs/w5-web-results.md](docs/w5-web-results.md)；Python 62 項、Vitest 8 項與 Playwright 桌面／手機 E2E 3 組通過，外部公開部署標記 `deployment=not_run`）。P1 SHAP 與 W6 期末整合報告尚未開始；原始與 v3 提案文件均保留於 `docs/proposal/`。
 
 ## 1. 專題定位
 
@@ -80,24 +80,25 @@ LLM 解析情境與呼叫白名單工具，**數值運算、模型推論、官�
 - [可實作性審查](docs/feasibility-audit.md) — 逐項判斷公開資料是否足以支援。
 - [需求與驗收規格](docs/requirements.md) — FR-01～FR-12、P0／P1／排除範圍。
 - [官方資料來源](docs/data-sources.md) — 欄位、授權碼、下載與可靠性風險。
-- [實驗計畫](docs/evaluation-plan.md)、[W2 Baseline 實測報告](docs/w2-baseline-results.md)、[W3 ML 實測報告](docs/w3-ml-results.md)、[W4 Agent 驗收報告](docs/w4-agent-results.md) 與 [開發路線圖](docs/implementation-roadmap.md)。
+- [實驗計畫](docs/evaluation-plan.md)、[W2 Baseline 實測報告](docs/w2-baseline-results.md)、[W3 ML 實測報告](docs/w3-ml-results.md)、[W4 Agent 驗收報告](docs/w4-agent-results.md)、[W5 Web Dashboard 驗收報告](docs/w5-web-results.md) 與 [開發路線圖](docs/implementation-roadmap.md)。
 - [版本變更記錄](docs/decisions/2026-11-24-scope-decision.md) — 說明為何取消路線導航必做承諾。
 - [myplan 文件索引](myplan/README.md) — 後續原始摘要與研究需求的重新整合。
 
-**目前狀態**：W1 資料處理、W2 Baseline 回測、W3 ML 模型與 W4 Domain Agent／官方 AQI 規則已完成 54 項離線測試與 Track B 30 題合成驗收（Rule-only 30/30、Mock LLM 30/30、外部真實 LLM `not_run`，詳見 [W4 Agent 驗收報告](docs/w4-agent-results.md)）；GitHub Actions CI 僅執行離線合成 fixture 測試；W5 FastAPI／Next.js Web Demo 與 P1 SHAP 尚未開發。
+**目前狀態**：W1–W5（官方資料工程、W2 Baseline、W3 ML Validation、W4 Domain Agent、W5 FastAPI + Next.js Web Dashboard）已完成 **Python 62 項＋Vitest 8 項＋Playwright E2E 3 組**離線合成驗收與本機真實 API 煙霧檢查（詳見 [W5 Web 驗收報告](docs/w5-web-results.md)）；GitHub Actions Python CI（3.11／3.12）與 Web CI（Node 22 + Playwright）僅執行離線合成 fixture 測試；外部公開部署標記 `deployment=not_run`，真實外部 LLM 標記 `not_run`，P1 SHAP 與 W6 期末報告尚未開發。
 
 
-## 8. W1–W4 官方資料接入、Baseline、ML 模型與 Domain Agent（2026-12-01）
+## 8. W1–W5 官方資料接入、Baseline、ML 模型、Domain Agent 與 Web Dashboard（2026-12-01）
 
 - **已寫程式與測試**：
   - W1：環境部 `AQX_P_07` 測站座標解析、`AQX_P_432` 與 `AQX_P_488` 的官方 AQI／當小時 PM2.5／移動平均 PM2.5 分離、`AQX_P_13` 的 24 小時寬表轉長表、分頁擷取與嚴格白名單 `filters` 驗證、原始分頁回應快照保存（`--raw-dir`）與離線重算（`--input <raw_dir>`，含 `manifest.source_id` 資料集一致檢查）、分離檔案完整性（`snapshot_integrity_verified`）與官方來源證據（`official_origin_evidence`，離線快照不宣稱已獨立加密核實官方來源）、同站同時刻重複紀錄策略、每站×每月完整率（嚴格區分完整首尾日曆月、日曆涵蓋率≥80%月與局部視窗月）、有限正數 QC 門檻與嚴格標準 JSON（`allow_nan=False`）及 `.env` 環境變數載入與 Key 保護。
   - W2：`src/airguard/baselines.py` 實作 `1/3/6h` `Persistence` 與 `Seasonal Naive (24h)`、依明確時區 UTC timestamp 防洩漏查詢、目標時間先後 70／15／15 切分、版本化 Frozen Split Manifest（`w2.split.v2`，完整鎖定多來源 SHA256、每站正規化序列 SHA256、站點集合、QC 參數與 UTC 切分邊界）、預設密封測試集（`--evaluate-test` 強制驗證既有 `--split-manifest` 且禁止同時 `--save-split-manifest`）、Validation 5 折 rolling-origin、共同有效樣本（matched pairs）公平比較、Skill Score 與 CSV／JSON 報告輸出。
   - W3：`src/airguard/features.py`（`w3.features.v1`，42 維嚴格因果 UTC lag 0/1/3/6/12/24/48/168h、過去 3/6/12/24h trailing rolling、缺值旗標與週期性時間特徵，缺值保留 `NaN` 不補 0）與 `src/airguard/ml.py`（`w3.v1`、`Ridge`／`Random Forest`／`XGBoost`、5 折擴張視窗前向重擬合、Train-only Imputer／Scaler、強制核對既有 `w2.split.v2` Frozen Split Manifest、Test 預設密封與 `PM25ForecastService` 版本化模型推論介面）。
   - W4：`src/airguard/agent/` 實作環境部現行官方 AQI 六級距規則（`moenv-aqi-rules-2025.1`，生效 `2025-01-01`）、8 項白名單工具（`list_stations`、`get_official_aqi`、`get_pm25_history`、`forecast_pm25`、`get_official_guidance`、`compare_windows`、`estimate_exposure_index`、`verify_output`）、伺服器端證據綁定／指引與預測時間信任邊界鎖定（`as_of_utc`/`origin_at_utc`/`target_at_utc` 明確時區與獨立檢核）、跨請求有界執行器（逾時結果不回寫證據與並行 per-call `MOENVClient` timeout）、涵蓋 Planner 與工具的完整 request deadline、`RuleOnlyPlanner` 與可替換 `LLMToolPlanner`（`MockLLMToolClient`／`OpenAICompatibleLLMClient`）、W1／W3 安全接線（`LiveW1W3ToolProvider`）、Prompt Injection／假 URL／未接地數字攔截與零洩漏去敏 `trace_id`，以及 Track B 30 題可執行驗收框架。
-- **54 項離線測試已通過**；`data/fixtures/` 內均為**合成測試資料，不是官方監測結果**。
-- **本機已完成真實 API 驗證、W2 Baseline、W3 Validation 與 W4 Track B 合成驗收**：確認臺中市 6 座官方測站（豐原 `28`、沙鹿 `29`、大里 `30`、忠明 `31`、西屯 `32`、臺灣大道 `88`）。W3 Validation 5 折擴張重擬合全五模型共同交集於 6 站 × 1／3／6h（18/18 組）皆優於 Persistence（`Skill_MAE` `+3.35%`～`+14.79%`）；W4 Track B 30 題（A01–F05）於 Rule-only 與 Mock LLM 均達 30／30 通過（真實外部 LLM 未執行，標記 `not_run`）。W3 Test 維持密封未評分。
-- **未完成／待後續階段**：W5 FastAPI／Next.js Web 介面與完整活動規劃、P1 SHAP 與經負責人授權之真實外部 LLM／最終 Test 驗證。不能將離線合成結果等同已上線 Web 服務或外部 LLM 實測。
-- 詳見 [W1 驗證報告](docs/w1-data-integration.md)、[W2 Baseline 實測報告](docs/w2-baseline-results.md)、[W3 ML 實測報告](docs/w3-ml-results.md) 與 [W4 Agent 驗收報告](docs/w4-agent-results.md)；Python 3.10+。
+  - W5：`src/airguard/api/`（FastAPI 7 項 `/api/v1/*` 端點、嚴格 `live` vs `synthetic_demo` 隔離、Server Time Policy、CORS 白名單、64 KiB 請求上限、速率限制、去敏錯誤處理與 `docs/api-contract.md` v0.3／`docs/schemas/w5-api.schema.json`）與 `app/`（Next.js App Router + TypeScript + Tailwind CSS 響應式 Web Dashboard，含臺中六站 Leaflet 地圖、官方 AQI 與 W3 1／3／6h 預測分卡、歷史缺值斷點與離散預測 SVG 圖表、FR-06 保守時段比較、FR-08 測站濃度×時間指數、W4 Rule-only Agent 查詢與 Tool Trace，以及 8 種合成失效／邊界展示情境）。
+- **自動化離線驗證已通過**：Python **62 項**單元／整合測試、前端 **Vitest 8 項**元件測試與 **Playwright 桌面／手機 E2E 3 組**全數通過；`data/fixtures/` 與 `synthetic_demo` 內均為**合成測試資料，不是官方監測結果**。
+- **本機已完成真實 API 驗證、W2 Baseline、W3 Validation、W4 Track B 與 W5 本機煙霧檢查**：確認臺中市 6 座官方測站（豐原 `28`、沙鹿 `29`、大里 `30`、忠明 `31`、西屯 `32`、臺灣大道 `88`）。W3 Validation 5 折擴張重擬合全五模型共同交集於 6 站 × 1／3／6h（18/18 組）皆優於 Persistence（`Skill_MAE` `+3.35%`～`+14.79%`）；W4 Track B 30 題（A01–F05）於 Rule-only 與 Mock LLM 均達 30／30 通過（真實外部 LLM 未執行，標記 `not_run`）；W5 本機實測確認 `AQX_P_432`／`AQX_P_07`／`AQX_P_13` 端點串接正常，並實證 `AQX_P_13` 日批次延遲時 W3 推論依新鮮度門檻正確降級回傳 `HTTP 503`。W3 Test 維持密封未評分。
+- **未完成／待後續階段**：外部公開部署（`deployment=not_run`）、即時 `live` W3 滾動歷史緩衝、P1 SHAP、真實外部 LLM 驗收與經負責人授權之最終 Test 評分及 W6 期末報告。不能將本機離線合成示範等同已公開上線的 Web 服務。
+- 詳見 [W1 驗證報告](docs/w1-data-integration.md)、[W2 Baseline 實測報告](docs/w2-baseline-results.md)、[W3 ML 實測報告](docs/w3-ml-results.md)、[W4 Agent 驗收報告](docs/w4-agent-results.md) 與 [W5 Web 驗收報告](docs/w5-web-results.md)；Python 3.10+、Node.js 20+。
 
 ### Windows PowerShell 設定與執行步驟（優先使用 `py`）
 
@@ -138,6 +139,20 @@ py -m airguard.ml --input data/raw/aqx_p_13_site32 --split-manifest experiments/
 
 # 執行 W4 Domain Agent Track B 30 題離線合成驗收（Rule-only ＋ Mock LLM，不需 API Key）
 py -m airguard.agent --eval-track-b --output experiments/outputs/w4_track_b_report.json
+
+# 執行 W5 Web Dashboard（離線合成示範，不需 API Key；請分開兩個視窗執行）
+npm.cmd --prefix app ci
+# 視窗 1：啟動 FastAPI 後端（http://127.0.0.1:8000）
+py -m airguard.api --mode synthetic_demo --host 127.0.0.1 --port 8000
+# 視窗 2：啟動 Next.js 前端（瀏覽器開啟 http://127.0.0.1:3000）
+npm.cmd --prefix app run dev
+
+# 執行 W5 前端靜態檢查、Vitest 元件測試、正式建置與 Playwright E2E
+npm.cmd --prefix app run lint
+npm.cmd --prefix app run typecheck
+npm.cmd --prefix app test
+npm.cmd --prefix app run build
+npm.cmd --prefix app run test:e2e
 ```
 
 
@@ -147,11 +162,11 @@ py -m airguard.agent --eval-track-b --output experiments/outputs/w4_track_b_repo
 
 - [AGENTS.md](AGENTS.md)：提供 Antigravity 與 ChatGPT 的權責、P0／P1 邊界與不允許行為。
 - [協作流程](docs/development-workflow.md)、[Reviewer 固定清單](docs/reviewer-checklist.md)。
-- [API Contract](docs/api-contract.md)：`/api/v1` 規劃端點、請求／回覆、錯誤碼；**尚非已部署 API**。
+- [API Contract](docs/api-contract.md)：`/api/v1` v0.3 正式契約（`src/airguard/api/` 已實作，**外部公開環境尚未部署**）。
 - [真實資料驗證 Gate](docs/data-validation-protocol.md)、[依賴版本策略](docs/dependency-policy.md)。
-- [Agent 30 情境驗收規格](docs/agent-test-plan.md)：目前僅為**尚未執行的測試規格**。
+- [Agent 30 情境驗收規格](docs/agent-test-plan.md)：W4 已完成 Rule-only 與 Mock LLM 雙模式 30/30 合成實測（真實外部 LLM 標記 `not_run`）。
 - [Antigravity W1 下一步 Prompt](docs/prompts/antigravity-w1-next.md)與[ChatGPT PR 審核 Prompt](docs/prompts/chatgpt-pr-review.md)。
-- [GitHub Actions Python CI](.github/workflows/python-ci.yml)：只驗證離線合成資料／契約範例；真實官方 API 須在組員持有金鑰的本機另行驗證。
+- [GitHub Actions Python CI](.github/workflows/python-ci.yml) 與 [Web CI](.github/workflows/web-ci.yml)：只驗證離線合成資料／契約範例／Playwright 合成 E2E；真實官方 API 須在專案負責人持有金鑰的本機另行驗證。
 
 .github/PULL_REQUEST_TEMPLATE.md 為 PR 模板，`.github/ISSUE_TEMPLATE/` 為 Issue 模板；建議倉庫管理員為 `main` 啟用 PR、Python CI 與禁止 Force Push，**但不要設定強制其他 Reviewer Approve**。目前 GitHub Rulesets 並未自動啟用，文件和 CI 檔本身也不會變更倉庫保護設定。
 
