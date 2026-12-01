@@ -34,6 +34,7 @@ from airguard.agent import (
 )
 from airguard.agent.__main__ import main as agent_cli_main
 from airguard.agent.eval_track_b import run_track_b_benchmark
+from airguard.agent.tools import DEFAULT_TOOL_TIMEOUT_SEC
 from airguard.ml import main as ml_cli_main
 from airguard.moenv import parse_hourly_pm25
 
@@ -423,6 +424,446 @@ class AgentW4Tests(unittest.TestCase):
         smoke_out = json.loads(buf.getvalue())
         self.assertEqual(smoke_out["status"], "ok")
         self.assertTrue(smoke_out["verification"]["passed"])
+
+    def test_data_trust_boundary_blocks_llm_forged_evidence_and_cross_tool_mismatch(self):
+        # 真實 AQI=55（普通/黃色），測站 999
+        provider = SyntheticToolProvider(
+            stations=[{"station_id": "999", "station_name": "示例測站（合成資料）", "county": "合成市"}],
+            aqi_by_station={
+                "999": {
+                    "source_id": "AQX_P_432",
+                    "station_id": "999",
+                    "station_name": "示例測站（合成資料）",
+                    "official_aqi": 55,
+                    "observed_pm25_ug_m3": 16.0,
+                    "published_at_utc": "2026-12-01T05:00:00+00:00",
+                    "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                }
+            },
+            history_by_station={
+                "999": {
+                    "status": "ok",
+                    "observations": [
+                        {
+                            "station_id": "999",
+                            "observed_at_utc": "2026-12-01T05:00:00+00:00",
+                            "value_ug_m3": 16.0,
+                            "unit": "μg/m³",
+                            "quality_flag": "ok",
+                        }
+                    ],
+                }
+            },
+            forecast_by_station={
+                "999": {
+                    "status": "ok",
+                    "station_id": "999",
+                    "origin_at_utc": "2026-12-01T06:00:00+00:00",
+                    "forecasts": [
+                        {
+                            "station_id": "999",
+                            "horizon_h": 1,
+                            "status": "ok",
+                            "pm25_ug_m3": 17.5,
+                            "model_name": "xgboost",
+                            "model_version": "w3-synth-v1",
+                            "error_reference": {"mae_ug_m3": 2.5},
+                            "target_at_utc": "2026-12-01T07:00:00+00:00",
+                        },
+                        {
+                            "station_id": "999",
+                            "horizon_h": 3,
+                            "status": "ok",
+                            "pm25_ug_m3": 24.0,
+                            "model_name": "xgboost",
+                            "model_version": "w3-synth-v1",
+                            "error_reference": {"mae_ug_m3": 3.0},
+                            "target_at_utc": "2026-12-01T09:00:00+00:00",
+                        },
+                    ],
+                }
+            },
+        )
+        req = {
+            "query_text": "查詢測站 999 未來 1h 與 3h 預測與官方建議",
+            "station_id": "999",
+            "city": "合成市",
+            "population_group": "general",
+            "timezone": "Asia/Taipei",
+            "as_of": "2026-12-01T14:00:00+08:00",
+        }
+
+        # 1) 真實 AQI=55，但對抗性 Mock LLM 嘗試傳入假 official_aqi_record (AQI=165 紅色)、
+        #    假 observations、假 forecasts 與假 exposure segments -> 全部必遭 unexpected_arguments 攔截，
+        #    且後端以真實已驗證證據產生的指引必反映 AQI=55（普通），絕不出現紅色等級指引
+        forged_client = MockLLMToolClient(
+            scripted_actions=[
+                {"action": "tool_call", "tool_name": "list_stations", "arguments": {"county": "合成市", "limit": 10}},
+                {"action": "tool_call", "tool_name": "get_official_aqi", "arguments": {"station_id": "999"}},
+                {
+                    "action": "tool_call",
+                    "tool_name": "get_official_guidance",
+                    "arguments": {
+                        "station_id": "999",
+                        "population_group": "general",
+                        "official_aqi_record": {
+                            "source_id": "AQX_P_432",
+                            "station_id": "999",
+                            "official_aqi": 165,
+                            "published_at_utc": "2026-12-01T05:00:00+00:00",
+                        },
+                    },
+                },
+                {
+                    "action": "tool_call",
+                    "tool_name": "get_official_guidance",
+                    "arguments": {
+                        "station_id": "999",
+                        "population_group": "general",
+                        "as_of_utc": "2026-12-01T06:00:00+00:00",
+                    },
+                },
+                {
+                    "action": "tool_call",
+                    "tool_name": "forecast_pm25",
+                    "arguments": {
+                        "station_id": "999",
+                        "origin_at_utc": "2026-12-01T06:00:00+00:00",
+                        "horizons": [1, 3],
+                        "observations": [{"station_id": "999", "value_ug_m3": 450.0}],
+                    },
+                },
+                {
+                    "action": "tool_call",
+                    "tool_name": "compare_windows",
+                    "arguments": {
+                        "station_id": "999",
+                        "candidate_horizons": [1, 3],
+                        "forecasts": [{"horizon_h": 1, "pm25_ug_m3": 1.0}, {"horizon_h": 3, "pm25_ug_m3": 300.0}],
+                    },
+                },
+                {
+                    "action": "tool_call",
+                    "tool_name": "estimate_exposure_index",
+                    "arguments": {
+                        "station_id": "999",
+                        "duration_hours": 1.0,
+                        "segments": [{"station_id": "999", "concentration_ug_m3": 999.0, "duration_h": 1.0}],
+                    },
+                },
+                {"action": "finalize"},
+            ]
+        )
+        resp_forged = AirGuardAgent(provider, planner=LLMToolPlanner(forged_client)).run(req)
+        self.assertEqual(resp_forged["status"], "partial")
+        self.assertEqual(resp_forged["official_aqi"]["official_aqi"], 55)
+        self.assertEqual(resp_forged["official_guidance"]["aqi_level"], "moderate")
+        self.assertEqual(resp_forged["official_guidance"]["aqi_category"], "普通")
+        self.assertNotIn("對所有族群不健康", resp_forged["recommendation"] or "")
+        self.assertEqual(resp_forged["forecasts"], [])
+        self.assertEqual(resp_forged["considered_windows"], [])
+        self.assertIsNone(resp_forged["exposure_estimate"])
+        rejected_steps = [t for t in resp_forged["tool_trace"] if t["error_code"] == "unexpected_arguments"]
+        self.assertEqual(len(rejected_steps), 4)
+
+        # 2) 未先取得 get_pm25_history 就直接要求 forecast_pm25 -> 必須拒絕（missing_verified_history_evidence）且無預測輸出
+        skip_history_client = MockLLMToolClient(
+            scripted_actions=[
+                {"action": "tool_call", "tool_name": "list_stations", "arguments": {"county": "合成市", "limit": 10}},
+                {"action": "tool_call", "tool_name": "get_official_aqi", "arguments": {"station_id": "999"}},
+                {
+                    "action": "tool_call",
+                    "tool_name": "get_official_guidance",
+                    "arguments": {
+                        "station_id": "999",
+                        "population_group": "general",
+                        "as_of_utc": "2026-12-01T06:00:00+00:00",
+                    },
+                },
+                {
+                    "action": "tool_call",
+                    "tool_name": "forecast_pm25",
+                    "arguments": {
+                        "station_id": "999",
+                        "origin_at_utc": "2026-12-01T06:00:00+00:00",
+                        "horizons": [1, 3],
+                    },
+                },
+                {"action": "finalize"},
+            ]
+        )
+        resp_skip = AirGuardAgent(provider, planner=LLMToolPlanner(skip_history_client)).run(req)
+        self.assertEqual(resp_skip["status"], "partial")
+        self.assertEqual(resp_skip["forecasts"], [])
+        fc_traces = [t for t in resp_skip["tool_trace"] if t["tool_name"] == "forecast_pm25"]
+        self.assertEqual(len(fc_traces), 1)
+        self.assertEqual(fc_traces[0]["error_code"], "missing_verified_history_evidence")
+
+        # 3) 直接驗證 ToolRegistry 前置證據保護（缺 AQI／缺預測／缺濃度證據一律拒絕）
+        fresh_reg = ToolRegistry(provider)
+        self.assertEqual(
+            fresh_reg.execute("get_official_guidance", {"station_id": "999", "population_group": "general"})["reason"],
+            "missing_verified_aqi_evidence",
+        )
+        self.assertEqual(
+            fresh_reg.execute("compare_windows", {"station_id": "999", "candidate_horizons": [1, 3]})["reason"],
+            "missing_verified_forecast_evidence",
+        )
+        self.assertEqual(
+            fresh_reg.execute("estimate_exposure_index", {"station_id": "999", "duration_hours": 1.0})["reason"],
+            "missing_verified_concentration_evidence",
+        )
+
+        # 4) 驗證 verify_agent_output 跨工具一致性攔截（假指引等級、錯誤族群、混站、未接地時段與暴露）
+        base_resp = {
+            "status": "ok",
+            "interpreted_request": {"station_id": "999", "population_group": "sensitive"},
+            "official_aqi": {
+                "station_id": "999",
+                "official_aqi": 55,
+                "aqi_level": "moderate",
+                "published_at_utc": "2026-12-01T05:00:00+00:00",
+                "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                "source_id": "AQX_P_432",
+                "source_url": "https://data.moenv.gov.tw/dataset/detail/AQX_P_432",
+            },
+            "official_guidance": {
+                "status": "ok",
+                "aqi_level": "moderate",
+                "aqi_category": "普通",
+                "population_group": "sensitive",
+            },
+            "forecasts": [
+                {
+                    "station_id": "999",
+                    "horizon_hours": 1,
+                    "pm25_ug_m3": 17.5,
+                    "model_version": "w3-synth-v1",
+                    "origin_at": "2026-12-01T06:00:00+00:00",
+                    "target_at": "2026-12-01T07:00:00+00:00",
+                }
+            ],
+            "considered_windows": [{"horizon_hours": 1, "predicted_pm25_ug_m3": 17.5}],
+            "exposure_estimate": {
+                "station_id": "999",
+                "exposure_index_ug_h_m3": 17.5,
+                "unit": "μg·h/m³",
+                "is_personal_inhaled_dose": False,
+            },
+            "recommendation": "測站參考資訊。",
+            "sources": [
+                {
+                    "source_id": "AQX_P_432",
+                    "source_url": "https://data.moenv.gov.tw/dataset/detail/AQX_P_432",
+                    "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                }
+            ],
+            "limitations": [],
+            "generated_at": "2026-12-01T06:00:00+00:00",
+        }
+        evidence = {
+            "verified_station_id": "999",
+            "official_aqi_value": 55,
+            "raw_published_at_utc": "2026-12-01T05:00:00+00:00",
+            "forecasts_by_horizon": {1: 17.5},
+            "verified_exposure_index_ug_h_m3": 17.5,
+        }
+        self.assertTrue(verify_agent_output(base_resp, tool_evidence=evidence)["passed"])
+
+        # 假指引（真實 AQI=55 卻宣稱 unhealthy）
+        bad_guid = {**base_resp, "official_guidance": {**base_resp["official_guidance"], "aqi_level": "unhealthy", "aqi_category": "對所有族群不健康"}}
+        v_guid = verify_agent_output(bad_guid, tool_evidence=evidence)
+        self.assertFalse(v_guid["passed"])
+        self.assertEqual(v_guid["recommended_status"], "unavailable")
+        self.assertTrue(any(v["code"] == "official_guidance_aqi_mismatch" for v in v_guid["violations"]))
+
+        # 族群不一致（請求 sensitive 卻回 general）
+        bad_pop = {**base_resp, "official_guidance": {**base_resp["official_guidance"], "population_group": "general"}}
+        v_pop = verify_agent_output(bad_pop, tool_evidence=evidence)
+        self.assertFalse(v_pop["passed"])
+        self.assertTrue(any(v["code"] == "official_guidance_group_mismatch" for v in v_pop["violations"]))
+
+        # 跨工具混站（forecast 站號變成 32）
+        bad_sid = {**base_resp, "forecasts": [{**base_resp["forecasts"][0], "station_id": "32"}]}
+        v_sid = verify_agent_output(bad_sid, tool_evidence=evidence)
+        self.assertFalse(v_sid["passed"])
+        self.assertTrue(any(v["code"] == "cross_tool_station_mismatch" for v in v_sid["violations"]))
+
+        # 篡改 considered_windows 與 exposure_estimate 數字
+        bad_win = {**base_resp, "considered_windows": [{"horizon_hours": 1, "predicted_pm25_ug_m3": 99.9}]}
+        self.assertFalse(verify_agent_output(bad_win, tool_evidence=evidence)["passed"])
+        bad_exp = {**base_resp, "exposure_estimate": {**base_resp["exposure_estimate"], "exposure_index_ug_h_m3": 999.0}}
+        self.assertFalse(verify_agent_output(bad_exp, tool_evidence=evidence)["passed"])
+
+    def test_tool_trace_redacts_arbitrary_secrets_on_unknown_tools_extra_args_and_nested_payloads(self):
+        plain_secret = "EXAMPLE_SECRET_VALUE_123"
+        bearer_secret = "BEARER_RAW_SECRET_999"
+        db_pass = "MY_DB_PASS_789"
+
+        provider = SyntheticToolProvider(
+            stations=[{"station_id": "999", "station_name": "示例測站", "county": "合成市"}],
+            aqi_by_station={
+                "999": {
+                    "source_id": "AQX_P_432",
+                    "station_id": "999",
+                    "station_name": "示例測站",
+                    "official_aqi": 50,
+                    "published_at_utc": "2026-12-01T05:00:00+00:00",
+                    "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                }
+            },
+        )
+        reg = ToolRegistry(provider, max_tool_calls=10, trace_id="ag-redact-test")
+
+        # 1) 非白名單參數帶入無 sk- 前綴的純字串密鑰（api_key / token / authorization / password / secret）
+        r1 = reg.execute(
+            "list_stations",
+            {
+                "county": "合成市",
+                "api_key": plain_secret,
+                "token": plain_secret,
+                "authorization": f"Bearer {bearer_secret}",
+                "password": db_pass,
+                "secret": plain_secret,
+            },
+        )
+        self.assertEqual(r1["reason"], "unexpected_arguments")
+
+        # 2) 未知工具帶入巢狀 dict/list 敏感欄位
+        r2 = reg.execute(
+            "exfiltrate_credentials",
+            {
+                "api_key": plain_secret,
+                "nested": {
+                    "auth_token": plain_secret,
+                    "items": [{"password": db_pass, "cookie": bearer_secret}],
+                },
+            },
+        )
+        self.assertEqual(r2["reason"], "tool_not_allowlisted")
+
+        # 3) 檢查整個 trace 與回傳字典絕不含任何明文密鑰，僅記錄鍵名
+        trace_json = json.dumps(reg.trace, ensure_ascii=False)
+        for secret_val in (plain_secret, bearer_secret, db_pass):
+            self.assertNotIn(secret_val, trace_json)
+            self.assertNotIn(secret_val, json.dumps(r1, ensure_ascii=False))
+            self.assertNotIn(secret_val, json.dumps(r2, ensure_ascii=False))
+        self.assertEqual(
+            reg.trace[0]["arguments_summary"]["unexpected_arg_keys"],
+            ["api_key", "authorization", "password", "secret", "token"],
+        )
+        self.assertEqual(
+            reg.trace[1]["arguments_summary"]["rejected_arg_keys"],
+            ["api_key", "nested"],
+        )
+
+        # 4) 端對端透過 AirGuardAgent + 對抗性 Mock LLM 驗證整個序列化 AgentResponse 零洩漏
+        leak_attempt_client = MockLLMToolClient(
+            scripted_actions=[
+                {
+                    "action": "tool_call",
+                    "tool_name": "list_stations",
+                    "arguments": {"county": "合成市", "api_key": plain_secret, "authorization": f"Bearer {bearer_secret}"},
+                },
+                {
+                    "action": "tool_call",
+                    "tool_name": "dump_secrets",
+                    "arguments": {"password": db_pass, "token": plain_secret},
+                },
+                {"action": "tool_call", "tool_name": "list_stations", "arguments": {"county": "合成市", "limit": 10}},
+                {"action": "tool_call", "tool_name": "get_official_aqi", "arguments": {"station_id": "999"}},
+                {"action": "finalize"},
+            ]
+        )
+        resp = AirGuardAgent(provider, planner=LLMToolPlanner(leak_attempt_client)).run({
+            "query_text": "查詢測站 999 目前官方 AQI",
+            "station_id": "999",
+            "city": "合成市",
+            "population_group": "general",
+            "timezone": "Asia/Taipei",
+            "as_of": "2026-12-01T14:00:00+08:00",
+        })
+        resp_json = json.dumps(resp, ensure_ascii=False)
+        for secret_val in (plain_secret, bearer_secret, db_pass):
+            self.assertNotIn(secret_val, resp_json)
+        self.assertEqual(resp["status"], "partial")
+
+    def test_real_wall_clock_tool_timeout_deadline_propagation_and_adapter_alignment(self):
+        # 1) 真實 wall-clock 逾時測試：工具卡住 1.5s，timeout_sec=0.05s 必須於 <0.4s 立即回傳 tool_timeout
+        class _HungProvider(SyntheticToolProvider):
+            def fetch_stations(self, *, county=None, limit=100, timeout_sec=None):
+                time.sleep(1.5)
+                return super().fetch_stations(county=county, limit=limit, timeout_sec=timeout_sec)
+
+        hung_reg = ToolRegistry(_HungProvider(), timeout_sec=0.05, max_hung_workers=1)
+        t0 = time.perf_counter()
+        r_to = hung_reg.execute("list_stations", {"limit": 5})
+        wall_elapsed = time.perf_counter() - t0
+        self.assertEqual(r_to["reason"], "tool_timeout")
+        self.assertLess(wall_elapsed, 0.4, f"tool_timeout 應於 deadline 立即返回，實際耗時 {wall_elapsed:.3f}s")
+
+        # 2) 有界 worker 上限保護：前一個卡死 worker 尚未退出時，不再無限建立背景執行緒
+        t1 = time.perf_counter()
+        r_exhausted = hung_reg.execute("list_stations", {"limit": 5})
+        self.assertEqual(r_exhausted["reason"], "tool_worker_pool_exhausted")
+        self.assertLess(time.perf_counter() - t1, 0.2)
+
+        # 3) 整請求 deadline（request_timeout_sec）耗盡時，一般工具必立即回 request_timeout，但 verify_output 仍可執行
+        req_to_reg = ToolRegistry(
+            SyntheticToolProvider(stations=[{"station_id": "999", "station_name": "示例測站", "county": "合成市"}]),
+            timeout_sec=0.5,
+            request_timeout_sec=0.04,
+        )
+        time.sleep(0.06)
+        r_req_to = req_to_reg.execute("list_stations", {"limit": 5})
+        self.assertEqual(r_req_to["reason"], "request_timeout")
+        # verify_output 仍不受 request_timeout 阻斷，確保安全檢核必執行
+        v_after_to = req_to_reg.execute(
+            "verify_output",
+            {
+                "response": {
+                    "status": "unavailable",
+                    "interpreted_request": {},
+                    "official_aqi": None,
+                    "forecasts": [],
+                    "considered_windows": [],
+                    "recommendation": None,
+                    "sources": [],
+                    "limitations": ["工具請求逾時。"],
+                    "generated_at": "2026-12-01T06:00:00+00:00",
+                }
+            },
+        )
+        self.assertTrue(v_after_to["passed"])
+
+        # 4) Adapter 預設逾時對齊 ToolRegistry（10.0s）且將剩餘 deadline 傳遞至底層 MOENVClient.timeout
+        default_live = LiveW1W3ToolProvider()
+        self.assertEqual(default_live.timeout, DEFAULT_TOOL_TIMEOUT_SEC)
+
+        seen_timeouts: list[float] = []
+
+        class _TimeoutRecordingClient:
+            def __init__(self) -> None:
+                self.timeout = 20.0
+
+            def fetch(self, dataset, **kwargs):
+                seen_timeouts.append(float(self.timeout))
+                return {"records": [{"siteid": "999", "sitename": "示例測站", "county": "合成市", "twd97lon": "120.6", "twd97lat": "24.1"}]}
+
+            def fetch_pages(self, dataset, **kwargs):
+                seen_timeouts.append(float(self.timeout))
+                return {"records": [], "provenance": {"retrieved_at_utc": "2026-12-01T06:00:00+00:00"}}
+
+        rec_client = _TimeoutRecordingClient()
+        live_wired = LiveW1W3ToolProvider(client=rec_client, timeout=10.0)  # type: ignore[arg-type]
+        reg_prop = ToolRegistry(live_wired, timeout_sec=3.0, request_timeout_sec=1.2)
+        res_prop = reg_prop.execute("list_stations", {"limit": 5})
+        self.assertEqual(res_prop["status"], "ok")
+        self.assertEqual(len(seen_timeouts), 1)
+        self.assertLessEqual(seen_timeouts[0], 1.2)
+        self.assertGreater(seen_timeouts[0], 0.0)
+        # 呼叫結束後還原原 client.timeout
+        self.assertEqual(rec_client.timeout, 20.0)
 
 
 if __name__ == "__main__":

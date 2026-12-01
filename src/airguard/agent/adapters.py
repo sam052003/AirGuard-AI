@@ -8,9 +8,11 @@
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
+import math
 from pathlib import Path
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Iterator, Mapping, Protocol, Sequence
 
 from ..baselines import ALLOWED_HORIZONS, _require_aware_utc
 from ..ml import (
@@ -36,9 +38,20 @@ from ..moenv import (
 class DataToolProvider(Protocol):
     """W4 白名單工具所依賴的底層資料與模型提供介面。"""
 
-    def fetch_stations(self, *, county: str | None = None, limit: int = 100) -> dict[str, Any]: ...
+    def fetch_stations(
+        self,
+        *,
+        county: str | None = None,
+        limit: int = 100,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]: ...
 
-    def fetch_official_aqi(self, *, station_id: str) -> dict[str, Any]: ...
+    def fetch_official_aqi(
+        self,
+        *,
+        station_id: str,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]: ...
 
     def fetch_pm25_history(
         self,
@@ -46,6 +59,7 @@ class DataToolProvider(Protocol):
         station_id: str,
         hours: int = 24,
         as_of_utc: datetime | None = None,
+        timeout_sec: float | None = None,
     ) -> dict[str, Any]: ...
 
     def run_pm25_forecast(
@@ -78,7 +92,13 @@ class SyntheticToolProvider:
         self._faults = {str(k): str(v) for k, v in (faults or {}).items()}
         self._retrieved_at_utc = retrieved_at_utc
 
-    def fetch_stations(self, *, county: str | None = None, limit: int = 100) -> dict[str, Any]:
+    def fetch_stations(
+        self,
+        *,
+        county: str | None = None,
+        limit: int = 100,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
         fault = self._faults.get("list_stations")
         if fault:
             return {
@@ -106,7 +126,7 @@ class SyntheticToolProvider:
             "retrieved_at_utc": self._retrieved_at_utc,
         }
 
-    def fetch_official_aqi(self, *, station_id: str) -> dict[str, Any]:
+    def fetch_official_aqi(self, *, station_id: str, timeout_sec: float | None = None) -> dict[str, Any]:
         fault = self._faults.get("get_official_aqi")
         if fault:
             return {
@@ -147,6 +167,7 @@ class SyntheticToolProvider:
         station_id: str,
         hours: int = 24,
         as_of_utc: datetime | None = None,
+        timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         fault = self._faults.get("get_pm25_history")
         if fault:
@@ -232,12 +253,16 @@ class SyntheticToolProvider:
         return result
 
 
+DEFAULT_PROVIDER_TIMEOUT_SEC = 10.0
+
+
 class LiveW1W3ToolProvider:
     """正式 W1 MOENVClient 與 W3 PM25ForecastService 安全接線 Adapter。
 
     - 嚴格重用 W1 `parse_stations`、`parse_aqi`、`parse_hourly_pm25`，絕不自寫不一致 parser。
     - 嚴格鎖定 W3 線上推論保守門檻（`max_observation_age_hours=2`、`min_valid_history_24h=6`），
       禁止任何外部輸入或 LLM 越權關閉。
+    - 預設單次請求逾時對齊 `ToolRegistry`（10.0 秒），並將上層剩餘 deadline 傳遞至 `MOENVClient.timeout`。
     - API Key 缺失、逾時、網路錯誤或模型封包不相容時，一律回傳明確 unavailable（絕不洩露金鑰）。
     """
 
@@ -248,18 +273,45 @@ class LiveW1W3ToolProvider:
         forecast_service: PM25ForecastService | None = None,
         model_bundle_dir: Path | str | None = None,
         env_file: Path | str | None = None,
-        timeout: float = 15.0,
+        timeout: float = DEFAULT_PROVIDER_TIMEOUT_SEC,
     ) -> None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(float(timeout)) or float(timeout) <= 0:
+            raise ValueError("timeout 必須為有限正數")
         self._client = client
         self._env_file = env_file
-        self._timeout = timeout
+        self._timeout = float(timeout)
         self._forecast_service = forecast_service
         self._model_bundle_dir = Path(model_bundle_dir) if model_bundle_dir is not None else None
 
-    def _get_client(self) -> MOENVClient:
+    @property
+    def timeout(self) -> float:
+        return self._timeout
+
+    def _resolve_effective_timeout(self, timeout_sec: float | None) -> float:
+        if timeout_sec is None:
+            return self._timeout
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not math.isfinite(float(timeout_sec)) or float(timeout_sec) <= 0:
+            raise ValueError("timeout_sec 必須為有限正數")
+        return max(0.001, min(self._timeout, float(timeout_sec)))
+
+    def _get_client(self, *, timeout_sec: float | None = None) -> MOENVClient:
+        eff_timeout = self._resolve_effective_timeout(timeout_sec)
         if self._client is None:
-            self._client = MOENVClient(timeout=self._timeout, env_file=self._env_file)
+            self._client = MOENVClient(timeout=eff_timeout, env_file=self._env_file)
         return self._client
+
+    @contextmanager
+    def _client_with_timeout(self, timeout_sec: float | None = None) -> Iterator[MOENVClient]:
+        eff_timeout = self._resolve_effective_timeout(timeout_sec)
+        client = self._get_client(timeout_sec=eff_timeout)
+        prev_timeout = getattr(client, "timeout", None)
+        if hasattr(client, "timeout"):
+            client.timeout = eff_timeout
+        try:
+            yield client
+        finally:
+            if prev_timeout is not None and hasattr(client, "timeout"):
+                client.timeout = prev_timeout
 
     def _get_forecast_service(self) -> PM25ForecastService | None:
         if self._forecast_service is not None:
@@ -268,11 +320,17 @@ class LiveW1W3ToolProvider:
             self._forecast_service = PM25ForecastService.load(self._model_bundle_dir)
         return self._forecast_service
 
-    def fetch_stations(self, *, county: str | None = None, limit: int = 100) -> dict[str, Any]:
+    def fetch_stations(
+        self,
+        *,
+        county: str | None = None,
+        limit: int = 100,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
         now_iso = datetime.now(UTC).isoformat()
         try:
-            client = self._get_client()
-            payload = client.fetch("AQX_P_07", limit=min(limit, 1000))
+            with self._client_with_timeout(timeout_sec) as client:
+                payload = client.fetch("AQX_P_07", limit=min(limit, 1000))
             stations = parse_stations(payload, county=county)
             return {
                 "status": "ok",
@@ -292,12 +350,12 @@ class LiveW1W3ToolProvider:
                 "retrieved_at_utc": now_iso,
             }
 
-    def fetch_official_aqi(self, *, station_id: str) -> dict[str, Any]:
+    def fetch_official_aqi(self, *, station_id: str, timeout_sec: float | None = None) -> dict[str, Any]:
         now_iso = datetime.now(UTC).isoformat()
         try:
             sid = validate_station_id(station_id)
-            client = self._get_client()
-            payload = client.fetch("AQX_P_432", limit=1000)
+            with self._client_with_timeout(timeout_sec) as client:
+                payload = client.fetch("AQX_P_432", limit=1000)
             rows = parse_aqi(payload, station_id=sid)
             if not rows:
                 return {
@@ -334,18 +392,19 @@ class LiveW1W3ToolProvider:
         station_id: str,
         hours: int = 24,
         as_of_utc: datetime | None = None,
+        timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         now_iso = datetime.now(UTC).isoformat()
         try:
             sid = validate_station_id(station_id)
-            client = self._get_client()
-            fetched = client.fetch_pages(
-                "AQX_P_13",
-                limit=500,
-                max_pages=1,
-                station_id=sid,
-                item_eng_name="PM2.5",
-            )
+            with self._client_with_timeout(timeout_sec) as client:
+                fetched = client.fetch_pages(
+                    "AQX_P_13",
+                    limit=500,
+                    max_pages=1,
+                    station_id=sid,
+                    item_eng_name="PM2.5",
+                )
             rows = parse_hourly_pm25(
                 fetched["records"],
                 on_duplicate="dedup_identical",

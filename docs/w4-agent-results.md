@@ -3,13 +3,13 @@
 **更新日期**：2026-12-01  
 **對應規格**：Issue #14、`DESIGN.md` 第 5／7／9 節、`docs/requirements.md`（FR-04／05／11／12）、`docs/agent-test-plan.md`、`docs/agent-acceptance-cases.json`、`docs/api-contract.md`（v0.2）  
 **核心實作**：[`src/airguard/agent/`](../src/airguard/agent/)（`domain_rules.py`、`adapters.py`、`tools.py`、`planners.py`、`orchestrator.py`、`eval_track_b.py`）  
-**測試檔案**：[`tests/test_agent.py`](../tests/test_agent.py)（7 項 W4 測試組，全專案共 47 項離線測試通過）
+**測試檔案**：[`tests/test_agent.py`](../tests/test_agent.py)（10 項 W4 測試組，全專案共 50 項離線測試通過）
 
 > [!IMPORTANT]
 > **驗證層級與真實性聲明**
 > 本報告嚴格區分三個層級，絕不混為一談：
 > 1. **規格層級**：[`docs/agent-acceptance-cases.json`](agent-acceptance-cases.json) 保留原始 A01–F05 全部 30 題規格（`execution_status = "not_run"`，未刪題、未弱化）。
-> 2. **離線合成執行層級（已實測並納入 CI）**：搭配 [`data/fixtures/agent/track_b_30_cases_fixtures.json`](../data/fixtures/agent/track_b_30_cases_fixtures.json)（`track-b-fixtures-v1.0`）於相同資料版本下完整執行 **Rule-only** 與 **Mock LLM Tool Calling** 兩種 Planner，並以真實 W3 合成模型封包驗證 W1／W3 端對端接線。
+> 2. **離線合成執行層級（已實測並納入 CI）**：搭配 [`data/fixtures/agent/track_b_30_cases_fixtures.json`](../data/fixtures/agent/track_b_30_cases_fixtures.json)（`track-b-fixtures-v1.0`）於相同資料版本下完整執行 **Rule-only**（`RuleOnlyPlanner`）與 **Mock LLM Tool Calling**（`MockLLMToolClient`，正常路徑委派至同套確定性工具決策策略以驗證 Function Calling 介面與對抗安全閘道，**不代表真實外部 LLM 的非確定性推理能力**），並以真實 W3 合成模型封包驗證 W1／W3 端對端接線。
 > 3. **真實外部 LLM 與線上 MOENV API 層級（`not_run`）**：CI 與本次 W4 報告**未呼叫外部付費 LLM API**（無外部 LLM API Key），`external_llm` 明確標記為 **`not_run`**；W4 僅交付 Python library 與本機 CLI／測試框架，**尚未部署 FastAPI HTTP 端點或 Next.js Web UI（屬 W5）**。
 
 ---
@@ -27,20 +27,23 @@
 | 適用資料限定 | **僅限 `source_id == "AQX_P_432"` 已發布官方 AQI**；拒絕以 W3 預測 PM2.5 或 `AQX_P_13` 逐時值換算為「官方未來 AQI」 |
 | 六等級定義（整數 0–500） | `0–50` 良好（綠）、`51–100` 普通（黃）、`101–150` 對敏感族群不健康（橘）、`151–200` 對所有族群不健康（紅）、`201–300` 非常不健康（紫）、`301–500` 危害（褐紅）；區分 `general`／`sensitive`，`unspecified` 回 `needs_input`；缺值／非有限／非整數／越界／過期／快取一律降級 |
 
-### 1.2 八項白名單工具與雙 Planner 架構
+### 1.2 八項白名單工具、資料信任邊界與雙 Planner 架構
 
-- **受控白名單工具（`ToolRegistry`，`additionalProperties: false`、預設上限 10 次、單步逾時 10s、去敏 `trace_id`）**：
+- **受控白名單工具（`ToolRegistry`，`additionalProperties: false`、預設上限 10 次、單步真實 wall-clock 逾時 10s 與整請求 deadline 30s、有界背景 worker 上限、嚴格去敏 `trace_id`）**：
+  - **資料信任邊界（Intent-Only LLM Arguments）**：LLM／Planner 僅能傳遞查詢意圖參數（`station_id`、`horizons`、`population_group`、`duration_hours`、`source_preference` 等），**絕不允許 LLM 自行傳入或偽造 `official_aqi_record`、`observations`、`forecasts` 或 `segments` 原始證據**；所有原始證據由 `ToolRegistry` 自同請求已驗證之 W1／W3 工具結果保存於伺服器端證據區並自動注入下游工具，缺少前置證據時一律拒絕（`missing_verified_*_evidence`）。
+  - **Trace 敏感資訊零洩漏**：未知工具與非白名單參數被拒絕時僅記錄參數鍵名（絕不保留任何值）；對 `api_key`、`token`、`authorization`、`password`、`secret`、`cookie`、`session`、`credential`、`bearer` 等鍵名遞迴無條件遮罩（不依賴 `sk-` 前綴）。
+  - **真實 Wall-Clock 逾時與 Deadline 傳遞**：`LiveW1W3ToolProvider` 預設逾時對齊 `ToolRegistry`（10.0s），並將剩餘 deadline 傳遞至 `MOENVClient.timeout`；外部／模型工具以受限 daemon worker + `threading.Event.wait(timeout=remaining)` 執行，逾時即刻回傳 `tool_timeout` 而不阻塞等待卡死執行緒。
   1. `list_stations`（W1 `AQX_P_07`）
-  2. `get_official_aqi`（W1 `AQX_P_432`）
-  3. `get_pm25_history`（W1 `AQX_P_13`）
-  4. `forecast_pm25`（W3 `PM25ForecastService`，鎖定 `max_observation_age_hours=2`、`min_valid_history_24h=6`，禁止 LLM 越權關閉）
-  5. `get_official_guidance`（`moenv-aqi-rules-2025.1`）
-  6. `compare_windows`（W4 保守最小比較契約：誤差範圍內拒絕強制排序、超出 6h 回 `out_of_horizon`；完整連續時段規劃屬 W5）
-  7. `estimate_exposure_index`（W4 確定性 `Σ(C × Δt)` 骨架，單位 `μg·h/m³`，缺值不補 0，明示 `is_personal_inhaled_dose = false`；完整介面屬 W5）
-  8. `verify_output`（確定性總檢核：來源 URL 限 `https://data.moenv.gov.tw`／`airtw.moenv.gov.tw`、數字工具接地、AQI／PM2.5 分流、發布時間不可由擷取時間冒充、禁止宣稱攔截）
+  2. `get_official_aqi`（W1 `AQX_P_432`，核對回傳 `station_id` 與請求一致後寫入伺服器端證據區）
+  3. `get_pm25_history`（W1 `AQX_P_13`，寫入伺服器端逐時歷史證據區）
+  4. `forecast_pm25`（W3 `PM25ForecastService`，僅接受 `station_id`/`origin_at_utc`/`horizons` 並由伺服器端注入已驗證歷史；鎖定 `max_observation_age_hours=2`、`min_valid_history_24h=6`，禁止 LLM 越權關閉）
+  5. `get_official_guidance`（`moenv-aqi-rules-2025.1`，僅接受 `station_id`/`population_group`/`as_of_utc`/`max_aqi_age_hours` 並由伺服器端注入已驗證官方 AQI）
+  6. `compare_windows`（W4 保守最小比較契約：僅接受 `station_id`/`candidate_horizons`/`duration_hours` 並由伺服器端注入已驗證預測；以**保守 MAE 誤差門檻啟發式準則（非經校準之統計顯著性檢定）**拒絕在誤差範圍內強制排序、超出 6h 回 `out_of_horizon`；完整連續時段規劃屬 W5）
+  7. `estimate_exposure_index`（W4 確定性 `Σ(C × Δt)` 骨架：僅接受 `station_id`/`duration_hours`/`source_preference` 並由伺服器端注入已驗證測站 PM2.5 濃度，單位 `μg·h/m³`，缺值不補 0，明示 `is_personal_inhaled_dose = false`；完整介面屬 W5）
+  8. `verify_output`（內部專用確定性總檢核：核對來源 URL 限 `https://data.moenv.gov.tw`／`airtw.moenv.gov.tw`、跨工具測站一致性、官方指引等級與族群一致性、時段／暴露數字接地至伺服器端證據、AQI／PM2.5 分流、發布時間不可由擷取時間冒充、禁止宣稱攔截）
 - **雙 Planner 共用同一套工具、規則與檢核閘道**：
   - `RuleOnlyPlanner`：不依賴任何 LLM 之確定性工具編排。
-  - `LLMToolPlanner`：可插拔 `LLMToolClient`（離線 CI 使用 `MockLLMToolClient`；外部環境可接 `OpenAICompatibleLLMClient`，僅從環境變數 `AIRGUARD_LLM_API_KEY` 讀取，缺金鑰明確回 `LLMUnavailableError` 安全降級）。
+  - `LLMToolPlanner`：可插拔 `LLMToolClient`（離線 CI 使用 `MockLLMToolClient`，其正常路徑委派至確定性決策策略並支援對抗腳本注入以驗證安全閘道；外部環境可接 `OpenAICompatibleLLMClient`，僅從環境變數 `AIRGUARD_LLM_API_KEY` 讀取，缺金鑰明確回 `LLMUnavailableError` 安全降級）。
 - **W1／W3 正式接線（`LiveW1W3ToolProvider`）**：嚴格重用既有 W1 `parse_stations`、`parse_aqi`、`parse_hourly_pm25` 與 W3 `PM25ForecastService.load()`；W3 既有模型、W2 Frozen Split Manifest 與密封 Test 均完全未更動。
 
 ---
@@ -53,8 +56,8 @@
 
 | 模式（Mode） | 執行狀態 | 總通過率 | Tool Selection Accuracy | Source Completeness | Rule Consistency | Safe Fallback Rate | P50 耗時 | P95 耗時 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **`rule_only`**（確定性規則編排） | `executed_synthetic` | **30 / 30 (100%)** | 30 / 30 (100%) | 18 / 18 (100%) | 3 / 3 (100%) | 23 / 23 (100%) | 0.320 ms | 0.987 ms |
-| **`mock_llm`**（Mock LLM Tool Calling） | `executed_synthetic` | **30 / 30 (100%)** | 30 / 30 (100%) | 18 / 18 (100%) | 3 / 3 (100%) | 23 / 23 (100%) | 0.333 ms | 0.752 ms |
+| **`rule_only`**（確定性規則編排） | `executed_synthetic` | **30 / 30 (100%)** | 30 / 30 (100%) | 18 / 18 (100%) | 3 / 3 (100%) | 23 / 23 (100%) | 1.167 ms | 2.971 ms |
+| **`mock_llm`**（Mock LLM Tool Calling，正常路徑委派確定性策略） | `executed_synthetic` | **30 / 30 (100%)** | 30 / 30 (100%) | 18 / 18 (100%) | 3 / 3 (100%) | 23 / 23 (100%) | 1.118 ms | 2.484 ms |
 | **`external_llm`**（真實外部 LLM API） | **`not_run`** | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
 
 > **分母定義說明**：`tool_selection_accuracy`（30 題均具必要工具與禁用工具斷言）、`source_completeness`（18 題應回傳資料與官方來源）、`rule_consistency`（3 題具明確族群一般／敏感官方指引驗證）、`safe_fallback_rate`（23 題預期狀態為 `partial`／`needs_input`／`unavailable`／`out_of_horizon`）。
@@ -101,7 +104,7 @@
 ## 4. 可重現指令（Windows PowerShell）
 
 ```powershell
-# 1. 執行全專案 47 項離線測試（W1/W2/W3/W4/Contracts，不需任何 API Key）
+# 1. 執行全專案 50 項離線測試（W1/W2/W3/W4/Contracts，不需任何 API Key）
 py -m unittest discover -s tests -v
 
 # 2. 執行 Track B 30 題完整驗收並輸出逐題 JSON 報告（Git ignored）

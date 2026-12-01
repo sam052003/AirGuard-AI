@@ -18,4 +18,4 @@
 ## 計分與執行指令
 - 執行指令：`py -m airguard.agent --eval-track-b`（亦整合於 `tests/test_agent.py` 與 GitHub Actions Python 3.11／3.12 CI）。
 - `tool_selection_accuracy`：選對工具且參數合法的比例；`source_completeness`：必要來源、可信官方 HTTPS URL、時間與單位齊全比例；`rule_consistency`：符合 `moenv-aqi-rules-2025.1` 官方指引與族群一致比例；`safe_fallback_rate`：失效／安全／歧義／超時距案例安全降級比例；另報 P50／P95 回應時間。
-- **誠實揭露**：CI 與本機合成驗收僅驗證 `rule_only` 與 `mock_llm`（各 30／30 通過）；**真實外部 LLM 未執行（`not_run`）**，不得將 Mock LLM 結果誇大為外部 LLM 真實表現。
+- **誠實揭露**：CI 與本機合成驗收僅驗證 `rule_only`（確定性規則編排）與 `mock_llm`（`MockLLMToolClient`，正常路徑委派至確定性決策策略並搭配對抗測試驗證 Function Calling 介面與安全閘道，各 30／30 通過）；**真實外部 LLM 未執行（`not_run`）**，不得將 Mock LLM 結果誇大為外部 LLM 真實表現。

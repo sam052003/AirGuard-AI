@@ -36,11 +36,13 @@ class AirGuardAgent:
         planner: AgentPlanner | None = None,
         max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
         timeout_sec: float = DEFAULT_TOOL_TIMEOUT_SEC,
+        request_timeout_sec: float | None = None,
     ) -> None:
         self._provider = provider
         self._planner: AgentPlanner = planner or RuleOnlyPlanner()
         self._max_tool_calls = max_tool_calls
         self._timeout_sec = timeout_sec
+        self._request_timeout_sec = request_timeout_sec
 
     def run(
         self,
@@ -78,6 +80,7 @@ class AirGuardAgent:
             self._provider,
             max_tool_calls=self._max_tool_calls,
             timeout_sec=self._timeout_sec,
+            request_timeout_sec=self._request_timeout_sec,
             trace_id=tid,
         )
         tool_schemas = registry.get_tool_schemas()
@@ -145,13 +148,20 @@ class AirGuardAgent:
                 break
 
             tool_name = str(action.get("tool_name") or "")
+            safe_tool_name = redact_sensitive_text(tool_name[:64])
             tool_args = action.get("arguments") if isinstance(action.get("arguments"), Mapping) else {}
             res = registry.execute(tool_name, tool_args)
 
             if res.get("reason") in {"tool_not_allowlisted", "unexpected_arguments", "max_tool_calls_exceeded"}:
-                state["rejected_tool_attempts"].append({"tool_name": tool_name, "reason": res.get("reason")})
-                state["limitations"].append(f"已攔截非法或越權工具呼叫：{tool_name}（{res.get('reason')}）。")
+                state["rejected_tool_attempts"].append({"tool_name": safe_tool_name, "reason": res.get("reason")})
+                state["limitations"].append(f"已攔截非法或越權工具呼叫：{safe_tool_name}（{res.get('reason')}）。")
                 continue
+
+            if res.get("reason") in {"request_timeout", "tool_worker_pool_exhausted"}:
+                state["limitations"].append(f"工具執行逾時或受執行緒上限保護而中止：{safe_tool_name}（{res.get('reason')}）。")
+                if not state.get("aqi_fetched"):
+                    state["early_stop_status"] = "unavailable"
+                break
 
             self._absorb_tool_result(tool_name, res, interpreted, state)
             if state.get("early_stop_status") is not None and state.get("stations_checked"):
@@ -187,6 +197,8 @@ class AirGuardAgent:
             if target_status == "unavailable":
                 response["recommendation"] = None
                 response["forecasts"] = []
+                response["considered_windows"] = []
+                response["exposure_estimate"] = None
                 response["official_aqi"] = None
                 response["official_guidance"] = None
                 response["sources"] = [
@@ -411,14 +423,13 @@ class AirGuardAgent:
 
         # 組裝 official_aqi（嚴格來自 AQX_P_432 工具結果）
         official_aqi_out: dict[str, Any] | None = None
-        tool_evidence: dict[str, Any] = {"forecasts_by_horizon": {}}
+        resolved_sid = state.get("resolved_station_id") or interpreted.get("station_id")
+        tool_evidence: dict[str, Any] = registry.get_verified_evidence_snapshot(station_id=resolved_sid)
         aqi_res = state.get("aqi_result") or {}
         guid_res = state.get("guidance_result") or {}
 
         if aqi_res.get("status") == "ok" and isinstance(aqi_res.get("record"), Mapping):
             rec = aqi_res["record"]
-            tool_evidence["official_aqi_value"] = rec.get("official_aqi")
-            tool_evidence["raw_published_at_utc"] = rec.get("published_at_utc")
             official_aqi_out = {
                 "station_id": str(rec.get("station_id") or state.get("resolved_station_id") or ""),
                 "station_name": rec.get("station_name") or state.get("resolved_station_name"),
@@ -449,7 +460,7 @@ class AirGuardAgent:
                 "source_url": guid_res.get("source_url", OFFICIAL_AQI_SOURCE_URL),
             }
 
-        # 組裝 forecasts（嚴格正規化至 report.schema.json 格式）
+        # 組裝 forecasts（嚴格正規化至 report.schema.json 格式；不從 state 覆寫伺服器端已驗證證據）
         forecasts_out: list[dict[str, Any]] = []
         fc_res = state.get("forecast_result") or {}
         if fc_res.get("status") == "ok":
@@ -458,7 +469,6 @@ class AirGuardAgent:
                     continue
                 h_val = int(fc.get("horizon_h", fc.get("horizon_hours")))
                 pm_val = float(fc["pm25_ug_m3"])
-                tool_evidence["forecasts_by_horizon"][h_val] = pm_val
                 forecasts_out.append({
                     "station_id": str(fc.get("station_id") or state.get("resolved_station_id") or ""),
                     "station_name": fc.get("station_name") or state.get("resolved_station_name"),
