@@ -33,8 +33,8 @@ ALLOWED_DATASETS = frozenset({"AQX_P_432", "AQX_P_488", "AQX_P_13", "AQX_P_07"})
 MISSING_TOKENS = frozenset({"", "-", "--", "NA", "N/A", "NULL", "ND", "X", "*", "－"})
 ALLOWED_DUPLICATE_POLICIES = frozenset({"error", "dedup_identical", "flag_conflict"})
 VALID_PM25_UNITS = frozenset({"μg/m3", "μg/m³", "ug/m3", "ug/m³", "μg/m^3", "ug/m^3", "µg/m3", "µg/m³"})
-# 依據環境部 AQI 計算濃度分段表，PM2.5 最高等級（AQI 500）上限為 500.4 μg/m³，
-# 自動監測儀器量測物理上限通常為 1000 μg/m³；預設將 >1000 μg/m³ 視為儀器或傳輸異常（可透過參數調整或停用）。
+# 預設將 >1000 μg/m³ 視為可調整的 QC 啟發式異常門檻（configurable QC heuristic；可透過 --max-pm25 調整或以 None 停用）。
+# 註：環境部 AQI 計算分段表上限為 500.4 μg/m³（對應 AQI 500），此為 AQI 分級標準，不代表特定監測儀器之硬體物理上限。
 MAX_VALID_PM25_UG_M3 = 1000.0
 DEFAULT_DOTENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 STATION_ID_PATTERN = re.compile(r"^[0-9]{1,6}$")
@@ -525,7 +525,9 @@ def station_month_quality_report(
     """計算每站 × 每月（以 Asia/Taipei 日曆月對齊）的資料完整率、最大連續缺失與 1/3/6h 有效預測樣本對數。
 
     明確區分：
-    - is_calendar_month_trainable：整月日曆完整率（valid_hours / expected_hours）>= min_trainable_coverage 且有效時數達標。
+    - is_full_calendar_span：觀測視窗涵蓋該日曆月完整首尾（月初 00:00 至月底 23:00）。
+    - is_calendar_coverage_trainable：整月日曆完整率（valid_hours / expected_hours）>= min_trainable_coverage 且有效時數達標（不含首尾完整要求）。
+    - is_full_calendar_month_trainable（同 is_calendar_month_trainable）：同時滿足 is_full_calendar_span 且 is_calendar_coverage_trainable。
     - is_window_trainable（同 is_trainable）：已觀測片段視窗內完整率（valid_hours / window_expected_hours）>= min_trainable_coverage 且有效時數達標。
     """
     by_station: dict[str, dict[datetime, dict[str, Any]]] = defaultdict(dict)
@@ -579,12 +581,15 @@ def station_month_quality_report(
             and window_cov is not None
             and window_cov >= min_trainable_coverage
         )
-        is_calendar_month_trainable = bool(
+        is_calendar_coverage_trainable = bool(
             ok_count >= min_trainable_hours
             and calendar_cov is not None
             and calendar_cov >= min_trainable_coverage
         )
         is_full_calendar_span = bool(window_expected == calendar_expected)
+        is_full_calendar_month_trainable = bool(
+            is_full_calendar_span and is_calendar_coverage_trainable
+        )
 
         monthly_reports.append({
             "station_id": sid,
@@ -610,7 +615,9 @@ def station_month_quality_report(
             "max_consecutive_missing_hours": max_consecutive_missing,
             "horizon_valid_pairs": horizon_pairs,
             "is_full_calendar_span": is_full_calendar_span,
-            "is_calendar_month_trainable": is_calendar_month_trainable,
+            "is_calendar_coverage_trainable": is_calendar_coverage_trainable,
+            "is_full_calendar_month_trainable": is_full_calendar_month_trainable,
+            "is_calendar_month_trainable": is_full_calendar_month_trainable,
             "is_window_trainable": is_window_trainable,
             "is_trainable": is_window_trainable,
             "backtest_availability_note": "reconstructed_from_observed_at",
@@ -639,14 +646,17 @@ def station_month_quality_report(
                 and slot_map[dt_utc + delta].get("value_ug_m3") is not None
             )
         station_months_for_sid = [m for m in monthly_reports if m["station_id"] == sid]
-        full_cal_trainable = sum(1 for m in station_months_for_sid if m["is_calendar_month_trainable"])
+        full_cal_trainable = sum(1 for m in station_months_for_sid if m["is_full_calendar_month_trainable"])
+        cal_cov_trainable = sum(1 for m in station_months_for_sid if m["is_calendar_coverage_trainable"])
         window_trainable = sum(1 for m in station_months_for_sid if m["is_window_trainable"])
         station_summaries.append({
             "station_id": sid,
             "station_name": station_names.get(sid),
             "months_covered": len(station_months_for_sid),
             "full_calendar_months_trainable": full_cal_trainable,
-            "partial_window_only_trainable_months": window_trainable - full_cal_trainable,
+            "calendar_coverage_trainable_months": cal_cov_trainable,
+            "partial_span_calendar_coverage_trainable_months": cal_cov_trainable - full_cal_trainable,
+            "partial_window_only_trainable_months": window_trainable - cal_cov_trainable,
             "trainable_months": window_trainable,
             "window_expected_hours": window_expected,
             "actual_slots": actual_slots,
@@ -672,16 +682,19 @@ def station_month_quality_report(
         "qc_thresholds": {
             "min_valid_pm25_ug_m3": 0.0,
             "max_valid_pm25_ug_m3": max_valid_pm25_ug_m3,
+            "threshold_type": "configurable_qc_heuristic",
             "max_pm25_reference": (
-                "MOENV AQI PM2.5 breakpoint table upper bound is 500.4 ug/m3 (AQI 500); "
-                "1000.0 ug/m3 is the default hourly instrument anomaly threshold (configurable via --max-pm25)."
+                "1000.0 ug/m3 is a configurable QC heuristic threshold (adjustable via --max-pm25 or disabled with None); "
+                "the MOENV AQI breakpoint upper bound (500.4 ug/m3 for AQI 500) is an AQI scale reference, "
+                "not a proven hardware physical upper limit."
             ),
         },
         "trainable_criteria": {
             "min_trainable_coverage": min_trainable_coverage,
             "min_trainable_hours": min_trainable_hours,
             "window_trainable_definition": "valid_hours >= min_trainable_hours and (valid_hours / window_expected_hours) >= min_trainable_coverage",
-            "calendar_month_trainable_definition": "valid_hours >= min_trainable_hours and (valid_hours / expected_hours) >= min_trainable_coverage",
+            "calendar_coverage_trainable_definition": "valid_hours >= min_trainable_hours and (valid_hours / expected_hours) >= min_trainable_coverage",
+            "full_calendar_month_trainable_definition": "is_full_calendar_span and valid_hours >= min_trainable_hours and (valid_hours / expected_hours) >= min_trainable_coverage",
         },
         "duplicate_summary": {
             "duplicate_slots_detected": len(dup_entries),
@@ -703,13 +716,22 @@ def build_moenv_filters(*, station_id: str | None = None, item_eng_name: str | N
     return "|".join(clauses) if clauses else None
 
 
-def load_raw_snapshot(snapshot_path: Path) -> dict[str, Any]:
-    """從 --raw-dir 儲存的本機快照目錄（或 manifest.json）載入各頁原始 bytes 並驗證 SHA256。"""
+def load_raw_snapshot(snapshot_path: Path, *, expected_dataset: str | None = None) -> dict[str, Any]:
+    """從 --raw-dir 儲存的本機快照目錄（或 manifest.json）載入各頁原始 bytes 並驗證 source_id 與 SHA256。"""
     manifest_file = snapshot_path / "manifest.json" if snapshot_path.is_dir() else snapshot_path
     if not manifest_file.is_file():
         raise DataError(f"找不到原始快照 manifest：{manifest_file}")
     base_dir = manifest_file.parent
     manifest = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
+    manifest_source = str(manifest.get("source_id") or "").strip().upper()
+    if manifest_source not in ALLOWED_DATASETS:
+        raise DataError(f"原始快照 manifest 缺少合法的 source_id：{manifest_source or '(empty)'}")
+    if expected_dataset is not None:
+        expected_upper = str(expected_dataset).strip().upper()
+        if manifest_source != expected_upper:
+            raise DataError(
+                f"原始快照資料集不符：預期 {expected_upper}，但快照 manifest 的 source_id 為 {manifest_source}"
+            )
     pages = manifest.get("pages")
     if not isinstance(pages, list) or not pages:
         raise DataError("原始快照 manifest 缺少有效的 pages 清單")

@@ -42,15 +42,15 @@ def _time_bounds(rows: list[dict[str, Any]]) -> tuple[str | None, str | None]:
 
 
 def _load_offline_input(input_path: Path, dataset: str, station_id: str | None) -> tuple[Any, dict[str, Any]]:
-    """載入單一 JSON 檔案，或載入由 --raw-dir 保存的分頁原始快照目錄／manifest.json 並驗證 SHA256。"""
+    """載入單一 JSON 檔案，或載入由 --raw-dir 保存的分頁原始快照目錄／manifest.json 並驗證 source_id 與 SHA256。"""
     if input_path.is_dir() or input_path.name == "manifest.json":
-        snapshot = load_raw_snapshot(input_path)
+        snapshot = load_raw_snapshot(input_path, expected_dataset=dataset)
         return snapshot["records"], snapshot["provenance"]
 
     raw_bytes = input_path.read_bytes()
     payload = json.loads(raw_bytes.decode("utf-8-sig"))
     if isinstance(payload, dict) and isinstance(payload.get("pages"), list) and "records" not in payload:
-        snapshot = load_raw_snapshot(input_path)
+        snapshot = load_raw_snapshot(input_path, expected_dataset=dataset)
         return snapshot["records"], snapshot["provenance"]
 
     provenance = {
@@ -90,12 +90,18 @@ def main(argv: list[str] | None = None) -> int:
         "--max-pm25",
         type=float,
         default=MAX_VALID_PM25_UG_M3,
-        help=f"PM2.5 合理物理上限門檻（μg/m³，預設 {MAX_VALID_PM25_UG_M3}；超過標記為 invalid）",
+        help=f"PM2.5 可調整 QC 啟發式上限門檻（μg/m³，預設 {MAX_VALID_PM25_UG_M3}；超過標記為 invalid）",
+    )
+    parser.add_argument(
+        "--disable-max-pm25",
+        action="store_true",
+        help="停用 PM2.5 上限 QC 啟發式裁切（僅保留非負與有限值檢查）",
     )
     parser.add_argument("--env-file", type=Path, help="指定 .env 檔案路徑（預設為專案根目錄 .env）")
     args = parser.parse_args(argv)
 
     try:
+        effective_max_pm25 = None if args.disable_max_pm25 else args.max_pm25
         validated_station_id = validate_station_id(args.station_id) if args.station_id else None
         if args.input:
             payload, provenance = _load_offline_input(args.input, args.dataset, validated_station_id)
@@ -121,21 +127,21 @@ def main(argv: list[str] | None = None) -> int:
                 on_duplicate=args.on_duplicate,
                 duplicate_log=duplicate_log,
                 station_id=validated_station_id,
-                max_valid_pm25_ug_m3=args.max_pm25,
+                max_valid_pm25_ug_m3=effective_max_pm25,
             )
         elif args.dataset == "AQX_P_432":
             rows = parse_aqi(
                 payload,
                 county=args.county,
                 station_id=validated_station_id,
-                max_valid_pm25_ug_m3=args.max_pm25,
+                max_valid_pm25_ug_m3=effective_max_pm25,
             )
         elif args.dataset == "AQX_P_488":
             rows = parse_historical_aqi(
                 payload,
                 county=args.county,
                 station_id=validated_station_id,
-                max_valid_pm25_ug_m3=args.max_pm25,
+                max_valid_pm25_ug_m3=effective_max_pm25,
             )
         else:
             rows = parse_stations(payload, county=args.county)
@@ -149,6 +155,12 @@ def main(argv: list[str] | None = None) -> int:
             "dataset": args.dataset,
             "records": len(rows),
             "mode": "live" if args.live else "offline",
+            "parsing_options": {
+                "on_duplicate": args.on_duplicate if args.dataset == "AQX_P_13" else None,
+                "max_valid_pm25_ug_m3": effective_max_pm25 if args.dataset != "AQX_P_07" else None,
+                "station_id": validated_station_id,
+                "county": args.county,
+            },
             "provenance": provenance,
         }
         if args.dataset == "AQX_P_13":
@@ -156,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
             report["station_month_quality"] = station_month_quality_report(
                 rows,
                 duplicate_log=duplicate_log,
-                max_valid_pm25_ug_m3=args.max_pm25,
+                max_valid_pm25_ug_m3=effective_max_pm25,
             )
         if args.raw_dir:
             report["raw_dir"] = str(args.raw_dir)

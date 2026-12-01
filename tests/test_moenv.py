@@ -259,63 +259,123 @@ class MOENVTests(unittest.TestCase):
         self.assertEqual(m["horizon_valid_pairs"], {"1h": 20, "3h": 17, "6h": 14})
         # 區分片段視窗可訓練 vs 整月日曆完整可訓練
         self.assertFalse(m["is_full_calendar_span"])
+        self.assertFalse(m["is_calendar_coverage_trainable"])
+        self.assertFalse(m["is_full_calendar_month_trainable"])
         self.assertFalse(m["is_calendar_month_trainable"])
         self.assertTrue(m["is_window_trainable"])
         self.assertEqual(report["stations"][0]["full_calendar_months_trainable"], 0)
+        self.assertEqual(report["stations"][0]["calendar_coverage_trainable_months"], 0)
         self.assertEqual(report["stations"][0]["partial_window_only_trainable_months"], 1)
+        self.assertEqual(report["qc_thresholds"]["threshold_type"], "configurable_qc_heuristic")
 
-    def test_paginated_raw_snapshot_save_and_offline_replay_reproducibility(self):
+    def test_partial_span_month_with_high_calendar_coverage_not_counted_as_full_month(self):
+        # 2026-06 共 30 天（720 小時）；故意缺少 6/1 與 6/30，僅含 6/2..6/29 共 28 天（672 小時，calendar_coverage=93.3% >= 80%）
+        records = []
+        for day in range(2, 30):
+            rec = {
+                "SiteId": "999",
+                "SiteName": "示例測站（合成資料）",
+                "ItemEngName": "PM2.5",
+                "ItemName": "細懸浮微粒",
+                "ItemUnit": "μg/m3",
+                "MonitorDate": f"2026-06-{day:02d}",
+            }
+            for hour in range(24):
+                rec[f"MonitorValue{hour:02d}"] = "18.0"
+            records.append(rec)
+        rows = parse_hourly_pm25(records)
+        report = station_month_quality_report(rows)
+        m = report["station_months"][0]
+        self.assertEqual(m["year_month_local"], "2026-06")
+        self.assertEqual(m["expected_hours"], 720)
+        self.assertEqual(m["window_expected_hours"], 672)
+        self.assertFalse(m["is_full_calendar_span"])
+        self.assertTrue(m["is_calendar_coverage_trainable"])
+        self.assertFalse(m["is_full_calendar_month_trainable"])
+        self.assertFalse(m["is_calendar_month_trainable"])
+        st = report["stations"][0]
+        self.assertEqual(st["full_calendar_months_trainable"], 0)
+        self.assertEqual(st["calendar_coverage_trainable_months"], 1)
+        self.assertEqual(st["partial_span_calendar_coverage_trainable_months"], 1)
+        self.assertEqual(st["partial_window_only_trainable_months"], 0)
+
+    def test_paginated_raw_snapshot_save_full_quality_replay_and_dataset_mismatch(self):
         rec_day1 = {
             "SiteId": "999", "SiteName": "合成站", "ItemEngName": "PM2.5",
             "ItemName": "細懸浮微粒", "ItemUnit": "μg/m3", "MonitorDate": "2026-11-23",
-            **{f"MonitorValue{h:02d}": "15.0" for h in range(24)},
+            **{f"MonitorValue{h:02d}": ("--" if h == 3 else "15.0") for h in range(24)},
         }
         rec_day2 = {
             "SiteId": "999", "SiteName": "合成站", "ItemEngName": "PM2.5",
             "ItemName": "細懸浮微粒", "ItemUnit": "μg/m3", "MonitorDate": "2026-11-22",
             **{f"MonitorValue{h:02d}": "20.0" for h in range(24)},
         }
-        client = MOENVClient("fake-secret-key-999", load_dotenv_file=False)
         with tempfile.TemporaryDirectory() as tmpdir:
             raw_dir = Path(tmpdir) / "raw_snapshot"
-            with patch(
-                "airguard.moenv.urlopen",
-                side_effect=[_FakeHTTPResponse([rec_day1, rec_day2]), _FakeHTTPResponse([])],
-            ):
-                live_batch = client.fetch_pages(
-                    "AQX_P_13",
-                    limit=2,
-                    start_offset=0,
-                    max_pages=2,
-                    station_id="999",
-                    item_eng_name="PM2.5",
-                    raw_dir=raw_dir,
-                )
+            env_file = Path(tmpdir) / ".env"
+            env_file.write_text("MOENV_API_KEY=fake-secret-key-999\n", encoding="utf-8")
+
+            # 1) 透過 CLI --live --raw-dir 保存原始分頁快照並產出完整報告
+            live_buf = io.StringIO()
+            with patch.dict("os.environ", {}, clear=True):
+                with patch(
+                    "airguard.moenv.urlopen",
+                    side_effect=[_FakeHTTPResponse([rec_day1, rec_day2]), _FakeHTTPResponse([])],
+                ):
+                    with redirect_stdout(live_buf):
+                        live_rc = cli_main([
+                            "--dataset", "AQX_P_13",
+                            "--live",
+                            "--limit", "2",
+                            "--max-pages", "2",
+                            "--station-id", "999",
+                            "--max-pm25", "800",
+                            "--raw-dir", str(raw_dir),
+                            "--env-file", str(env_file),
+                        ])
+            self.assertEqual(live_rc, 0)
+            live_report = json.loads(live_buf.getvalue())
 
             # 確保任何快照檔案與 manifest 中均未寫入 API Key
             for file_path in raw_dir.iterdir():
                 self.assertNotIn("fake-secret-key-999", file_path.read_text(encoding="utf-8"))
 
-            # 離線從 raw_dir 重算，確認 SHA256、page_sha256s 與品質統計完全一致
-            replayed = load_raw_snapshot(raw_dir)
-            self.assertEqual(replayed["provenance"]["sha256"], live_batch["provenance"]["sha256"])
-            self.assertEqual(replayed["provenance"]["page_sha256s"], live_batch["provenance"]["page_sha256s"])
+            # 2) 離線從 raw_dir 重算，驗證 SHA256、page_sha256s、parsing_options、quality 與完整 station_month_quality 逐欄一致
+            replayed = load_raw_snapshot(raw_dir, expected_dataset="AQX_P_13")
+            self.assertEqual(replayed["provenance"]["sha256"], live_report["provenance"]["sha256"])
+            self.assertEqual(replayed["provenance"]["page_sha256s"], live_report["provenance"]["page_sha256s"])
             self.assertEqual(len(replayed["records"]), 2)
 
-            out_buf = io.StringIO()
-            with redirect_stdout(out_buf):
-                rc = cli_main(["--dataset", "AQX_P_13", "--input", str(raw_dir), "--station-id", "999"])
-            self.assertEqual(rc, 0)
-            cli_report = json.loads(out_buf.getvalue())
-            self.assertEqual(cli_report["provenance"]["sha256"], live_batch["provenance"]["sha256"])
-            self.assertEqual(cli_report["quality"]["slots"], 48)
-            self.assertEqual(cli_report["quality"]["ok"], 48)
+            replay_buf = io.StringIO()
+            with redirect_stdout(replay_buf):
+                replay_rc = cli_main([
+                    "--dataset", "AQX_P_13",
+                    "--input", str(raw_dir),
+                    "--station-id", "999",
+                    "--max-pm25", "800",
+                ])
+            self.assertEqual(replay_rc, 0)
+            replay_report = json.loads(replay_buf.getvalue())
+            self.assertEqual(replay_report["provenance"]["sha256"], live_report["provenance"]["sha256"])
+            self.assertEqual(replay_report["provenance"]["page_sha256s"], live_report["provenance"]["page_sha256s"])
+            self.assertEqual(replay_report["parsing_options"], live_report["parsing_options"])
+            self.assertEqual(replay_report["quality"], live_report["quality"])
+            self.assertEqual(replay_report["station_month_quality"], live_report["station_month_quality"])
 
-            # 若原始分頁檔案被竄改，load_raw_snapshot 必須偵測 SHA256 不符並拋出 DataError
+            # 3) 快照 source_id 與 CLI --dataset 不一致時必須明確拒絕
+            with self.assertRaisesRegex(DataError, "資料集不符"):
+                load_raw_snapshot(raw_dir, expected_dataset="AQX_P_488")
+            mismatch_err = io.StringIO()
+            with redirect_stderr(mismatch_err):
+                mismatch_rc = cli_main(["--dataset", "AQX_P_488", "--input", str(raw_dir)])
+            self.assertEqual(mismatch_rc, 1)
+            self.assertIn("資料集不符", mismatch_err.getvalue())
+
+            # 4) 若原始分頁檔案被竄改，load_raw_snapshot 必須偵測 SHA256 不符並拋出 DataError
             page0_path = raw_dir / "page_0000_offset_0.json"
             page0_path.write_text("[]", encoding="utf-8")
             with self.assertRaises(DataError):
-                load_raw_snapshot(raw_dir)
+                load_raw_snapshot(raw_dir, expected_dataset="AQX_P_13")
 
 
 if __name__ == "__main__":
