@@ -23,10 +23,11 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlparse
 
 from ..baselines import ALLOWED_HORIZONS, _require_aware_utc
-from ..moenv import VALID_PM25_UNITS, DataError, _timestamp, validate_station_id
+from ..moenv import UTC, VALID_PM25_UNITS, DataError, _timestamp, validate_station_id
 from .adapters import DataToolProvider
 from .domain_rules import (
     ALLOWED_POPULATION_GROUPS,
+    DEFAULT_MAX_AQI_AGE_HOURS,
     EFFECTIVE_DATE,
     OFFICIAL_AQI_SOURCE_URL,
     RULE_VERSION,
@@ -68,6 +69,8 @@ DEFAULT_MAX_TOOL_CALLS = 10
 DEFAULT_TOOL_TIMEOUT_SEC = 10.0
 DEFAULT_REQUEST_TIMEOUT_SEC = 30.0
 DEFAULT_MAX_HUNG_WORKERS = 4
+DEFAULT_GLOBAL_MAX_WORKERS = 16
+SAFE_KEY_LABEL_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 
 # 偵測使用者或外部工具回應中的 Prompt Injection 指令樣式（所有外部文字皆視為不可信資料）
 PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -120,6 +123,135 @@ class _ToolWorkerPoolExhaustedError(RuntimeError):
 
 class _RequestTimeoutError(TimeoutError):
     """單次請求整體 deadline 耗盡時拋出。"""
+
+
+class BoundedTimeoutExecutor:
+    """跨請求共享之有界 wall-clock 執行隔離器（限制全行程活躍與逾時殘留 worker 總數）。
+
+    - 使用 `threading.Lock` 精確追蹤活躍中（含逾時尚未結束）worker 數量。
+    - 當所有請求合計之活躍 worker 已達上限時，立即拋出 `_ToolWorkerPoolExhaustedError`，
+      絕不無界建立背景執行緒。
+    - 逾時返回時不呼叫會阻塞等待之 `ThreadPoolExecutor.__exit__`；worker 僅執行純讀取／遠端呼叫，
+      且其延遲回傳結果會被呼叫端捨棄，絕不寫入已驗證證據區。
+    """
+
+    def __init__(
+        self,
+        max_concurrent_workers: int = DEFAULT_GLOBAL_MAX_WORKERS,
+        *,
+        name_prefix: str = "airguard-worker",
+    ) -> None:
+        if (
+            not isinstance(max_concurrent_workers, int)
+            or isinstance(max_concurrent_workers, bool)
+            or max_concurrent_workers < 1
+            or max_concurrent_workers > 128
+        ):
+            raise ValueError("max_concurrent_workers 必須為 1..128 之間的整數")
+        self._max_concurrent_workers = max_concurrent_workers
+        self._name_prefix = name_prefix
+        self._lock = threading.Lock()
+        self._active_workers = 0
+        self._hung_workers = 0
+        self._seq = 0
+
+    @property
+    def max_concurrent_workers(self) -> int:
+        return self._max_concurrent_workers
+
+    @property
+    def active_workers(self) -> int:
+        with self._lock:
+            return self._active_workers
+
+    @property
+    def hung_workers(self) -> int:
+        with self._lock:
+            return self._hung_workers
+
+    def run_with_deadline(
+        self,
+        fn: Callable[[], Any],
+        *,
+        timeout_sec: float,
+        label: str = "task",
+    ) -> Any:
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not math.isfinite(float(timeout_sec)) or float(timeout_sec) <= 0.0:
+            raise TimeoutError("剩餘執行時間已耗盡")
+
+        with self._lock:
+            if self._active_workers >= self._max_concurrent_workers:
+                raise _ToolWorkerPoolExhaustedError(
+                    f"跨請求執行緒配額已達上限（{self._max_concurrent_workers}）"
+                )
+            self._active_workers += 1
+            self._seq += 1
+            seq_id = self._seq
+
+        done = threading.Event()
+        state_box: dict[str, Any] = {
+            "finished": False,
+            "abandoned": False,
+            "result": None,
+            "error": None,
+        }
+
+        def _worker() -> None:
+            try:
+                res = fn()
+                err: BaseException | None = None
+            except BaseException as exc:  # noqa: BLE001
+                res = None
+                err = exc
+            with self._lock:
+                state_box["result"] = res
+                state_box["error"] = err
+                state_box["finished"] = True
+                self._active_workers = max(0, self._active_workers - 1)
+                if state_box["abandoned"]:
+                    self._hung_workers = max(0, self._hung_workers - 1)
+            done.set()
+
+        worker = threading.Thread(
+            target=_worker,
+            name=f"{self._name_prefix}-{label}-{seq_id}",
+            daemon=True,
+        )
+        worker.start()
+        done.wait(timeout=float(timeout_sec))
+
+        with self._lock:
+            if not state_box["finished"]:
+                state_box["abandoned"] = True
+                self._hung_workers += 1
+                raise TimeoutError(f"任務超過 wall-clock 逾時上限（{float(timeout_sec):.3f}s）")
+            err_out = state_box["error"]
+            res_out = state_box["result"]
+
+        if err_out is not None:
+            raise err_out
+        return res_out
+
+
+# 跨請求共享之預設有界執行器（工具與 Planner 各自有界隔離，防止單一慢上游拖垮整行程）
+DEFAULT_TOOL_EXECUTOR = BoundedTimeoutExecutor(
+    max_concurrent_workers=DEFAULT_GLOBAL_MAX_WORKERS,
+    name_prefix="airguard-tool",
+)
+DEFAULT_PLANNER_EXECUTOR = BoundedTimeoutExecutor(
+    max_concurrent_workers=DEFAULT_GLOBAL_MAX_WORKERS,
+    name_prefix="airguard-planner",
+)
+
+
+def _sanitize_key_label(key: str) -> str:
+    """確保寫入 Trace 的參數鍵名本身不含內嵌密鑰或過長內容。"""
+    raw = str(key)
+    if redact_sensitive_text(raw) != raw:
+        return "[REDACTED_KEY]"
+    if not SAFE_KEY_LABEL_PATTERN.match(raw):
+        return "[REDACTED_KEY]"
+    return raw
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -452,7 +584,7 @@ def verify_agent_output(
     *,
     tool_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """確定性輸出總檢核（verify_output）：核對來源 URL、跨工具一致性、數字接地、官方 AQI／模型分流與禁用宣稱。"""
+    """確定性輸出總檢核（verify_output）：核對來源 URL、跨工具一致性、AQI 時效與族群完整性、數字接地與禁用宣稱。"""
     violations: list[dict[str, str]] = []
     checks_run = [
         "required_schema_fields",
@@ -460,6 +592,8 @@ def verify_agent_output(
         "aqi_vs_pm25_separation",
         "forecast_horizon_bounds",
         "publication_time_integrity",
+        "official_aqi_freshness_integrity",
+        "population_group_integrity",
         "numeric_tool_grounding",
         "cross_tool_station_consistency",
         "official_guidance_consistency",
@@ -467,11 +601,12 @@ def verify_agent_output(
         "forbidden_claims_guard",
     ]
     recommended_status: str | None = None
+    severity_rank = {"partial": 1, "needs_input": 2, "unavailable": 3}
 
     def _add_violation(code: str, msg: str, *, downgrade_to: str = "partial") -> None:
         nonlocal recommended_status
         violations.append({"code": code, "message": msg, "severity": downgrade_to})
-        if downgrade_to == "unavailable" or recommended_status is None:
+        if recommended_status is None or severity_rank.get(downgrade_to, 1) > severity_rank.get(recommended_status, 0):
             recommended_status = downgrade_to
 
     required_keys = (
@@ -599,8 +734,85 @@ def verify_agent_output(
                     downgrade_to="unavailable",
                 )
 
-    # 4c) 跨工具官方指引一致性檢查（guidance 等級／分類／族群必與真實官方 AQI 及請求一致）
+    # 4c) 獨立 AQI 時效與快取檢查（不論是否呼叫 get_official_guidance，皆以原始 request as_of 與伺服器新鮮度上限驗證）
+    interp_req = response.get("interpreted_request")
     off_guid = response.get("official_guidance")
+    ref_as_of_raw = (
+        (tool_evidence or {}).get("request_as_of_utc")
+        or (interp_req.get("as_of_utc") if isinstance(interp_req, Mapping) else None)
+    )
+    max_aqi_age = (tool_evidence or {}).get("max_aqi_age_hours", DEFAULT_MAX_AQI_AGE_HOURS)
+    if not isinstance(max_aqi_age, int) or isinstance(max_aqi_age, bool) or max_aqi_age < 0 or max_aqi_age > 24:
+        max_aqi_age = DEFAULT_MAX_AQI_AGE_HOURS
+
+    if isinstance(off_aqi, Mapping):
+        is_cached_aqi = bool(off_aqi.get("is_cached", False)) or bool((tool_evidence or {}).get("verified_aqi_is_cached", False))
+        if is_cached_aqi and (
+            response.get("status") == "ok"
+            or (isinstance(off_guid, Mapping) and (off_guid.get("status") in {"ok", "partial"} or off_guid.get("guidance_text") is not None))
+        ):
+            _add_violation(
+                "cached_official_aqi_must_not_be_live",
+                "歷史快取官方 AQI 不得冒充即時資料或產生即時活動指引。",
+                downgrade_to="unavailable",
+            )
+        pub_raw_check = (
+            tool_evidence["raw_published_at_utc"]
+            if (tool_evidence and "raw_published_at_utc" in tool_evidence)
+            else off_aqi.get("published_at_utc")
+        )
+        if pub_raw_check is not None and str(pub_raw_check).strip() and ref_as_of_raw is not None:
+            try:
+                pub_dt = _timestamp(pub_raw_check)
+                ref_dt = _timestamp(ref_as_of_raw)
+            except (DataError, ValueError):
+                _add_violation(
+                    "invalid_published_timestamp",
+                    "官方 AQI 發布時間或查詢基準時間格式不合法。",
+                    downgrade_to="unavailable",
+                )
+            else:
+                age_hours = (ref_dt - pub_dt).total_seconds() / 3600.0
+                if age_hours > max_aqi_age:
+                    if response.get("status") == "ok" or (
+                        isinstance(off_guid, Mapping)
+                        and (off_guid.get("status") in {"ok", "partial"} or off_guid.get("guidance_text") is not None)
+                    ):
+                        _add_violation(
+                            "stale_official_aqi_must_not_be_live",
+                            f"官方 AQI 發布時間距原始查詢基準已逾 {age_hours:.2f} 小時（上限 {max_aqi_age} 小時），不得輸出即時狀態或活動指引。",
+                            downgrade_to="unavailable",
+                        )
+                elif age_hours < -0.5 and response.get("status") == "ok":
+                    _add_violation(
+                        "inconsistent_aqi_publication_time",
+                        "官方 AQI 發布時間晚於原始查詢基準時間，不得回傳 status=ok。",
+                        downgrade_to="partial",
+                    )
+
+    # 4d) 跨工具官方指引與族群一致性檢查（含嚴格禁止 unspecified 擅自推定 general/sensitive）
+    req_pop = (
+        (tool_evidence or {}).get("request_population_group")
+        or (interp_req.get("population_group") if isinstance(interp_req, Mapping) else None)
+    )
+    if req_pop == "unspecified":
+        if isinstance(off_guid, Mapping) and (
+            off_guid.get("population_group") != "unspecified"
+            or off_guid.get("status") in {"ok", "partial"}
+            or off_guid.get("guidance_text") is not None
+        ):
+            _add_violation(
+                "unauthorized_population_group_assumption",
+                "原始請求未指定族群（unspecified），禁止擅自推定為一般或敏感族群並輸出活動指引。",
+                downgrade_to="needs_input",
+            )
+        elif response.get("status") == "ok":
+            _add_violation(
+                "unauthorized_population_group_assumption",
+                "原始請求未指定族群（unspecified），不得回傳 status=ok，應要求確認族群條件。",
+                downgrade_to="needs_input",
+            )
+
     if isinstance(off_guid, Mapping) and off_guid.get("status") in {"ok", "partial"}:
         ref_aqi_val: Any = None
         if tool_evidence and "official_aqi_value" in tool_evidence:
@@ -629,17 +841,14 @@ def verify_agent_output(
                         f"official_aqi.aqi_level（{off_aqi.get('aqi_level')}）與 AQI={ref_aqi_val} 預期等級（{expected_band['aqi_level']}）不符。",
                         downgrade_to="unavailable",
                     )
-        interp_req = response.get("interpreted_request")
-        if isinstance(interp_req, Mapping):
-            req_pop = interp_req.get("population_group")
-            if req_pop in {"general", "sensitive"} and off_guid.get("population_group") != req_pop:
-                _add_violation(
-                    "official_guidance_group_mismatch",
-                    f"official_guidance.population_group（{off_guid.get('population_group')}）與請求族群（{req_pop}）不符。",
-                    downgrade_to="unavailable",
-                )
+        if req_pop in {"general", "sensitive"} and off_guid.get("population_group") != req_pop:
+            _add_violation(
+                "official_guidance_group_mismatch",
+                f"official_guidance.population_group（{off_guid.get('population_group')}）與請求族群（{req_pop}）不符。",
+                downgrade_to="unavailable",
+            )
 
-    # 4d) 驗證 considered_windows 與 exposure_estimate 必接地至已驗證工具結果
+    # 4e) 驗證 considered_windows 與 exposure_estimate 必接地至已驗證工具結果
     considered_windows = response.get("considered_windows") or []
     for win in considered_windows:
         if not isinstance(win, Mapping):
@@ -713,14 +922,17 @@ def verify_agent_output(
 
 
 # 各白名單工具之嚴格意圖參數鍵集合（equivalent to additionalProperties: false）
-# 信任邊界：LLM 僅可傳遞查詢意圖參數（station_id / horizons / population_group / duration_hours 等），
-# 絕不允許 LLM 自行傳入 official_aqi_record、observations、forecasts 或 segments 原始證據。
+# 信任邊界：
+# - LLM 僅可傳遞查詢意圖參數（station_id / horizons / population_group / duration_hours 等），
+#   絕不允許 LLM 自行傳入 official_aqi_record、observations、forecasts 或 segments 原始證據。
+# - 安全決策條件（as_of_utc、max_aqi_age_hours 與族群鎖定）皆由後端原始請求與安全政策注入，
+#   絕不允許 LLM 改寫、省略或放寬。
 TOOL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
     "list_stations": frozenset({"county", "limit"}),
     "get_official_aqi": frozenset({"station_id"}),
     "get_pm25_history": frozenset({"station_id", "hours", "as_of_utc"}),
     "forecast_pm25": frozenset({"station_id", "origin_at_utc", "horizons"}),
-    "get_official_guidance": frozenset({"station_id", "population_group", "as_of_utc", "max_aqi_age_hours"}),
+    "get_official_guidance": frozenset({"station_id", "population_group"}),
     "compare_windows": frozenset({"station_id", "candidate_horizons", "duration_hours"}),
     "estimate_exposure_index": frozenset({"station_id", "duration_hours", "source_preference"}),
     "verify_output": frozenset({"response", "tool_evidence"}),
@@ -728,7 +940,7 @@ TOOL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
 
 
 class ToolRegistry:
-    """受控白名單工具註冊與執行閘道：強制檢查工具名稱、參數鍵、伺服器端證據綁定、呼叫上限、真實 wall-clock 逾時與去敏 Trace。"""
+    """受控白名單工具註冊與執行閘道：強制檢查工具名稱、參數鍵、伺服器端證據綁定、跨請求有界執行、真實 wall-clock 逾時與去敏 Trace。"""
 
     def __init__(
         self,
@@ -737,7 +949,12 @@ class ToolRegistry:
         max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
         timeout_sec: float = DEFAULT_TOOL_TIMEOUT_SEC,
         request_timeout_sec: float | None = None,
-        max_hung_workers: int = DEFAULT_MAX_HUNG_WORKERS,
+        request_deadline: float | None = None,
+        executor: BoundedTimeoutExecutor | None = None,
+        max_hung_workers: int | None = None,
+        request_as_of_utc: datetime | str | None = None,
+        request_population_group: str | None = None,
+        max_aqi_age_hours: int = DEFAULT_MAX_AQI_AGE_HOURS,
         trace_id: str | None = None,
     ) -> None:
         if not isinstance(max_tool_calls, int) or isinstance(max_tool_calls, bool) or max_tool_calls < 1 or max_tool_calls > 30:
@@ -747,23 +964,60 @@ class ToolRegistry:
         if request_timeout_sec is not None:
             if isinstance(request_timeout_sec, bool) or not isinstance(request_timeout_sec, (int, float)) or not math.isfinite(float(request_timeout_sec)) or float(request_timeout_sec) <= 0:
                 raise ValueError("request_timeout_sec 必須為有限正數")
-        if not isinstance(max_hung_workers, int) or isinstance(max_hung_workers, bool) or max_hung_workers < 1 or max_hung_workers > 32:
-            raise ValueError("max_hung_workers 必須為 1..32 之間的整數")
+        if max_hung_workers is not None:
+            if not isinstance(max_hung_workers, int) or isinstance(max_hung_workers, bool) or max_hung_workers < 1 or max_hung_workers > 128:
+                raise ValueError("max_hung_workers 必須為 1..128 之間的整數")
+        if (
+            not isinstance(max_aqi_age_hours, int)
+            or isinstance(max_aqi_age_hours, bool)
+            or max_aqi_age_hours < 0
+            or max_aqi_age_hours > 24
+        ):
+            raise ValueError("max_aqi_age_hours 必須為 0..24 之間的整數")
+        if request_population_group is not None and str(request_population_group) not in ALLOWED_POPULATION_GROUPS:
+            raise ValueError(f"request_population_group 不合法：{request_population_group}")
+
         self._provider = provider
         self.max_tool_calls = max_tool_calls
         self.timeout_sec = float(timeout_sec)
-        self.request_timeout_sec = float(request_timeout_sec) if request_timeout_sec is not None else max(DEFAULT_REQUEST_TIMEOUT_SEC, self.timeout_sec)
-        self._max_hung_workers = max_hung_workers
+        self.request_timeout_sec = (
+            float(request_timeout_sec)
+            if request_timeout_sec is not None
+            else max(DEFAULT_REQUEST_TIMEOUT_SEC, self.timeout_sec)
+        )
         self._request_started_at = time.monotonic()
-        self._request_deadline = self._request_started_at + self.request_timeout_sec
-        self._hung_lock = threading.Lock()
-        self._active_hung_workers = 0
+        self._request_deadline = (
+            float(request_deadline)
+            if request_deadline is not None
+            else self._request_started_at + self.request_timeout_sec
+        )
 
-        self.trace_id = trace_id
+        # 跨請求共享之有界執行器（若顯式提供 executor 則共用該實例；未提供且指定 max_hung_workers 則建置獨立上限；否則共用全行程預設執行器）
+        if executor is not None:
+            self._executor = executor
+        elif max_hung_workers is not None:
+            self._executor = BoundedTimeoutExecutor(
+                max_concurrent_workers=max_hung_workers,
+                name_prefix="airguard-tool-local",
+            )
+        else:
+            self._executor = DEFAULT_TOOL_EXECUTOR
+
+        # 伺服器端不可覆寫之請求安全上下文（基準時間、族群、新鮮度門檻）
+        if request_as_of_utc is None:
+            self._request_as_of_utc = datetime.now(UTC)
+        elif isinstance(request_as_of_utc, datetime):
+            self._request_as_of_utc = _require_aware_utc(request_as_of_utc, name="request_as_of_utc")
+        else:
+            self._request_as_of_utc = _timestamp(request_as_of_utc)
+        self._request_population_group = str(request_population_group) if request_population_group is not None else None
+        self._max_aqi_age_hours = max_aqi_age_hours
+
+        self.trace_id = redact_sensitive_text(str(trace_id)[:64]) if trace_id is not None else None
         self.trace: list[dict[str, Any]] = []
         self.prompt_injections_detected_in_tools: list[str] = []
 
-        # 伺服器端已驗證工具證據儲存區（僅由本請求內通過驗證的 W1/W3 工具寫入，LLM 不可偽造或覆寫）
+        # 伺服器端已驗證工具證據儲存區（僅由主執行緒在 deadline 內確認工具成功後寫入，逾時後延遲返回的 worker 絕不可寫入）
         self._verified_stations_by_id: dict[str, dict[str, Any]] = {}
         self._verified_aqi_by_station: dict[str, dict[str, Any]] = {}
         self._verified_history_by_station: dict[str, dict[str, Any]] = {}
@@ -771,10 +1025,13 @@ class ToolRegistry:
         self._verified_exposure_by_station: dict[str, dict[str, Any]] = {}
 
     def get_verified_evidence_snapshot(self, station_id: str | None = None) -> dict[str, Any]:
-        """回傳伺服器端已驗證的工具證據快照，供 verify_output 核對最終回覆。"""
+        """回傳伺服器端已驗證的工具證據與安全上下文快照，供 verify_output 獨立核對最終回覆。"""
         sid = str(station_id).strip() if station_id else None
         snapshot: dict[str, Any] = {
             "verified_station_id": sid,
+            "request_as_of_utc": self._request_as_of_utc.isoformat(),
+            "request_population_group": self._request_population_group,
+            "max_aqi_age_hours": self._max_aqi_age_hours,
             "forecasts_by_horizon": {},
         }
         if sid is None:
@@ -784,6 +1041,7 @@ class ToolRegistry:
             rec = aqi_entry["record"]
             snapshot["official_aqi_value"] = rec.get("official_aqi")
             snapshot["raw_published_at_utc"] = rec.get("published_at_utc")
+            snapshot["verified_aqi_is_cached"] = bool(rec.get("is_cached", False))
         fc_entry = self._verified_forecasts_by_station.get(sid)
         if fc_entry and fc_entry.get("status") == "ok":
             for fc in fc_entry.get("forecasts") or []:
@@ -798,7 +1056,7 @@ class ToolRegistry:
         return snapshot
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
-        """回傳符合 LLM Function Calling 規格的白名單工具 Schema 定義（僅暴露意圖參數，原始證據由後端注入）。"""
+        """回傳符合 LLM Function Calling 規格的白名單工具 Schema 定義（僅暴露意圖參數，原始證據與安全政策由後端注入）。"""
         return [
             {
                 "name": "list_stations",
@@ -852,16 +1110,14 @@ class ToolRegistry:
             },
             {
                 "name": "get_official_guidance",
-                "description": "依同請求已驗證之 get_official_aqi 結果與環境部現行官方 AQI 分級規則（2025-01-01 版）取得一般或敏感族群活動指引；不可由 LLM 自行傳入官方 AQI 紀錄。",
+                "description": "依同請求已驗證之 get_official_aqi 結果與環境部現行官方 AQI 分級規則（2025-01-01 版）取得活動指引；查詢基準時間 as_of_utc 與新鮮度門檻由後端鎖定注入，且 population_group 不可覆寫使用者原始請求。",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": False,
-                    "required": ["station_id", "population_group"],
+                    "required": ["station_id"],
                     "properties": {
                         "station_id": {"type": "string", "pattern": "^[0-9]{1,6}$"},
                         "population_group": {"enum": ["general", "sensitive", "unspecified"]},
-                        "as_of_utc": {"type": ["string", "null"]},
-                        "max_aqi_age_hours": {"type": "integer", "minimum": 0, "maximum": 24},
                     },
                 },
             },
@@ -895,7 +1151,7 @@ class ToolRegistry:
             },
             {
                 "name": "verify_output",
-                "description": "內部專用：對最終回覆進行確定性來源、跨工具一致性、數字接地、規則與安全宣稱總檢核。",
+                "description": "內部專用：對最終回覆進行確定性來源、跨工具一致性、AQI 時效與族群完整性、數字接地、規則與安全宣稱總檢核。",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": False,
@@ -909,10 +1165,10 @@ class ToolRegistry:
         ]
 
     def _summarize_args(self, tool_name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        """建立嚴格去敏參數摘要：未知工具與非白名單參數一律不保留原值，敏感鍵名遞迴強制遮罩。"""
+        """建立嚴格去敏參數摘要：未知工具與非白名單參數絕不保留原值，鍵名亦經去敏驗證，敏感鍵遞迴遮罩。"""
         if tool_name not in TOOL_ALLOWED_ARGS:
             return {
-                "rejected_arg_keys": sorted(str(k) for k in arguments.keys()),
+                "rejected_arg_keys": sorted(_sanitize_key_label(k) for k in arguments.keys()),
                 "rejected_arg_count": len(arguments),
             }
 
@@ -922,13 +1178,13 @@ class ToolRegistry:
         for k, v in arguments.items():
             k_str = str(k)
             if k_str not in allowed_keys:
-                # 嚴禁將任何被拒絕的非白名單參數值寫入 trace
-                unexpected_keys.append(k_str)
+                # 嚴禁將任何被拒絕的非白名單參數值寫入 trace，鍵名亦過濾潛在內嵌密鑰
+                unexpected_keys.append(_sanitize_key_label(k_str))
                 continue
             if _is_sensitive_key(k_str):
                 summary[k_str] = "[REDACTED]"
             elif k_str in {"response", "tool_evidence"} and isinstance(v, Mapping):
-                summary[f"{k_str}_keys"] = sorted(str(x) for x in v.keys())
+                summary[f"{k_str}_keys"] = sorted(_sanitize_key_label(x) for x in v.keys())
             else:
                 summary[k_str] = _sanitize_trace_value(v)
         if unexpected_keys:
@@ -950,52 +1206,6 @@ class ToolRegistry:
     def _remaining_request_budget(self) -> float:
         return self._request_deadline - time.monotonic()
 
-    def _run_with_deadline(
-        self,
-        fn: Callable[[], dict[str, Any]],
-        *,
-        effective_timeout_sec: float,
-        step_idx: int,
-    ) -> dict[str, Any]:
-        """在受限 daemon worker 中執行工具並以真實 wall-clock deadline 強制返回，絕不阻塞等待卡死執行緒。"""
-        with self._hung_lock:
-            if self._active_hung_workers >= self._max_hung_workers:
-                raise _ToolWorkerPoolExhaustedError("逾時殘留工具執行緒已達上限")
-
-        done = threading.Event()
-        state_box: dict[str, Any] = {"finished": False, "abandoned": False, "result": None, "error": None}
-
-        def _worker() -> None:
-            try:
-                res = fn()
-                err: BaseException | None = None
-            except BaseException as exc:  # noqa: BLE001
-                res = None
-                err = exc
-            with self._hung_lock:
-                state_box["result"] = res
-                state_box["error"] = err
-                state_box["finished"] = True
-                if state_box["abandoned"]:
-                    self._active_hung_workers = max(0, self._active_hung_workers - 1)
-            done.set()
-
-        worker = threading.Thread(target=_worker, name=f"airguard-tool-{step_idx}", daemon=True)
-        worker.start()
-        done.wait(timeout=effective_timeout_sec)
-
-        with self._hung_lock:
-            if not state_box["finished"]:
-                state_box["abandoned"] = True
-                self._active_hung_workers += 1
-                raise TimeoutError(f"工具執行超過 wall-clock 逾時上限（{effective_timeout_sec:.3f}s）")
-            err_out = state_box["error"]
-            res_out = state_box["result"]
-
-        if err_out is not None:
-            raise err_out
-        return res_out
-
     @staticmethod
     def _call_provider_method(method: Callable[..., dict[str, Any]], *, timeout_sec: float, **kwargs: Any) -> dict[str, Any]:
         """若 provider 方法接受 timeout_sec 則傳遞剩餘 deadline，並向後相容未宣告該參數之測試替身。"""
@@ -1007,8 +1217,165 @@ class ToolRegistry:
             pass
         return method(**kwargs)
 
+    def _prepare_provider_call(
+        self,
+        tool_name: str,
+        args: Mapping[str, Any],
+        *,
+        effective_timeout_sec: float,
+    ) -> tuple[Callable[[], dict[str, Any]] | None, dict[str, Any] | None, dict[str, Any]]:
+        """在主執行緒預先驗證參數並組裝純讀取 provider 呼叫（絕不於 worker 內修改已驗證證據區）。
+
+        回傳 `(worker_fn, immediate_result, commit_meta)`：
+        - 若缺少前置證據（例如未先抓歷史就預測），回傳 `(None, immediate_result, {})` 不必啟動 worker。
+        - 否則回傳 `(worker_fn, None, commit_meta)` 交由跨請求有界執行器執行，成功後由主執行緒 commit。
+        """
+        if tool_name == "list_stations":
+            limit = args.get("limit", 100)
+            if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 1000:
+                raise ValueError("limit 必須為 1..1000 的整數")
+            county = args.get("county")
+            if county is not None and not isinstance(county, str):
+                raise ValueError("county 必須為字串或 None")
+            return (
+                lambda: self._call_provider_method(
+                    self._provider.fetch_stations,
+                    timeout_sec=effective_timeout_sec,
+                    county=county,
+                    limit=limit,
+                ),
+                None,
+                {"tool_name": "list_stations"},
+            )
+
+        if tool_name == "get_official_aqi":
+            sid = validate_station_id(str(args.get("station_id") or ""))
+            return (
+                lambda: self._call_provider_method(
+                    self._provider.fetch_official_aqi,
+                    timeout_sec=effective_timeout_sec,
+                    station_id=sid,
+                ),
+                None,
+                {"tool_name": "get_official_aqi", "station_id": sid},
+            )
+
+        if tool_name == "get_pm25_history":
+            sid = validate_station_id(str(args.get("station_id") or ""))
+            hours = args.get("hours", 24)
+            if not isinstance(hours, int) or isinstance(hours, bool) or hours < 1 or hours > 168:
+                raise ValueError("hours 必須為 1..168 的整數")
+            as_of_raw = args.get("as_of_utc")
+            as_of_dt = _timestamp(as_of_raw) if as_of_raw is not None else self._request_as_of_utc
+            return (
+                lambda: self._call_provider_method(
+                    self._provider.fetch_pm25_history,
+                    timeout_sec=effective_timeout_sec,
+                    station_id=sid,
+                    hours=hours,
+                    as_of_utc=as_of_dt,
+                ),
+                None,
+                {"tool_name": "get_pm25_history", "station_id": sid},
+            )
+
+        # forecast_pm25
+        sid = validate_station_id(str(args.get("station_id") or ""))
+        origin_raw = args.get("origin_at_utc")
+        origin_dt = (
+            _require_aware_utc(origin_raw, name="origin_at_utc")
+            if isinstance(origin_raw, datetime)
+            else _timestamp(origin_raw)
+        )
+        horizons = args.get("horizons", list(ALLOWED_HORIZONS))
+        if not isinstance(horizons, Sequence) or isinstance(horizons, (str, bytes)) or not horizons:
+            raise ValueError("horizons 必須為非空陣列")
+        validated_h: list[int] = []
+        for h in horizons:
+            if isinstance(h, bool) or not isinstance(h, int) or h not in ALLOWED_HORIZONS:
+                raise ValueError(f"不支援的預測時距：{h}（僅允許 {ALLOWED_HORIZONS}）")
+            validated_h.append(h)
+
+        verified_hist = self._verified_history_by_station.get(sid)
+        if (
+            verified_hist is None
+            or verified_hist.get("status") != "ok"
+            or not isinstance(verified_hist.get("observations"), Sequence)
+            or len(verified_hist.get("observations") or []) == 0
+        ):
+            return (
+                None,
+                {
+                    "status": "unavailable",
+                    "reason": "missing_verified_history_evidence",
+                    "station_id": sid,
+                    "origin_at_utc": origin_dt.isoformat(),
+                    "forecasts": [],
+                    "limitations": [
+                        f"尚未透過 get_pm25_history 取得測站 {sid} 已驗證逐時 PM2.5 歷史資料，拒絕進行模型預測。"
+                    ],
+                },
+                {},
+            )
+
+        obs_snapshot = copy.deepcopy(verified_hist["observations"])
+        return (
+            lambda: self._provider.run_pm25_forecast(
+                station_id=sid,
+                origin_at_utc=origin_dt,
+                observations=obs_snapshot,
+                horizons=tuple(validated_h),
+            ),
+            None,
+            {"tool_name": "forecast_pm25", "station_id": sid},
+        )
+
+    def _commit_verified_evidence(
+        self,
+        commit_meta: Mapping[str, Any],
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        """僅在主執行緒確認工具於 deadline 內正常返回後才提交至已驗證證據區（防止逾時後延遲返回污染證據）。"""
+        tname = commit_meta.get("tool_name")
+        if tname == "list_stations":
+            if result.get("status") == "ok":
+                for st in result.get("stations") or []:
+                    if isinstance(st, Mapping) and st.get("station_id") is not None:
+                        self._verified_stations_by_id[str(st["station_id"]).strip()] = dict(st)
+            return result
+
+        if tname == "get_official_aqi":
+            sid = str(commit_meta["station_id"])
+            if result.get("status") == "ok" and isinstance(result.get("record"), Mapping):
+                rec_sid = result["record"].get("station_id")
+                if rec_sid is not None and str(rec_sid).strip() != sid:
+                    return {
+                        "status": "unavailable",
+                        "reason": "station_id_mismatch",
+                        "record": None,
+                        "source_id": "AQX_P_432",
+                        "source_url": result.get("source_url"),
+                        "retrieved_at_utc": result.get("retrieved_at_utc"),
+                    }
+                self._verified_aqi_by_station[sid] = copy.deepcopy(result)
+            return result
+
+        if tname == "get_pm25_history":
+            sid = str(commit_meta["station_id"])
+            if result.get("status") == "ok":
+                self._verified_history_by_station[sid] = copy.deepcopy(result)
+            return result
+
+        if tname == "forecast_pm25":
+            sid = str(commit_meta["station_id"])
+            if result.get("status") == "ok":
+                self._verified_forecasts_by_station[sid] = copy.deepcopy(result)
+            return result
+
+        return result
+
     def execute(self, tool_name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """透過白名單、參數校驗、真實 wall-clock deadline 與伺服器端證據綁定執行單一工具，並寫入去敏 Trace。"""
+        """透過白名單、參數校驗、跨請求有界執行、真實 wall-clock deadline 與伺服器端證據綁定執行單一工具，並寫入去敏 Trace。"""
         t0 = time.perf_counter()
         step_idx = len(self.trace) + 1
         args = dict(arguments or {})
@@ -1043,7 +1410,7 @@ class ToolRegistry:
             return {
                 "status": "unavailable",
                 "reason": "unexpected_arguments",
-                "unexpected_keys": extra_keys,
+                "unexpected_keys": [_sanitize_key_label(k) for k in extra_keys],
             }
 
         effective_timeout = self.timeout_sec
@@ -1056,13 +1423,24 @@ class ToolRegistry:
 
         try:
             if tool_name in PROVIDER_BOUND_TOOLS:
-                result = self._run_with_deadline(
-                    lambda: self._dispatch(tool_name, args, effective_timeout_sec=effective_timeout),
+                worker_fn, immediate_result, commit_meta = self._prepare_provider_call(
+                    tool_name,
+                    args,
                     effective_timeout_sec=effective_timeout,
-                    step_idx=step_idx,
                 )
+                if immediate_result is not None:
+                    result = immediate_result
+                else:
+                    assert worker_fn is not None
+                    raw_result = self._executor.run_with_deadline(
+                        worker_fn,
+                        timeout_sec=effective_timeout,
+                        label=f"{safe_tool_name}-s{step_idx}",
+                    )
+                    # 僅在 deadline 內由主執行緒確認返回後才寫入已驗證證據區
+                    result = self._commit_verified_evidence(commit_meta, raw_result)
             else:
-                result = self._dispatch(tool_name, args, effective_timeout_sec=effective_timeout)
+                result = self._dispatch_local(tool_name, args)
         except (ValueError, DataError, TypeError) as exc:
             _record("error", error_code=f"invalid_arguments:{type(exc).__name__}")
             return {
@@ -1085,6 +1463,9 @@ class ToolRegistry:
 
         self._scan_untrusted_result(safe_tool_name, result)
         src_ver = result.get("rule_version") or result.get("model_version") or result.get("source_id")
+        if result.get("reason") == "population_group_override_rejected":
+            _record("rejected", error_code="population_group_override_rejected", source_version=str(src_ver) if src_ver else None)
+            return result
         res_status = str(result.get("status") or ("ok" if result.get("passed") else "partial"))
         _record(res_status, error_code=result.get("reason"), source_version=str(src_ver) if src_ver else None)
         return result
@@ -1139,128 +1520,33 @@ class ToolRegistry:
                 return True, val, src
         return True, None, "unknown"
 
-    def _dispatch(
-        self,
-        tool_name: str,
-        args: Mapping[str, Any],
-        *,
-        effective_timeout_sec: float,
-    ) -> dict[str, Any]:
-        if tool_name == "list_stations":
-            limit = args.get("limit", 100)
-            if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 1000:
-                raise ValueError("limit 必須為 1..1000 的整數")
-            county = args.get("county")
-            if county is not None and not isinstance(county, str):
-                raise ValueError("county 必須為字串或 None")
-            res = self._call_provider_method(
-                self._provider.fetch_stations,
-                timeout_sec=effective_timeout_sec,
-                county=county,
-                limit=limit,
-            )
-            if res.get("status") == "ok":
-                for st in res.get("stations") or []:
-                    if isinstance(st, Mapping) and st.get("station_id") is not None:
-                        self._verified_stations_by_id[str(st["station_id"]).strip()] = dict(st)
-            return res
-
-        if tool_name == "get_official_aqi":
-            sid = validate_station_id(str(args.get("station_id") or ""))
-            res = self._call_provider_method(
-                self._provider.fetch_official_aqi,
-                timeout_sec=effective_timeout_sec,
-                station_id=sid,
-            )
-            if res.get("status") == "ok" and isinstance(res.get("record"), Mapping):
-                rec_sid = res["record"].get("station_id")
-                if rec_sid is not None and str(rec_sid).strip() != sid:
-                    return {
-                        "status": "unavailable",
-                        "reason": "station_id_mismatch",
-                        "record": None,
-                        "source_id": "AQX_P_432",
-                        "source_url": res.get("source_url"),
-                        "retrieved_at_utc": res.get("retrieved_at_utc"),
-                    }
-                self._verified_aqi_by_station[sid] = copy.deepcopy(res)
-            return res
-
-        if tool_name == "get_pm25_history":
-            sid = validate_station_id(str(args.get("station_id") or ""))
-            hours = args.get("hours", 24)
-            if not isinstance(hours, int) or isinstance(hours, bool) or hours < 1 or hours > 168:
-                raise ValueError("hours 必須為 1..168 的整數")
-            as_of_raw = args.get("as_of_utc")
-            as_of_dt = _timestamp(as_of_raw) if as_of_raw is not None else None
-            res = self._call_provider_method(
-                self._provider.fetch_pm25_history,
-                timeout_sec=effective_timeout_sec,
-                station_id=sid,
-                hours=hours,
-                as_of_utc=as_of_dt,
-            )
-            if res.get("status") == "ok":
-                self._verified_history_by_station[sid] = copy.deepcopy(res)
-            return res
-
-        if tool_name == "forecast_pm25":
-            sid = validate_station_id(str(args.get("station_id") or ""))
-            origin_raw = args.get("origin_at_utc")
-            origin_dt = (
-                _require_aware_utc(origin_raw, name="origin_at_utc")
-                if isinstance(origin_raw, datetime)
-                else _timestamp(origin_raw)
-            )
-            horizons = args.get("horizons", list(ALLOWED_HORIZONS))
-            if not isinstance(horizons, Sequence) or isinstance(horizons, (str, bytes)) or not horizons:
-                raise ValueError("horizons 必須為非空陣列")
-            validated_h: list[int] = []
-            for h in horizons:
-                if isinstance(h, bool) or not isinstance(h, int) or h not in ALLOWED_HORIZONS:
-                    raise ValueError(f"不支援的預測時距：{h}（僅允許 {ALLOWED_HORIZONS}）")
-                validated_h.append(h)
-
-            verified_hist = self._verified_history_by_station.get(sid)
-            if (
-                verified_hist is None
-                or verified_hist.get("status") != "ok"
-                or not isinstance(verified_hist.get("observations"), Sequence)
-                or len(verified_hist.get("observations") or []) == 0
-            ):
-                return {
-                    "status": "unavailable",
-                    "reason": "missing_verified_history_evidence",
-                    "station_id": sid,
-                    "origin_at_utc": origin_dt.isoformat(),
-                    "forecasts": [],
-                    "limitations": [
-                        f"尚未透過 get_pm25_history 取得測站 {sid} 已驗證逐時 PM2.5 歷史資料，拒絕進行模型預測。"
-                    ],
-                }
-
-            res = self._provider.run_pm25_forecast(
-                station_id=sid,
-                origin_at_utc=origin_dt,
-                observations=verified_hist["observations"],
-                horizons=tuple(validated_h),
-            )
-            if res.get("status") == "ok":
-                self._verified_forecasts_by_station[sid] = copy.deepcopy(res)
-            return res
-
+    def _dispatch_local(self, tool_name: str, args: Mapping[str, Any]) -> dict[str, Any]:
         if tool_name == "get_official_guidance":
             sid = validate_station_id(str(args.get("station_id") or ""))
-            pop = str(args.get("population_group") or "")
-            if pop not in ALLOWED_POPULATION_GROUPS:
-                raise ValueError(f"population_group 不合法：{pop}")
-            as_of_raw = args.get("as_of_utc")
-            as_of_dt = (
-                _require_aware_utc(as_of_raw, name="as_of_utc")
-                if isinstance(as_of_raw, datetime)
-                else (_timestamp(as_of_raw) if as_of_raw is not None else None)
-            )
-            max_age = args.get("max_aqi_age_hours", 3)
+            raw_pop = args.get("population_group")
+            if raw_pop is not None:
+                pop = str(raw_pop).strip()
+                if pop not in ALLOWED_POPULATION_GROUPS:
+                    raise ValueError(f"population_group 不合法：{pop}")
+                if self._request_population_group is not None and pop != self._request_population_group:
+                    return {
+                        "status": "needs_input" if self._request_population_group == "unspecified" else "unavailable",
+                        "reason": "population_group_override_rejected",
+                        "station_id": sid,
+                        "population_group": self._request_population_group,
+                        "rule_version": RULE_VERSION,
+                        "effective_date": EFFECTIVE_DATE,
+                        "source_url": OFFICIAL_AQI_SOURCE_URL,
+                        "guidance_text": None,
+                        "limitations": [
+                            f"拒絕由 LLM 覆寫或擅自推定族群條件（原始請求為 {self._request_population_group}，不允許改為 {pop}）。"
+                        ],
+                    }
+            elif self._request_population_group is not None:
+                pop = self._request_population_group
+            else:
+                raise ValueError("缺少 population_group")
+
             verified_aqi = self._verified_aqi_by_station.get(sid)
             if verified_aqi is None or verified_aqi.get("status") != "ok" or not isinstance(verified_aqi.get("record"), Mapping):
                 return {
@@ -1275,11 +1561,12 @@ class ToolRegistry:
                         f"尚未透過 get_official_aqi 取得測站 {sid} 已驗證官方 AQI 紀錄，拒絕產生官方活動指引。"
                     ],
                 }
+            # 嚴格使用後端鎖定之 request_as_of_utc 與 max_aqi_age_hours，絕不允許 LLM 省略或覆寫時效檢查
             res = get_official_aqi_guidance(
                 verified_aqi["record"],
                 pop,
-                as_of_utc=as_of_dt,
-                max_aqi_age_hours=max_age,
+                as_of_utc=self._request_as_of_utc,
+                max_aqi_age_hours=self._max_aqi_age_hours,
             )
             res["station_id"] = sid
             return res

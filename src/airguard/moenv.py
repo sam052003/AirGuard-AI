@@ -937,11 +937,17 @@ class MOENVClient:
         limit: int = 1000,
         offset: int = 0,
         filters: str | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         """擷取單頁官方資料並回傳 records、原始 payload、raw_bytes 與不含金鑰的可重現來源雜湊（SHA256）。"""
         dataset, public_params = self._validate_request_args(
             dataset, limit=limit, offset=offset, filters=filters
         )
+        effective_timeout = self.timeout
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(float(timeout)) or float(timeout) <= 0:
+                raise ValueError("timeout 必須為有限正數")
+            effective_timeout = float(timeout)
         query = urlencode({"api_key": self._key, **public_params})
         req = Request(
             f"{BASE_URL}/{dataset}?{query}",
@@ -949,7 +955,7 @@ class MOENVClient:
         )
         retrieved_at = datetime.now(UTC)
         try:
-            with urlopen(req, timeout=self.timeout) as response:
+            with urlopen(req, timeout=effective_timeout) as response:
                 if hasattr(response, "read"):
                     raw_bytes = response.read()
                     if isinstance(raw_bytes, str):
@@ -987,10 +993,11 @@ class MOENVClient:
         limit: int = 1000,
         offset: int = 0,
         filters: str | None = None,
+        timeout: float | None = None,
     ) -> Any:
-        """擷取單頁官方資料（相容既有介面）。"""
+        """擷取單頁官方資料（相容既有介面，支援每次請求獨立 timeout 避免共享實例競態）。"""
         return self.fetch_page_with_metadata(
-            dataset, limit=limit, offset=offset, filters=filters
+            dataset, limit=limit, offset=offset, filters=filters, timeout=timeout
         )["payload"]
 
     def fetch_pages(
@@ -1004,6 +1011,7 @@ class MOENVClient:
         station_id: str | None = None,
         item_eng_name: str | None = None,
         raw_dir: Path | str | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         """分頁擷取多頁官方資料，保存每頁與整體的 SHA256、查詢參數與擷取時間；若指定 raw_dir 則保存原始各頁 bytes 與 manifest.json。"""
         if max_pages < 1 or max_pages > 50:
@@ -1029,6 +1037,7 @@ class MOENVClient:
                 limit=limit,
                 offset=current_offset,
                 filters=effective_filters,
+                timeout=timeout,
             )
             recs = page["records"]
             prov = page["provenance"]

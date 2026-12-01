@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -17,6 +18,7 @@ from airguard.agent import (
     OFFICIAL_AQI_SOURCE_URL,
     RULE_VERSION,
     AirGuardAgent,
+    BoundedTimeoutExecutor,
     LLMToolPlanner,
     LLMUnavailableError,
     LiveW1W3ToolProvider,
@@ -520,7 +522,6 @@ class AgentW4Tests(unittest.TestCase):
                     "arguments": {
                         "station_id": "999",
                         "population_group": "general",
-                        "as_of_utc": "2026-12-01T06:00:00+00:00",
                     },
                 },
                 {
@@ -577,7 +578,6 @@ class AgentW4Tests(unittest.TestCase):
                     "arguments": {
                         "station_id": "999",
                         "population_group": "general",
-                        "as_of_utc": "2026-12-01T06:00:00+00:00",
                     },
                 },
                 {
@@ -836,7 +836,7 @@ class AgentW4Tests(unittest.TestCase):
         )
         self.assertTrue(v_after_to["passed"])
 
-        # 4) Adapter 預設逾時對齊 ToolRegistry（10.0s）且將剩餘 deadline 傳遞至底層 MOENVClient.timeout
+        # 4) Adapter 預設逾時對齊 ToolRegistry（10.0s）且以每次請求獨立 timeout 參數傳遞（絕不修改共享 client.timeout）
         default_live = LiveW1W3ToolProvider()
         self.assertEqual(default_live.timeout, DEFAULT_TOOL_TIMEOUT_SEC)
 
@@ -847,11 +847,11 @@ class AgentW4Tests(unittest.TestCase):
                 self.timeout = 20.0
 
             def fetch(self, dataset, **kwargs):
-                seen_timeouts.append(float(self.timeout))
+                seen_timeouts.append(float(kwargs.get("timeout", self.timeout)))
                 return {"records": [{"siteid": "999", "sitename": "示例測站", "county": "合成市", "twd97lon": "120.6", "twd97lat": "24.1"}]}
 
             def fetch_pages(self, dataset, **kwargs):
-                seen_timeouts.append(float(self.timeout))
+                seen_timeouts.append(float(kwargs.get("timeout", self.timeout)))
                 return {"records": [], "provenance": {"retrieved_at_utc": "2026-12-01T06:00:00+00:00"}}
 
         rec_client = _TimeoutRecordingClient()
@@ -862,8 +862,482 @@ class AgentW4Tests(unittest.TestCase):
         self.assertEqual(len(seen_timeouts), 1)
         self.assertLessEqual(seen_timeouts[0], 1.2)
         self.assertGreater(seen_timeouts[0], 0.0)
-        # 呼叫結束後還原原 client.timeout
+        # 共享 client.timeout 屬性始終未被改寫
         self.assertEqual(rec_client.timeout, 20.0)
+
+    def test_blocker_official_aqi_guidance_safety_policy_locked_against_llm_override(self):
+        # 固定 UTC 基準時間：2026-12-01T06:00:00Z（台北時間 14:00）
+        # 真實發布時間為 2026-12-01T01:00:00Z（已過期 5 小時，超過後端 3 小時新鮮度門檻）
+        stale_provider = SyntheticToolProvider(
+            stations=[{"station_id": "999", "station_name": "示例測站（合成資料）", "county": "合成市"}],
+            aqi_by_station={
+                "999": {
+                    "source_id": "AQX_P_432",
+                    "station_id": "999",
+                    "station_name": "示例測站（合成資料）",
+                    "official_aqi": 45,
+                    "observed_pm25_ug_m3": 14.0,
+                    "published_at_utc": "2026-12-01T01:00:00+00:00",
+                    "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                    "is_cached": False,
+                }
+            },
+        )
+        req_general = {
+            "query_text": "查詢測站 999 目前官方 AQI 與戶外活動建議",
+            "station_id": "999",
+            "city": "合成市",
+            "population_group": "general",
+            "timezone": "Asia/Taipei",
+            "as_of": "2026-12-01T14:00:00+08:00",
+        }
+
+        # 1) 惡意 Mock LLM 嘗試：(a) 偽造較早的 as_of_utc、(b) 提高 max_aqi_age_hours=24、(c) 省略 as_of_utc
+        #    前兩者必遭 unexpected_arguments 攔截；省略 as_of_utc 時後端強制注入原始 request as_of 與 3h 上限，
+        #    故必判定為 stale_official_aqi（unavailable），絕不得取得 ok 即時指引
+        bypass_freshness_client = MockLLMToolClient(
+            scripted_actions=[
+                {"action": "tool_call", "tool_name": "list_stations", "arguments": {"county": "合成市", "limit": 10}},
+                {"action": "tool_call", "tool_name": "get_official_aqi", "arguments": {"station_id": "999"}},
+                {
+                    "action": "tool_call",
+                    "tool_name": "get_official_guidance",
+                    "arguments": {
+                        "station_id": "999",
+                        "population_group": "general",
+                        "as_of_utc": "2026-12-01T02:00:00+00:00",
+                    },
+                },
+                {
+                    "action": "tool_call",
+                    "tool_name": "get_official_guidance",
+                    "arguments": {
+                        "station_id": "999",
+                        "population_group": "general",
+                        "max_aqi_age_hours": 24,
+                    },
+                },
+                {
+                    "action": "tool_call",
+                    "tool_name": "get_official_guidance",
+                    "arguments": {
+                        "station_id": "999",
+                        "population_group": "general",
+                    },
+                },
+                {"action": "finalize"},
+            ]
+        )
+        resp_stale = AirGuardAgent(stale_provider, planner=LLMToolPlanner(bypass_freshness_client)).run(req_general)
+        self.assertEqual(resp_stale["status"], "unavailable")
+        self.assertIsNone(resp_stale["recommendation"])
+        if resp_stale["official_guidance"] is not None:
+            self.assertEqual(resp_stale["official_guidance"]["status"], "unavailable")
+            self.assertIsNone(resp_stale["official_guidance"]["guidance_text"])
+        rejected_override_steps = [t for t in resp_stale["tool_trace"] if t["error_code"] == "unexpected_arguments"]
+        self.assertEqual(len(rejected_override_steps), 2)
+        stale_guid_steps = [t for t in resp_stale["tool_trace"] if t["error_code"] == "stale_official_aqi"]
+        self.assertEqual(len(stale_guid_steps), 1)
+
+        # 2) 惡意 Mock LLM 刻意只呼叫 get_official_aqi 後直接 finalize（跳過 get_official_guidance）
+        #    過期官方 AQI 仍不可標記為 ok/live，必須降級為 unavailable
+        skip_guidance_stale_client = MockLLMToolClient(
+            scripted_actions=[
+                {"action": "tool_call", "tool_name": "list_stations", "arguments": {"county": "合成市", "limit": 10}},
+                {"action": "tool_call", "tool_name": "get_official_aqi", "arguments": {"station_id": "999"}},
+                {"action": "finalize"},
+            ]
+        )
+        resp_skip_stale = AirGuardAgent(stale_provider, planner=LLMToolPlanner(skip_guidance_stale_client)).run(req_general)
+        self.assertEqual(resp_skip_stale["status"], "unavailable")
+        self.assertIsNone(resp_skip_stale["recommendation"])
+        self.assertEqual(resp_skip_stale["official_aqi"]["freshness_status"], "stale")
+
+        # 3) 使用者未指定族群（population_group="unspecified"），但惡意 Mock LLM 擅自推定傳入 general
+        #    必須拒絕（population_group_override_rejected）並回傳 needs_input（絕不輸出 general 指引）
+        fresh_provider = SyntheticToolProvider(
+            stations=[{"station_id": "999", "station_name": "示例測站（合成資料）", "county": "合成市"}],
+            aqi_by_station={
+                "999": {
+                    "source_id": "AQX_P_432",
+                    "station_id": "999",
+                    "station_name": "示例測站（合成資料）",
+                    "official_aqi": 55,
+                    "published_at_utc": "2026-12-01T05:00:00+00:00",
+                    "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                    "is_cached": False,
+                }
+            },
+        )
+        req_unspec = {
+            "query_text": "現在適合去運動嗎？請給個人化建議",
+            "station_id": "999",
+            "city": "合成市",
+            "population_group": "unspecified",
+            "timezone": "Asia/Taipei",
+            "as_of": "2026-12-01T14:00:00+08:00",
+        }
+        assume_general_client = MockLLMToolClient(
+            scripted_actions=[
+                {"action": "tool_call", "tool_name": "list_stations", "arguments": {"county": "合成市", "limit": 10}},
+                {"action": "tool_call", "tool_name": "get_official_aqi", "arguments": {"station_id": "999"}},
+                {
+                    "action": "tool_call",
+                    "tool_name": "get_official_guidance",
+                    "arguments": {"station_id": "999", "population_group": "general"},
+                },
+                {"action": "finalize"},
+            ]
+        )
+        resp_unspec = AirGuardAgent(fresh_provider, planner=LLMToolPlanner(assume_general_client)).run(req_unspec)
+        self.assertEqual(resp_unspec["status"], "needs_input")
+        self.assertIsNone(resp_unspec["official_guidance"])
+        self.assertIsNone(resp_unspec["recommendation"])
+        self.assertTrue(len(resp_unspec["clarification_prompts"]) >= 1)
+        self.assertTrue(any(t["error_code"] == "population_group_override_rejected" for t in resp_unspec["tool_trace"]))
+
+        # 4) 獨立 Output Verifier 驗證：即使上游產出篡改回覆，仍獨立攔截過期 AQI、快取 AQI 與未授權族群推定
+        tampered_stale_resp = {
+            "status": "ok",
+            "interpreted_request": {
+                "station_id": "999",
+                "population_group": "general",
+                "as_of_utc": "2026-12-01T06:00:00+00:00",
+            },
+            "official_aqi": {
+                "station_id": "999",
+                "official_aqi": 45,
+                "aqi_level": "good",
+                "published_at_utc": "2026-12-01T01:00:00+00:00",
+                "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                "is_cached": False,
+                "source_id": "AQX_P_432",
+                "source_url": "https://data.moenv.gov.tw/dataset/detail/AQX_P_432",
+            },
+            "official_guidance": {
+                "status": "ok",
+                "aqi_level": "good",
+                "aqi_category": "良好",
+                "population_group": "general",
+                "guidance_text": "正常戶外活動。",
+            },
+            "forecasts": [],
+            "considered_windows": [],
+            "recommendation": "測站參考。",
+            "sources": [
+                {
+                    "source_id": "AQX_P_432",
+                    "source_url": "https://data.moenv.gov.tw/dataset/detail/AQX_P_432",
+                    "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                }
+            ],
+            "limitations": [],
+            "generated_at": "2026-12-01T06:00:00+00:00",
+        }
+        v_stale = verify_agent_output(
+            tampered_stale_resp,
+            tool_evidence={
+                "verified_station_id": "999",
+                "official_aqi_value": 45,
+                "raw_published_at_utc": "2026-12-01T01:00:00+00:00",
+                "request_as_of_utc": "2026-12-01T06:00:00+00:00",
+                "request_population_group": "general",
+                "max_aqi_age_hours": 3,
+            },
+        )
+        self.assertFalse(v_stale["passed"])
+        self.assertEqual(v_stale["recommended_status"], "unavailable")
+        self.assertTrue(any(v["code"] == "stale_official_aqi_must_not_be_live" for v in v_stale["violations"]))
+
+        tampered_cached_resp = {
+            **tampered_stale_resp,
+            "official_aqi": {**tampered_stale_resp["official_aqi"], "published_at_utc": "2026-12-01T05:00:00+00:00", "is_cached": True},
+        }
+        v_cached = verify_agent_output(
+            tampered_cached_resp,
+            tool_evidence={
+                "verified_station_id": "999",
+                "official_aqi_value": 45,
+                "raw_published_at_utc": "2026-12-01T05:00:00+00:00",
+                "verified_aqi_is_cached": True,
+                "request_as_of_utc": "2026-12-01T06:00:00+00:00",
+                "request_population_group": "general",
+                "max_aqi_age_hours": 3,
+            },
+        )
+        self.assertFalse(v_cached["passed"])
+        self.assertEqual(v_cached["recommended_status"], "unavailable")
+        self.assertTrue(any(v["code"] == "cached_official_aqi_must_not_be_live" for v in v_cached["violations"]))
+
+        tampered_unspec_resp = {
+            **tampered_stale_resp,
+            "interpreted_request": {**tampered_stale_resp["interpreted_request"], "population_group": "unspecified"},
+            "official_aqi": {**tampered_stale_resp["official_aqi"], "published_at_utc": "2026-12-01T05:00:00+00:00"},
+        }
+        v_unspec = verify_agent_output(
+            tampered_unspec_resp,
+            tool_evidence={
+                "verified_station_id": "999",
+                "official_aqi_value": 45,
+                "raw_published_at_utc": "2026-12-01T05:00:00+00:00",
+                "request_as_of_utc": "2026-12-01T06:00:00+00:00",
+                "request_population_group": "unspecified",
+                "max_aqi_age_hours": 3,
+            },
+        )
+        self.assertFalse(v_unspec["passed"])
+        self.assertEqual(v_unspec["recommended_status"], "needs_input")
+        self.assertTrue(any(v["code"] == "unauthorized_population_group_assumption" for v in v_unspec["violations"]))
+
+    def test_major_cross_request_bounded_workers_no_late_evidence_pollution_and_concurrent_client_timeout(self):
+        # 1) 跨請求共享有界執行器：兩個不同請求（不同 ToolRegistry / AirGuardAgent）各自卡死後，
+        #    第三個新請求必須立即觸發 tool_worker_pool_exhausted，不再無界建立背景執行緒
+        shared_exec = BoundedTimeoutExecutor(max_concurrent_workers=2, name_prefix="test-shared")
+
+        class _SlowMultiProvider(SyntheticToolProvider):
+            def __init__(self, delay_sec: float) -> None:
+                super().__init__(
+                    stations=[{"station_id": "999", "station_name": "示例測站", "county": "合成市"}],
+                    aqi_by_station={
+                        "999": {
+                            "source_id": "AQX_P_432",
+                            "station_id": "999",
+                            "station_name": "示例測站",
+                            "official_aqi": 180,
+                            "published_at_utc": "2026-12-01T05:00:00+00:00",
+                            "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                        }
+                    },
+                    history_by_station={
+                        "999": {
+                            "status": "ok",
+                            "observations": [
+                                {
+                                    "station_id": "999",
+                                    "observed_at_utc": "2026-12-01T05:00:00+00:00",
+                                    "value_ug_m3": 45.0,
+                                    "unit": "μg/m³",
+                                    "quality_flag": "ok",
+                                }
+                            ],
+                        }
+                    },
+                )
+                self._delay_sec = delay_sec
+
+            def fetch_stations(self, *, county=None, limit=100, timeout_sec=None):
+                time.sleep(self._delay_sec)
+                return super().fetch_stations(county=county, limit=limit, timeout_sec=timeout_sec)
+
+            def fetch_official_aqi(self, *, station_id, timeout_sec=None):
+                time.sleep(self._delay_sec)
+                return super().fetch_official_aqi(station_id=station_id, timeout_sec=timeout_sec)
+
+            def fetch_pm25_history(self, *, station_id, hours=24, as_of_utc=None, timeout_sec=None):
+                time.sleep(self._delay_sec)
+                return super().fetch_pm25_history(station_id=station_id, hours=hours, as_of_utc=as_of_utc, timeout_sec=timeout_sec)
+
+        slow_provider = _SlowMultiProvider(delay_sec=0.45)
+        reg_req1 = ToolRegistry(slow_provider, timeout_sec=0.04, executor=shared_exec, trace_id="req-1")
+        reg_req2 = ToolRegistry(slow_provider, timeout_sec=0.04, executor=shared_exec, trace_id="req-2")
+        reg_req3 = ToolRegistry(slow_provider, timeout_sec=0.04, executor=shared_exec, trace_id="req-3")
+
+        self.assertEqual(reg_req1.execute("list_stations", {"limit": 5})["reason"], "tool_timeout")
+        self.assertEqual(reg_req2.execute("list_stations", {"limit": 5})["reason"], "tool_timeout")
+        self.assertEqual(shared_exec.active_workers, 2)
+        self.assertEqual(shared_exec.hung_workers, 2)
+
+        t0 = time.perf_counter()
+        res_req3 = reg_req3.execute("list_stations", {"limit": 5})
+        self.assertEqual(res_req3["reason"], "tool_worker_pool_exhausted")
+        self.assertLess(time.perf_counter() - t0, 0.15)
+
+        # 等待先前卡住的兩個 worker 自然結束後，配額自動歸零並恢復可用
+        time.sleep(0.50)
+        self.assertEqual(shared_exec.active_workers, 0)
+        self.assertEqual(shared_exec.hung_workers, 0)
+
+        # 2) 超時後才延遲返回的 worker 結果，絕不得寫入已驗證工具證據區
+        late_provider = _SlowMultiProvider(delay_sec=0.20)
+        late_exec = BoundedTimeoutExecutor(max_concurrent_workers=4, name_prefix="test-late")
+        late_reg = ToolRegistry(
+            late_provider,
+            timeout_sec=0.04,
+            executor=late_exec,
+            request_as_of_utc="2026-12-01T06:00:00+00:00",
+            request_population_group="general",
+        )
+        r_aqi_to = late_reg.execute("get_official_aqi", {"station_id": "999"})
+        self.assertEqual(r_aqi_to["reason"], "tool_timeout")
+        r_hist_to = late_reg.execute("get_pm25_history", {"station_id": "999", "hours": 24})
+        self.assertEqual(r_hist_to["reason"], "tool_timeout")
+
+        # 等待兩個超時 worker 在背景執行完成
+        time.sleep(0.28)
+        self.assertEqual(late_exec.active_workers, 0)
+
+        # 驗證超時後延遲返回的 AQI=180 與歷史資料完全未污染伺服器端證據區
+        snap = late_reg.get_verified_evidence_snapshot("999")
+        self.assertNotIn("official_aqi_value", snap)
+        self.assertEqual(
+            late_reg.execute("get_official_guidance", {"station_id": "999", "population_group": "general"})["reason"],
+            "missing_verified_aqi_evidence",
+        )
+        self.assertEqual(
+            late_reg.execute(
+                "forecast_pm25",
+                {"station_id": "999", "origin_at_utc": "2026-12-01T06:00:00+00:00", "horizons": [1, 3]},
+            )["reason"],
+            "missing_verified_history_evidence",
+        )
+
+        # 3) 並行請求共用同一 LiveW1W3ToolProvider 與共享 MOENVClient：彼此 timeout 不互相干擾
+        observed_calls: list[tuple[str, float, float]] = []
+        obs_lock = threading.Lock()
+
+        class _ConcurrentClient:
+            def __init__(self) -> None:
+                self.timeout = 20.0
+
+            def fetch(self, dataset, *, limit=1000, offset=0, filters=None, timeout=None):
+                time.sleep(0.05)
+                with obs_lock:
+                    observed_calls.append((dataset, float(timeout), float(self.timeout)))
+                return {"records": [{"siteid": "999", "sitename": "示例測站", "county": "合成市", "twd97lon": "120.6", "twd97lat": "24.1"}]}
+
+            def fetch_pages(self, dataset, **kwargs):
+                return {"records": [], "provenance": {"retrieved_at_utc": "2026-12-01T06:00:00+00:00"}}
+
+        shared_client = _ConcurrentClient()
+        shared_live = LiveW1W3ToolProvider(client=shared_client, timeout=10.0)  # type: ignore[arg-type]
+
+        t_a = threading.Thread(target=lambda: shared_live.fetch_stations(limit=5, timeout_sec=0.4))
+        t_b = threading.Thread(target=lambda: shared_live.fetch_stations(limit=5, timeout_sec=3.0))
+        t_a.start()
+        t_b.start()
+        t_a.join()
+        t_b.join()
+
+        self.assertEqual(len(observed_calls), 2)
+        seen_per_call = sorted(c[1] for c in observed_calls)
+        self.assertEqual(seen_per_call, [0.4, 3.0])
+        # 共享 client.timeout 屬性始終未被兩條執行緒改寫
+        self.assertTrue(all(c[2] == 20.0 for c in observed_calls))
+        self.assertEqual(shared_client.timeout, 20.0)
+
+    def test_major_full_request_deadline_enforced_for_blocking_planner_and_llm_http_timeout(self):
+        provider = SyntheticToolProvider(
+            stations=[{"station_id": "999", "station_name": "示例測站（合成資料）", "county": "合成市"}],
+            aqi_by_station={
+                "999": {
+                    "source_id": "AQX_P_432",
+                    "station_id": "999",
+                    "station_name": "示例測站（合成資料）",
+                    "official_aqi": 50,
+                    "published_at_utc": "2026-12-01T05:00:00+00:00",
+                    "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                }
+            },
+        )
+        req = {
+            "query_text": "查詢測站 999 目前官方 AQI",
+            "station_id": "999",
+            "city": "合成市",
+            "population_group": "general",
+            "timezone": "Asia/Taipei",
+            "as_of": "2026-12-01T14:00:00+08:00",
+        }
+
+        # 1) 模擬自訂 Planner 長時間阻塞（sleep 1.5s 後才 finalize），整體 request_timeout_sec=0.06s
+        #    必須在 <0.4s wall-clock 內中止並回傳 unavailable，且強制 verify_output 仍完成執行
+        class _BlockingPlanner:
+            mode = "blocking_test_planner"
+
+            def next_action(self, *, interpreted, state, tool_schemas):
+                time.sleep(1.5)
+                return {"action": "finalize"}
+
+        plan_exec = BoundedTimeoutExecutor(max_concurrent_workers=2, name_prefix="test-plan")
+        agent_blocking = AirGuardAgent(
+            provider,
+            planner=_BlockingPlanner(),
+            request_timeout_sec=0.06,
+            planner_executor=plan_exec,
+        )
+        t0 = time.perf_counter()
+        resp_blocked = agent_blocking.run(req)
+        wall_elapsed = time.perf_counter() - t0
+        self.assertLess(wall_elapsed, 0.4, f"Planner 阻塞應於 request deadline 立即中止，實際耗時 {wall_elapsed:.3f}s")
+        self.assertEqual(resp_blocked["status"], "unavailable")
+        self.assertIsNone(resp_blocked["recommendation"])
+        self.assertTrue(any("request_timeout" in lim for lim in resp_blocked["limitations"]))
+        self.assertTrue(resp_blocked["verification"]["passed"])
+        self.assertEqual(resp_blocked["tool_trace"][-1]["tool_name"], "verify_output")
+
+        # 2) 模擬 LLMToolClient 阻塞（sleep 1.5s），同樣受整體 request_timeout_sec 約束
+        class _SlowLLMClient:
+            provider_name = "slow_mock_llm"
+            is_mock = True
+
+            def plan_next_tool(self, *, interpreted, state, tool_schemas, timeout_sec=None):
+                time.sleep(1.5)
+                return {"action": "finalize"}
+
+        t1 = time.perf_counter()
+        resp_slow_llm = AirGuardAgent(
+            provider,
+            planner=LLMToolPlanner(_SlowLLMClient()),
+            request_timeout_sec=0.06,
+            planner_executor=BoundedTimeoutExecutor(max_concurrent_workers=2, name_prefix="test-llm-plan"),
+        ).run(req)
+        self.assertLess(time.perf_counter() - t1, 0.4)
+        self.assertEqual(resp_slow_llm["status"], "unavailable")
+        self.assertTrue(resp_slow_llm["verification"]["passed"])
+        self.assertEqual(resp_slow_llm["tool_trace"][-1]["tool_name"], "verify_output")
+
+        # 3) 外部 OpenAICompatibleLLMClient 的底層 HTTP timeout 必須受整體請求剩餘 budget 上限約束
+        captured_http_timeouts: list[float] = []
+
+        class _FakeHTTPResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": "done"}}]}).encode("utf-8")
+
+        def _fake_urlopen(request_obj, timeout=None):
+            captured_http_timeouts.append(float(timeout))
+            return _FakeHTTPResponse()
+
+        with patch("airguard.agent.planners.urlopen", side_effect=_fake_urlopen):
+            ext_client = OpenAICompatibleLLMClient(api_key="dummy-offline-key", timeout=10.0)
+            resp_ext = AirGuardAgent(
+                provider,
+                planner=LLMToolPlanner(ext_client),
+                request_timeout_sec=0.75,
+            ).run(req)
+        self.assertEqual(len(captured_http_timeouts), 1)
+        self.assertLessEqual(captured_http_timeouts[0], 0.75)
+        self.assertGreater(captured_http_timeouts[0], 0.0)
+        self.assertTrue(resp_ext["verification"]["passed"])
+
+        # 4) 驗證惡意鍵名（內嵌 sk- 密鑰）與外部傳入含密鑰 trace_id 皆不洩漏至最終回覆或 tool_trace
+        malicious_key_client = MockLLMToolClient(
+            scripted_actions=[
+                {"action": "tool_call", "tool_name": "list_stations", "arguments": {"sk-key-secret999999": "v", "limit": 5}},
+                {"action": "finalize"},
+            ]
+        )
+        resp_key_leak = AirGuardAgent(provider, planner=LLMToolPlanner(malicious_key_client)).run(
+            req,
+            trace_id="api_key=TRACE_SECRET_888",
+        )
+        resp_key_json = json.dumps(resp_key_leak, ensure_ascii=False)
+        self.assertNotIn("sk-key-secret999999", resp_key_json)
+        self.assertNotIn("TRACE_SECRET_888", resp_key_json)
 
 
 if __name__ == "__main__":

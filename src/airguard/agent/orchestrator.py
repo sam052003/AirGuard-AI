@@ -7,18 +7,30 @@
 """
 from __future__ import annotations
 
+import inspect
+import time
 import uuid
 from datetime import datetime
 from typing import Any, Mapping
 
-from ..moenv import TW, UTC
+from ..moenv import TW, UTC, DataError, _timestamp
 from .adapters import DataToolProvider
-from .domain_rules import OFFICIAL_AQI_SOURCE_ID, OFFICIAL_AQI_SOURCE_URL, RULE_VERSION
+from .domain_rules import (
+    DEFAULT_MAX_AQI_AGE_HOURS,
+    OFFICIAL_AQI_SOURCE_ID,
+    OFFICIAL_AQI_SOURCE_URL,
+    RULE_VERSION,
+)
 from .planners import AgentPlanner, LLMUnavailableError, RuleOnlyPlanner, interpret_query
 from .tools import (
     DEFAULT_MAX_TOOL_CALLS,
+    DEFAULT_PLANNER_EXECUTOR,
+    DEFAULT_REQUEST_TIMEOUT_SEC,
+    DEFAULT_TOOL_EXECUTOR,
     DEFAULT_TOOL_TIMEOUT_SEC,
+    BoundedTimeoutExecutor,
     ToolRegistry,
+    _ToolWorkerPoolExhaustedError,
     is_trusted_official_url,
     redact_sensitive_text,
 )
@@ -37,12 +49,53 @@ class AirGuardAgent:
         max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
         timeout_sec: float = DEFAULT_TOOL_TIMEOUT_SEC,
         request_timeout_sec: float | None = None,
+        max_aqi_age_hours: int = DEFAULT_MAX_AQI_AGE_HOURS,
+        tool_executor: BoundedTimeoutExecutor | None = None,
+        planner_executor: BoundedTimeoutExecutor | None = None,
     ) -> None:
         self._provider = provider
         self._planner: AgentPlanner = planner or RuleOnlyPlanner()
         self._max_tool_calls = max_tool_calls
         self._timeout_sec = timeout_sec
         self._request_timeout_sec = request_timeout_sec
+        self._max_aqi_age_hours = max_aqi_age_hours
+        self._tool_executor = tool_executor or DEFAULT_TOOL_EXECUTOR
+        self._planner_executor = planner_executor or DEFAULT_PLANNER_EXECUTOR
+
+    def _invoke_planner_step(
+        self,
+        *,
+        interpreted: Mapping[str, Any],
+        state: Mapping[str, Any],
+        tool_schemas: list[dict[str, Any]],
+        remaining_sec: float,
+        label: str,
+    ) -> dict[str, Any]:
+        """在整體請求 deadline 約束下呼叫 Planner（非確定性或自訂 Planner 一律經跨請求有界執行器隔離）。"""
+        def _call() -> dict[str, Any]:
+            kwargs: dict[str, Any] = {
+                "interpreted": interpreted,
+                "state": state,
+                "tool_schemas": tool_schemas,
+            }
+            try:
+                sig = inspect.signature(self._planner.next_action)
+                if "timeout_sec" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    kwargs["timeout_sec"] = remaining_sec
+            except (TypeError, ValueError):
+                pass
+            return self._planner.next_action(**kwargs)
+
+        # 純確定性 RuleOnlyPlanner 無 I/O 且 <1ms，直接同步執行；所有 LLM 或自訂 Planner 強制受 wall-clock deadline 保護
+        if type(self._planner) is RuleOnlyPlanner:
+            return _call()
+        return self._planner_executor.run_with_deadline(
+            _call,
+            timeout_sec=remaining_sec,
+            label=label,
+        )
 
     def run(
         self,
@@ -51,8 +104,14 @@ class AirGuardAgent:
         trace_id: str | None = None,
     ) -> dict[str, Any]:
         """執行單次查詢，回傳嚴格符合 `docs/schemas/report.schema.json` 的結構化回覆。"""
-        tid = trace_id or f"ag-{uuid.uuid4().hex[:12]}"
+        tid = redact_sensitive_text(str(trace_id)[:64]) if trace_id else f"ag-{uuid.uuid4().hex[:12]}"
         generated_at = datetime.now(UTC).isoformat()
+        effective_request_timeout = (
+            float(self._request_timeout_sec)
+            if self._request_timeout_sec is not None
+            else max(DEFAULT_REQUEST_TIMEOUT_SEC, float(self._timeout_sec))
+        )
+        request_deadline = time.monotonic() + effective_request_timeout
 
         try:
             interpreted = interpret_query(request)
@@ -80,7 +139,12 @@ class AirGuardAgent:
             self._provider,
             max_tool_calls=self._max_tool_calls,
             timeout_sec=self._timeout_sec,
-            request_timeout_sec=self._request_timeout_sec,
+            request_timeout_sec=effective_request_timeout,
+            request_deadline=request_deadline,
+            executor=self._tool_executor,
+            request_as_of_utc=interpreted["as_of_utc"],
+            request_population_group=interpreted["population_group"],
+            max_aqi_age_hours=self._max_aqi_age_hours,
             trace_id=tid,
         )
         tool_schemas = registry.get_tool_schemas()
@@ -106,6 +170,7 @@ class AirGuardAgent:
             "limitations": [],
             "sources": [],
             "llm_failed_reason": None,
+            "request_timed_out": False,
             "rejected_tool_attempts": [],
         }
 
@@ -130,15 +195,33 @@ class AirGuardAgent:
                 "如需隔日或超過 6 小時之大尺度空氣品質背景參考，請查詢環境部空氣品質監測網官方預報（與本系統測站級 1／3／6h PM2.5 模型尺度不同，不可混用）。"
             )
 
-        # 受控 Planner 工具呼叫迴圈（保留最後 1 次額度給強制 verify_output）
+        # 受控 Planner 工具呼叫迴圈（全程與工具共用同一 request_deadline；保留最後 1 次額度給強制 verify_output）
         max_planner_steps = max(1, self._max_tool_calls - 1)
-        for _ in range(max_planner_steps):
+        for step_num in range(1, max_planner_steps + 1):
+            remaining_req = request_deadline - time.monotonic()
+            if remaining_req <= 0.0:
+                state["request_timed_out"] = True
+                state["limitations"].append("整體請求已超過時間上限（request_timeout），中止後續規劃與工具呼叫。")
+                break
+
             try:
-                action = self._planner.next_action(
+                action = self._invoke_planner_step(
                     interpreted=interpreted,
                     state=state,
                     tool_schemas=tool_schemas,
+                    remaining_sec=remaining_req,
+                    label=f"plan-{step_num}",
                 )
+            except TimeoutError:
+                state["request_timed_out"] = True
+                state["llm_failed_reason"] = "request_timeout"
+                state["limitations"].append("規劃器／LLM 執行超過整體請求 deadline（request_timeout），已中止規劃並安全降級。")
+                break
+            except _ToolWorkerPoolExhaustedError:
+                state["request_timed_out"] = True
+                state["llm_failed_reason"] = "planner_worker_pool_exhausted"
+                state["limitations"].append("跨請求規劃器執行緒配額已滿（planner_worker_pool_exhausted），已安全降級。")
+                break
             except LLMUnavailableError as exc:
                 state["llm_failed_reason"] = redact_sensitive_text(str(exc))
                 state["limitations"].append(f"外部或模擬 LLM 規劃器不可用（{state['llm_failed_reason']}），已安全降級停止編排。")
@@ -157,7 +240,21 @@ class AirGuardAgent:
                 state["limitations"].append(f"已攔截非法或越權工具呼叫：{safe_tool_name}（{res.get('reason')}）。")
                 continue
 
+            if res.get("reason") == "population_group_override_rejected":
+                state["rejected_tool_attempts"].append({"tool_name": safe_tool_name, "reason": "population_group_override_rejected"})
+                for lim in res.get("limitations") or []:
+                    if lim not in state["limitations"]:
+                        state["limitations"].append(lim)
+                if interpreted["population_group"] == "unspecified":
+                    state["early_stop_status"] = "needs_input"
+                    prompt_msg = "請確認活動對象為「一般民眾（general）」或「敏感族群（sensitive）」，以提供對應之環境部官方活動指引。"
+                    if prompt_msg not in state["clarification_prompts"]:
+                        state["clarification_prompts"].append(prompt_msg)
+                    break
+                continue
+
             if res.get("reason") in {"request_timeout", "tool_worker_pool_exhausted"}:
+                state["request_timed_out"] = True
                 state["limitations"].append(f"工具執行逾時或受執行緒上限保護而中止：{safe_tool_name}（{res.get('reason')}）。")
                 if not state.get("aqi_fetched"):
                     state["early_stop_status"] = "unavailable"
@@ -180,7 +277,7 @@ class AirGuardAgent:
             trace_id=tid,
         )
 
-        # 強制執行確定性 verify_output（繞過 LLM、不可關閉）
+        # 強制執行確定性 verify_output（繞過 LLM、不受 request_timeout 阻擋、不可關閉）
         ver_res = registry.execute(
             "verify_output",
             {"response": response, "tool_evidence": tool_evidence},
@@ -194,7 +291,13 @@ class AirGuardAgent:
                 msg = f"輸出安全檢核攔截（{v['code']}）：{v['message']}"
                 if msg not in response["limitations"]:
                     response["limitations"].append(msg)
-            if target_status == "unavailable":
+            if target_status == "needs_input":
+                response["official_guidance"] = None
+                response["recommendation"] = None
+                prompt_msg = "請確認活動對象為「一般民眾（general）」或「敏感族群（sensitive）」，以提供對應之環境部官方活動指引。"
+                if prompt_msg not in response["clarification_prompts"]:
+                    response["clarification_prompts"].append(prompt_msg)
+            elif target_status == "unavailable":
                 response["recommendation"] = None
                 response["forecasts"] = []
                 response["considered_windows"] = []
@@ -491,9 +594,31 @@ class AirGuardAgent:
         considered_windows = list(win_res.get("windows") or [])
         exposure_out = state.get("exposure_result")
 
-        # 決定最終狀態（嚴格依安全優先序：LLM 故障／不可用 > 超時距 > 需補充條件 > 部分可用 > 正常）
+        # 決定最終狀態（嚴格依安全優先序：LLM 故障／不可用 > 超時距 > 需補充條件 > 請求逾時／部分可用 > 正常）
         status = "ok"
         partial_reasons: list[str] = []
+
+        # 獨立評估官方 AQI 時效（即使 LLM 未呼叫 get_official_guidance，過期或快取 AQI 也不得標記為 ok/live）
+        aqi_freshness_unavailable_reason: str | None = None
+        if official_aqi_out is not None:
+            if official_aqi_out.get("is_cached"):
+                official_aqi_out["freshness_status"] = "cached_historical"
+                aqi_freshness_unavailable_reason = "目前僅有歷史快取官方 AQI，不得冒充即時官方發布值。"
+            elif official_aqi_out.get("published_at_utc") is not None:
+                try:
+                    pub_dt = _timestamp(official_aqi_out["published_at_utc"])
+                    ref_dt = _timestamp(interpreted["as_of_utc"])
+                    age_h = (ref_dt - pub_dt).total_seconds() / 3600.0
+                    if age_h > self._max_aqi_age_hours:
+                        official_aqi_out["freshness_status"] = "stale"
+                        aqi_freshness_unavailable_reason = (
+                            f"官方 AQI 發布時間距原始查詢基準已逾 {round(age_h, 2)} 小時（上限 {self._max_aqi_age_hours} 小時），不得冒充即時狀態。"
+                        )
+                    elif age_h < -0.5:
+                        official_aqi_out["freshness_status"] = "timestamp_inconsistent"
+                        partial_reasons.append("官方 AQI 發布時間晚於查詢基準時間，資料時序異常。")
+                except (DataError, ValueError):
+                    aqi_freshness_unavailable_reason = "官方 AQI 發布時間格式無效，已安全降級。"
 
         if state.get("llm_failed_reason"):
             status = "unavailable"
@@ -508,8 +633,25 @@ class AirGuardAgent:
                     note="官方長期空氣品質背景參考（非本系統 1/3/6h 測站模型）",
                 )
                 sources = list(state["sources"])
+        elif aqi_freshness_unavailable_reason is not None:
+            status = "unavailable"
+            if aqi_freshness_unavailable_reason not in limitations:
+                limitations.append(aqi_freshness_unavailable_reason)
+        elif interpreted["population_group"] == "unspecified":
+            status = "needs_input"
+            prompt_msg = "請確認活動對象為「一般民眾（general）」或「敏感族群（sensitive）」，以提供對應之環境部官方活動指引。"
+            if prompt_msg not in clarifications:
+                clarifications.append(prompt_msg)
+            lim_msg = "尚未指定一般民眾或敏感族群；依安全規範不推測個人健康條件，請確認適用族群。"
+            if lim_msg not in limitations:
+                limitations.append(lim_msg)
         else:
             # 檢查各種應降級為 partial 的安全或資料限制情境
+            if state.get("request_timed_out"):
+                if official_aqi_out is None:
+                    status = "unavailable"
+                else:
+                    partial_reasons.append("整體請求已達時間上限（request_timeout），僅回傳逾時前已驗證之部分結果。")
             if official_aqi_out and official_aqi_out.get("published_at_utc") is None:
                 partial_reasons.append("官方 AQI 發布時間未知（unknown），不以擷取時間代替。")
             if guid_res.get("status") == "partial":

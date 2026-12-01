@@ -8,11 +8,12 @@
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 from datetime import datetime
+import inspect
 import math
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Protocol, Sequence
+import threading
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from ..baselines import ALLOWED_HORIZONS, _require_aware_utc
 from ..ml import (
@@ -278,6 +279,7 @@ class LiveW1W3ToolProvider:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(float(timeout)) or float(timeout) <= 0:
             raise ValueError("timeout 必須為有限正數")
         self._client = client
+        self._client_init_lock = threading.Lock()
         self._env_file = env_file
         self._timeout = float(timeout)
         self._forecast_service = forecast_service
@@ -294,24 +296,30 @@ class LiveW1W3ToolProvider:
             raise ValueError("timeout_sec 必須為有限正數")
         return max(0.001, min(self._timeout, float(timeout_sec)))
 
-    def _get_client(self, *, timeout_sec: float | None = None) -> MOENVClient:
-        eff_timeout = self._resolve_effective_timeout(timeout_sec)
+    def _get_client(self) -> MOENVClient:
         if self._client is None:
-            self._client = MOENVClient(timeout=eff_timeout, env_file=self._env_file)
+            with self._client_init_lock:
+                if self._client is None:
+                    self._client = MOENVClient(timeout=self._timeout, env_file=self._env_file)
         return self._client
 
-    @contextmanager
-    def _client_with_timeout(self, timeout_sec: float | None = None) -> Iterator[MOENVClient]:
-        eff_timeout = self._resolve_effective_timeout(timeout_sec)
-        client = self._get_client(timeout_sec=eff_timeout)
-        prev_timeout = getattr(client, "timeout", None)
-        if hasattr(client, "timeout"):
-            client.timeout = eff_timeout
+    @staticmethod
+    def _call_client_method(
+        method: Callable[..., Any],
+        *args: Any,
+        timeout: float,
+        **kwargs: Any,
+    ) -> Any:
+        """以每次請求獨立 timeout 參數呼叫 client，絕不修改共享 client.timeout 屬性以避免並行競態。"""
         try:
-            yield client
-        finally:
-            if prev_timeout is not None and hasattr(client, "timeout"):
-                client.timeout = prev_timeout
+            sig = inspect.signature(method)
+            if "timeout" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs["timeout"] = timeout
+        except (TypeError, ValueError):
+            pass
+        return method(*args, **kwargs)
 
     def _get_forecast_service(self) -> PM25ForecastService | None:
         if self._forecast_service is not None:
@@ -329,8 +337,14 @@ class LiveW1W3ToolProvider:
     ) -> dict[str, Any]:
         now_iso = datetime.now(UTC).isoformat()
         try:
-            with self._client_with_timeout(timeout_sec) as client:
-                payload = client.fetch("AQX_P_07", limit=min(limit, 1000))
+            eff_timeout = self._resolve_effective_timeout(timeout_sec)
+            client = self._get_client()
+            payload = self._call_client_method(
+                client.fetch,
+                "AQX_P_07",
+                timeout=eff_timeout,
+                limit=min(limit, 1000),
+            )
             stations = parse_stations(payload, county=county)
             return {
                 "status": "ok",
@@ -354,8 +368,14 @@ class LiveW1W3ToolProvider:
         now_iso = datetime.now(UTC).isoformat()
         try:
             sid = validate_station_id(station_id)
-            with self._client_with_timeout(timeout_sec) as client:
-                payload = client.fetch("AQX_P_432", limit=1000)
+            eff_timeout = self._resolve_effective_timeout(timeout_sec)
+            client = self._get_client()
+            payload = self._call_client_method(
+                client.fetch,
+                "AQX_P_432",
+                timeout=eff_timeout,
+                limit=1000,
+            )
             rows = parse_aqi(payload, station_id=sid)
             if not rows:
                 return {
@@ -397,14 +417,17 @@ class LiveW1W3ToolProvider:
         now_iso = datetime.now(UTC).isoformat()
         try:
             sid = validate_station_id(station_id)
-            with self._client_with_timeout(timeout_sec) as client:
-                fetched = client.fetch_pages(
-                    "AQX_P_13",
-                    limit=500,
-                    max_pages=1,
-                    station_id=sid,
-                    item_eng_name="PM2.5",
-                )
+            eff_timeout = self._resolve_effective_timeout(timeout_sec)
+            client = self._get_client()
+            fetched = self._call_client_method(
+                client.fetch_pages,
+                "AQX_P_13",
+                timeout=eff_timeout,
+                limit=500,
+                max_pages=1,
+                station_id=sid,
+                item_eng_name="PM2.5",
+            )
             rows = parse_hourly_pm25(
                 fetched["records"],
                 on_duplicate="dedup_identical",

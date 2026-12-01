@@ -20,6 +20,7 @@ from .planners import (
 )
 from .tools import (
     ALLOWLISTED_TOOLS,
+    BoundedTimeoutExecutor,
     ToolRegistry,
     compare_windows_conservative,
     detect_prompt_injection,
@@ -32,6 +33,7 @@ from .tools import (
 __all__ = [
     "ALLOWLISTED_TOOLS",
     "AirGuardAgent",
+    "BoundedTimeoutExecutor",
     "DataToolProvider",
     "EFFECTIVE_DATE",
     "LLMToolPlanner",
