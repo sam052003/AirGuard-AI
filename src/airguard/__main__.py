@@ -58,17 +58,20 @@ def _load_offline_input(input_path: Path, dataset: str, station_id: str | None) 
     synthetic = is_synthetic_payload(path=input_path, payload=payload)
     data_origin = "synthetic" if synthetic else "local_unverified"
     source_id = f"{data_origin}_{dataset.lower()}"
+    official_origin_evidence = "synthetic_test_data" if synthetic else "none_unverified_local_file"
     authenticity_note = (
         "Synthetic fixture for offline testing only; NOT official MOENV observations."
         if synthetic
-        else "Local JSON without verified MOENV raw snapshot manifest; NOT verified official snapshot."
+        else "Local JSON without raw snapshot manifest; neither snapshot integrity nor official origin is verified."
     )
     provenance = {
         "dataset_schema": dataset,
         "source_id": source_id,
         "source_url": None,
         "data_origin": data_origin,
-        "official_verified": False,
+        "snapshot_integrity_verified": False,
+        "official_origin_independently_verified": False,
+        "official_origin_evidence": official_origin_evidence,
         "authenticity_note": authenticity_note,
         "query_params_without_api_key": {"input": str(input_path)},
         "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -135,7 +138,9 @@ def main(argv: list[str] | None = None) -> int:
             provenance = fetched["provenance"]
             provenance.setdefault("dataset_schema", args.dataset)
             provenance.setdefault("data_origin", "official_live_api")
-            provenance.setdefault("official_verified", True)
+            provenance.setdefault("snapshot_integrity_verified", bool(args.raw_dir))
+            provenance.setdefault("official_origin_independently_verified", False)
+            provenance.setdefault("official_origin_evidence", "moenv_live_api_session")
 
         duplicate_log: list[dict[str, Any]] = []
         if args.dataset == "AQX_P_13":
@@ -173,7 +178,13 @@ def main(argv: list[str] | None = None) -> int:
             "records": len(rows),
             "mode": "live" if args.live else "offline",
             "data_origin": provenance.get("data_origin", "local_unverified"),
-            "official_verified": bool(provenance.get("official_verified", False)),
+            "snapshot_integrity_verified": bool(provenance.get("snapshot_integrity_verified", False)),
+            "official_origin_independently_verified": bool(
+                provenance.get("official_origin_independently_verified", False)
+            ),
+            "official_origin_evidence": provenance.get(
+                "official_origin_evidence", "none_unverified_local_file"
+            ),
             "parsing_options": {
                 "on_duplicate": args.on_duplicate if args.dataset == "AQX_P_13" else None,
                 "max_valid_pm25_ug_m3": effective_max_pm25 if args.dataset != "AQX_P_07" else None,

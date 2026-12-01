@@ -5,7 +5,7 @@
 **第二組｜組長：林宏陽（7115056179）｜組員：蔡明憲（7115056013）、許鈵昆（8114056002）**  
 **研究與設計修訂：2026-11-24｜版本：v3（依公開資料重新收斂可實作範圍）**
 
-> **目前為 W2 PM2.5 Baseline 完成、待進入 W3 ML 模型開發階段**：已完成 W1 環境部 `AQX_P_07`、`AQX_P_432`、`AQX_P_488`、`AQX_P_13` 欄位核實與原始快照重算、W2 `Persistence`／`Seasonal Naive (24h)` 1／3／6h 時序切分（70/15/15＋Frozen Split Manifest 預設密封 Test）與臺中 6 站前向回測（詳見 [docs/w2-baseline-results.md](docs/w2-baseline-results.md)），以及 30 項離線單元測試；W3 ML 模型（Ridge／RF／XGBoost）、Agent、Web 與正式 Demo 尚未開發。原始與 v3 提案文件均保留於 `docs/proposal/`。
+> **目前為 W2 PM2.5 Baseline 完成、待進入 W3 ML 模型開發階段**：已完成 W1 環境部 `AQX_P_07`、`AQX_P_432`、`AQX_P_488`、`AQX_P_13` 欄位核實與原始快照重算、W2 `Persistence`／`Seasonal Naive (24h)` 1／3／6h 時序切分（70/15/15＋版本化 Frozen Split Manifest 強制驗證解封）與臺中 6 站前向回測（詳見 [docs/w2-baseline-results.md](docs/w2-baseline-results.md)），以及 32 項離線單元測試；W3 ML 模型（Ridge／RF／XGBoost）、Agent、Web 與正式 Demo 尚未開發。原始與 v3 提案文件均保留於 `docs/proposal/`。
 
 ## 1. 專題定位
 
@@ -84,15 +84,15 @@ LLM 解析情境與呼叫白名單工具，**數值運算、模型推論、官�
 - [版本變更記錄](docs/decisions/2026-11-24-scope-decision.md) — 說明為何取消路線導航必做承諾。
 - [myplan 文件索引](myplan/README.md) — 後續原始摘要與研究需求的重新整合。
 
-**目前狀態**：W1 資料處理與 W2 Baseline 回測已完成 30 項離線單元測試，並於本機透過 `data/raw/` 原始快照完成臺中 6 站（優先試點西屯 `32`）的 1／3／6h `Persistence` 與 `Seasonal Naive (24h)` 時序回測（詳見 [W2 實測報告](docs/w2-baseline-results.md)）；GitHub Actions CI 僅執行離線合成 fixture 測試；W3 ML 模型（Ridge／RF／XGBoost）、Agent 與 Web Demo 尚未開發。
+**目前狀態**：W1 資料處理與 W2 Baseline 回測已完成 32 項離線單元測試，並於本機透過 `data/raw/` 原始快照完成臺中 6 站（優先試點西屯 `32`）的 1／3／6h `Persistence` 與 `Seasonal Naive (24h)` 時序回測（詳見 [W2 實測報告](docs/w2-baseline-results.md) 與版本化切分鎖 [w2_frozen_split_manifest_site32.json](experiments/w2_frozen_split_manifest_site32.json)）；GitHub Actions CI 僅執行離線合成 fixture 測試；W3 ML 模型（Ridge／RF／XGBoost）、Agent 與 Web Demo 尚未開發。
 
 
 ## 8. W1／W2 官方資料接入、環境變數與 Baseline 回測（2026-12-01）
 
 - **已寫程式與測試**：
-  - W1：環境部 `AQX_P_07` 測站座標解析、`AQX_P_432` 與 `AQX_P_488` 的官方 AQI／當小時 PM2.5／移動平均 PM2.5 分離、`AQX_P_13` 的 24 小時寬表轉長表、分頁擷取與嚴格白名單 `filters` 驗證、原始分頁回應快照保存（`--raw-dir`）與離線重算（`--input <raw_dir>`，含 `manifest.source_id` 資料集一致檢查）、來源真偽標記（`official_snapshot_verified`／`local_unverified`／`synthetic`）、同站同時刻重複紀錄策略、每站×每月完整率（嚴格區分完整首尾日曆月、日曆涵蓋率≥80%月與局部視窗月）、有限正數 QC 門檻與嚴格標準 JSON（`allow_nan=False`）及 `.env` 環境變數載入與 Key 保護。
-  - W2：`src/airguard/baselines.py` 實作 `1/3/6h` `Persistence` 與 `Seasonal Naive (24h)`、依明確時區 UTC timestamp 防洩漏查詢、目標時間先後 70／15／15 切分、Frozen Split Manifest（`--save-split-manifest`／`--split-manifest`）、預設密封測試集（須明示 `--evaluate-test` 才解封）、Validation 5 折 rolling-origin、共同有效樣本（matched pairs）公平比較、Skill Score 與 CSV／JSON 報告輸出。
-- **30 項離線測試已通過**；`data/fixtures/` 內均為**合成測試資料，不是官方監測結果**。
+  - W1：環境部 `AQX_P_07` 測站座標解析、`AQX_P_432` 與 `AQX_P_488` 的官方 AQI／當小時 PM2.5／移動平均 PM2.5 分離、`AQX_P_13` 的 24 小時寬表轉長表、分頁擷取與嚴格白名單 `filters` 驗證、原始分頁回應快照保存（`--raw-dir`）與離線重算（`--input <raw_dir>`，含 `manifest.source_id` 資料集一致檢查）、分離檔案完整性（`snapshot_integrity_verified`）與官方來源證據（`official_origin_evidence`，離線快照不宣稱已獨立加密核實官方來源）、同站同時刻重複紀錄策略、每站×每月完整率（嚴格區分完整首尾日曆月、日曆涵蓋率≥80%月與局部視窗月）、有限正數 QC 門檻與嚴格標準 JSON（`allow_nan=False`）及 `.env` 環境變數載入與 Key 保護。
+  - W2：`src/airguard/baselines.py` 實作 `1/3/6h` `Persistence` 與 `Seasonal Naive (24h)`、依明確時區 UTC timestamp 防洩漏查詢、目標時間先後 70／15／15 切分、版本化 Frozen Split Manifest（`w2.split.v2`，完整鎖定多來源 SHA256、每站正規化序列 SHA256、站點集合、QC 參數與 UTC 切分邊界）、預設密封測試集（`--evaluate-test` 強制驗證既有 `--split-manifest` 且禁止同時 `--save-split-manifest`）、Validation 5 折 rolling-origin、共同有效樣本（matched pairs）公平比較、Skill Score 與 CSV／JSON 報告輸出。
+- **32 項離線測試已通過**；`data/fixtures/` 內均為**合成測試資料，不是官方監測結果**。
 - **本機已完成真實 API 驗證與 W2 Baseline 實測**：確認臺中市 6 座官方測站（豐原 `28`、沙鹿 `29`、大里 `30`、忠明 `31`、西屯 `32`、臺灣大道 `88`）；西屯站 `32`（`2024-03-11`～`2026-11-23`，33 個涵蓋月份含 28 個完整首尾日曆月、3 個缺首尾日但日曆完整率≥80%月與 2 個首尾邊界月）於 Frozen Test 共同有效樣本（`n=3,297..3,298`）之 Persistence MAE 為 `2.765 / 3.722 / 4.443 μg/m³`（1/3/6h），優於 24h Seasonal Naive（`5.232 / 5.236 / 5.245 μg/m³`）。
 - **未完成／待後續階段**：W3 Ridge／Random Forest／XGBoost、Agent、Web 介面。不能將 W2 Baseline 等同 W3 ML 或 P0 全部功能完成。
 - 詳見 [W1 驗證報告](docs/w1-data-integration.md) 與 [W2 Baseline 實測報告](docs/w2-baseline-results.md)；Python 3.10+。
@@ -125,11 +125,11 @@ py -m airguard --dataset AQX_P_13 --live --station-id 32 --limit 500 --max-pages
 # 不需網路與 API Key，直接由本機原始回應快照驗證 SHA256 並重算一致的品質報告
 py -m airguard --dataset AQX_P_13 --input data/raw/aqx_p_13_site32 --station-id 32 --on-duplicate dedup_identical
 
-# 執行 W2 Baseline（預設密封 Test，僅評分 Train/Validation 並建立 Frozen Split Manifest）
-py -m airguard.baselines --input data/raw/aqx_p_13_site32 --station-id 32 --on-duplicate dedup_identical --save-split-manifest experiments/outputs/w2_site32/frozen_split_manifest.json --output-dir experiments/outputs/w2_site32_dev
+# 執行 W2 Baseline（開發模式：預設密封 Test，並核對版本化 Frozen Split Manifest）
+py -m airguard.baselines --input data/raw/aqx_p_13_site32 --station-id 32 --on-duplicate dedup_identical --split-manifest experiments/w2_frozen_split_manifest_site32.json --output-dir experiments/outputs/w2_site32_dev
 
-# 驗證 Frozen Split Manifest 並明示 --evaluate-test 執行最終測試集評分
-py -m airguard.baselines --input data/raw/aqx_p_13_site32 --station-id 32 --on-duplicate dedup_identical --split-manifest experiments/outputs/w2_site32/frozen_split_manifest.json --evaluate-test --output-dir experiments/outputs/w2_site32
+# 驗證版本化 Frozen Split Manifest 並明示 --evaluate-test 執行最終測試集評分
+py -m airguard.baselines --input data/raw/aqx_p_13_site32 --station-id 32 --on-duplicate dedup_identical --split-manifest experiments/w2_frozen_split_manifest_site32.json --evaluate-test --output-dir experiments/outputs/w2_site32
 ```
 
 

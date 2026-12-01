@@ -2,12 +2,13 @@
 
 嚴格遵守：
 - 預測標的為官方 AQX_P_13 測站逐時 PM2.5（μg/m³），不混用官方 AQI 或移動平均 PM2.5_AVG。
-- 嚴格區分資料來源真偽：僅經 manifest + page bytes SHA256 驗證之原始快照才標為 official_snapshot_verified；
-  一般本機 JSON/JSONL 標為 local_unverified，合成測試資料標為 synthetic（不得偽造官方 URL 或實測身份）。
+- 明確分離「檔案完整性驗證（snapshot_integrity_verified）」與「官方來源證據（official_origin_evidence）」：
+  本機快照 SHA256 一致僅代表與既有 manifest 內容一致，不代表已獨立加密驗證為官方 API 回應（official_origin_independently_verified 恆為 false）。
 - 所有預測僅使用觀測時間 <= origin_at (t) 的歷史資料，嚴禁未來資訊洩漏。
 - Seasonal Naive 依真實 UTC timestamp 查詢 t + h - 24h，絕不使用壓縮列索引偏移。
-- 開發與 CI 預設僅評分 train 與 validation（Frozen Test 預設密封），須明確傳入 --evaluate-test 才執行最終測試集評分；
-  並支援 --save-split-manifest / --split-manifest 鎖定資料 SHA256、QC 門檻與 UTC 切分邊界。
+- 開發與 CI 預設僅評分 train 與 validation（Frozen Test 預設密封）；
+  啟用 --evaluate-test 時**強制**提供既有 --split-manifest 並禁止同時覆蓋鎖（--save-split-manifest），
+  完整核對全部輸入來源 SHA256、每站正規化序列 SHA256、站點集合、QC 參數與 UTC 切分邊界。
 - 缺值、無效值或未觀測時槽絕不補 0 或內插；Skill 分母為 0 或無共同樣本時回傳 null + reason。
 - 歷史資料無真實發布延遲時間戳，所有回測一律標記 backtest_mode="reconstructed_from_observed_at"。
 """
@@ -45,10 +46,10 @@ from .moenv import (
 ALLOWED_HORIZONS: tuple[int, ...] = (1, 3, 6)
 SEASONAL_PERIOD_HOURS = 24
 BASELINE_MODELS: tuple[str, ...] = ("persistence", "seasonal_naive_24h")
-ALLOWED_SOURCE_KINDS: tuple[str, ...] = ("auto", "official_snapshot", "local_unverified", "synthetic")
+ALLOWED_SOURCE_KINDS: tuple[str, ...] = ("auto", "local_snapshot", "local_unverified", "synthetic")
 ELEVATED_PM25_THRESHOLD_UG_M3 = 35.5
-W2_SCHEMA_VERSION = "w2.v1"
-SPLIT_MANIFEST_VERSION = "w2.split.v1"
+W2_SCHEMA_VERSION = "w2.v2"
+SPLIT_MANIFEST_VERSION = "w2.split.v2"
 
 
 class DataLeakageError(ValueError):
@@ -175,50 +176,53 @@ def _apply_source_kind_policy(
     provenance: dict[str, Any],
     *,
     source_kind: str,
-    is_verified_snapshot: bool,
+    is_integrity_verified_snapshot: bool,
     detected_synthetic: bool,
 ) -> dict[str, Any]:
-    """依來源真偽與 --source-kind 政策設定 data_origin、official_verified、source_id 與 source_url。"""
+    """明確分離檔案完整性（snapshot_integrity_verified）與官方來源證據（official_origin_evidence）。
+
+    本機離線快照與檔案之 official_origin_independently_verified 恆為 False（因無官方數位簽章）。
+    """
     if source_kind not in ALLOWED_SOURCE_KINDS:
         raise ValueError(f"不支援的 source_kind：{source_kind}（允許 {ALLOWED_SOURCE_KINDS}）")
     updated = dict(provenance)
     updated["dataset_schema"] = "AQX_P_13"
+    updated["snapshot_integrity_verified"] = bool(is_integrity_verified_snapshot)
+    updated["official_origin_independently_verified"] = False
 
-    if source_kind == "official_snapshot":
-        if not is_verified_snapshot or detected_synthetic:
+    if source_kind == "local_snapshot":
+        if not is_integrity_verified_snapshot or detected_synthetic:
             raise DataError(
-                "無法將非驗證原始快照或合成資料標記為 official_snapshot；僅接受含 manifest.json 與原始分頁 SHA256 之非合成快照"
+                "無法將非原始快照或合成資料標記為 local_snapshot；僅接受具 manifest.json 與原始分頁 SHA256 驗證之非合成快照"
             )
-        updated["data_origin"] = "official_snapshot_verified"
-        updated["official_verified"] = True
-        updated["source_id"] = "AQX_P_13"
+        updated["data_origin"] = "local_snapshot_integrity_verified"
+        updated.setdefault("official_origin_evidence", "unverified_local_manifest_claim")
         return updated
 
     if source_kind == "synthetic" or (source_kind == "auto" and detected_synthetic):
         updated["data_origin"] = "synthetic"
-        updated["official_verified"] = False
         updated["source_id"] = "synthetic_aqx_p_13"
         updated["source_url"] = None
         updated["license_notes"] = None
+        updated["official_origin_evidence"] = "synthetic_test_data"
         updated["authenticity_note"] = (
-            "Synthetic fixture for offline testing only; NOT official MOENV observations."
+            "Synthetic fixture/snapshot for offline testing only; NOT official MOENV observations."
         )
         return updated
 
-    if source_kind == "local_unverified" or not is_verified_snapshot:
+    if source_kind == "local_unverified" or not is_integrity_verified_snapshot:
         updated["data_origin"] = "local_unverified"
-        updated["official_verified"] = False
         updated["source_id"] = "local_unverified_aqx_p_13"
         updated["source_url"] = None
+        updated["official_origin_evidence"] = "none_unverified_local_file"
         updated["authenticity_note"] = (
-            "Local JSON/JSONL without verified MOENV raw snapshot manifest; NOT verified official snapshot."
+            "Local JSON/JSONL without raw snapshot manifest; neither snapshot integrity nor official origin is verified."
         )
         return updated
 
-    # source_kind == "auto" and is_verified_snapshot and not detected_synthetic
-    updated["data_origin"] = "official_snapshot_verified"
-    updated["official_verified"] = True
-    updated["source_id"] = "AQX_P_13"
+    # source_kind == "auto" and is_integrity_verified_snapshot and not detected_synthetic
+    updated["data_origin"] = "local_snapshot_integrity_verified"
+    updated.setdefault("official_origin_evidence", "unverified_local_manifest_claim")
     return updated
 
 
@@ -284,19 +288,21 @@ def _load_normalized_jsonl(
         })
     rows.sort(key=lambda r: (r["station_id"], r["observed_at_utc"]))
     detected_synthetic = is_synthetic_payload(path=jsonl_path, payload=rows)
+    unique_stations = sorted({r["station_id"] for r in rows})
     base_prov = {
         "query_params_without_api_key": {"input": str(jsonl_path), "input_format": "normalized_jsonl"},
         "retrieved_at_utc": datetime.now(UTC).isoformat(),
         "sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "record_count": len(rows),
-        "station_id": target_station or (rows[0]["station_id"] if len({r["station_id"] for r in rows}) == 1 else None),
+        "station_id": target_station or (unique_stations[0] if len(unique_stations) == 1 else None),
+        "station_ids_present": unique_stations,
         "license_notes": LICENSE_NOTES,
         "schema_version": W2_SCHEMA_VERSION,
     }
     provenance = _apply_source_kind_policy(
         base_prov,
         source_kind=source_kind,
-        is_verified_snapshot=False,
+        is_integrity_verified_snapshot=False,
         detected_synthetic=detected_synthetic,
     )
     return rows, provenance
@@ -310,7 +316,7 @@ def load_hourly_pm25_source(
     max_valid_pm25_ug_m3: float | None = MAX_VALID_PM25_UG_M3,
     source_kind: str = "auto",
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
-    """從 W1 原始快照目錄／manifest.json、AQX_P_13 JSON 或正規化 JSONL 載入逐時 PM2.5 資料並標記來源真偽。"""
+    """從 W1 原始快照目錄／manifest.json、AQX_P_13 JSON 或正規化 JSONL 載入逐時 PM2.5 資料並分離完整性與來源證據。"""
     if on_duplicate not in ALLOWED_DUPLICATE_POLICIES:
         raise ValueError(f"不支援的重複資料處理策略：{on_duplicate}")
     if source_kind not in ALLOWED_SOURCE_KINDS:
@@ -329,10 +335,12 @@ def load_hourly_pm25_source(
             max_valid_pm25_ug_m3=max_pm25,
         )
         detected_synthetic = snapshot["provenance"].get("data_origin") == "synthetic"
+        prov_with_stations = dict(snapshot["provenance"])
+        prov_with_stations["station_ids_present"] = sorted({r["station_id"] for r in rows})
         provenance = _apply_source_kind_policy(
-            snapshot["provenance"],
+            prov_with_stations,
             source_kind=source_kind,
-            is_verified_snapshot=True,
+            is_integrity_verified_snapshot=True,
             detected_synthetic=detected_synthetic,
         )
         return rows, provenance, duplicate_log
@@ -358,10 +366,12 @@ def load_hourly_pm25_source(
             max_valid_pm25_ug_m3=max_pm25,
         )
         detected_synthetic = snapshot["provenance"].get("data_origin") == "synthetic"
+        prov_with_stations = dict(snapshot["provenance"])
+        prov_with_stations["station_ids_present"] = sorted({r["station_id"] for r in rows})
         provenance = _apply_source_kind_policy(
-            snapshot["provenance"],
+            prov_with_stations,
             source_kind=source_kind,
-            is_verified_snapshot=True,
+            is_integrity_verified_snapshot=True,
             detected_synthetic=detected_synthetic,
         )
         return rows, provenance, duplicate_log
@@ -374,37 +384,70 @@ def load_hourly_pm25_source(
         max_valid_pm25_ug_m3=max_pm25,
     )
     detected_synthetic = is_synthetic_payload(path=input_path, payload=payload)
-    unique_stations = {r["station_id"] for r in rows}
+    unique_stations = sorted({r["station_id"] for r in rows})
     base_prov = {
         "query_params_without_api_key": {"input": str(input_path), "input_format": "aqx_p_13_json"},
         "retrieved_at_utc": datetime.now(UTC).isoformat(),
         "sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "record_count": len(rows),
-        "station_id": validated_station or (next(iter(unique_stations)) if len(unique_stations) == 1 else None),
+        "station_id": validated_station or (unique_stations[0] if len(unique_stations) == 1 else None),
+        "station_ids_present": unique_stations,
         "license_notes": LICENSE_NOTES,
         "schema_version": W2_SCHEMA_VERSION,
     }
     provenance = _apply_source_kind_policy(
         base_prov,
         source_kind=source_kind,
-        is_verified_snapshot=False,
+        is_integrity_verified_snapshot=False,
         detected_synthetic=detected_synthetic,
     )
     return rows, provenance, duplicate_log
 
 
-def summarize_data_origin(provenances: Sequence[Mapping[str, Any]]) -> tuple[str, bool]:
-    """彙整所有輸入來源的 data_origin 與 official_verified 布林狀態。"""
+def summarize_data_origin(provenances: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """彙整所有輸入來源的 data_origin、檔案完整性（snapshot_integrity_verified）與官方來源證據等級。"""
+    if not provenances:
+        return {
+            "data_origin": "local_unverified",
+            "snapshot_integrity_verified": False,
+            "official_origin_independently_verified": False,
+            "official_origin_evidence": "none_unverified_local_file",
+        }
     origins = {str(p.get("data_origin") or "local_unverified") for p in provenances}
-    if not origins:
-        return "local_unverified", False
-    if origins == {"official_snapshot_verified"}:
-        return "official_snapshot_verified", True
-    if origins == {"synthetic"}:
-        return "synthetic", False
-    if origins == {"local_unverified"}:
-        return "local_unverified", False
-    return "mixed_unverified", False
+    if len(origins) == 1:
+        origin_summary = next(iter(origins))
+    else:
+        origin_summary = "mixed_sources"
+
+    evidences = {str(p.get("official_origin_evidence") or "none_unverified_local_file") for p in provenances}
+    evidence_summary = next(iter(evidences)) if len(evidences) == 1 else "mixed_evidence"
+
+    return {
+        "data_origin": origin_summary,
+        "snapshot_integrity_verified": all(bool(p.get("snapshot_integrity_verified")) for p in provenances),
+        "official_origin_independently_verified": all(
+            bool(p.get("official_origin_independently_verified")) for p in provenances
+        ),
+        "official_origin_evidence": evidence_summary,
+    }
+
+
+def compute_canonical_series_sha256(station_rows: Sequence[Mapping[str, Any]]) -> str:
+    """計算單一測站正規化逐時序列的決定性 SHA256，確保任一輸入檔任一時槽變動均能被偵測。"""
+    ordered = sorted(
+        station_rows,
+        key=lambda r: _timestamp(r["observed_at_utc"]).isoformat(),
+    )
+    canonical = [
+        [
+            _timestamp(r["observed_at_utc"]).isoformat(),
+            r.get("value_ug_m3"),
+            r.get("quality_flag"),
+        ]
+        for r in ordered
+    ]
+    encoded = json.dumps(canonical, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def compute_chronological_splits(
@@ -464,7 +507,7 @@ def compute_chronological_splits(
     return {
         "train": _entry("train", train_start, train_end, n_train, "historical_reference_fit_window"),
         "validation": _entry("validation", val_start, val_end, n_val, "rolling_origin_development_validation"),
-        "test": _entry("test", test_start, test_end, n_test, "frozen_holdout_opt_in"),
+        "test": _entry("test", test_start, test_end, n_test, "frozen_holdout_manifest_gated"),
     }
 
 
@@ -563,7 +606,6 @@ def _evaluate_window_for_horizon(
             "skip_reasons": dict(sorted(model_skip_reasons[model_name].items())),
         }
 
-    # Matched-pair fair comparison (exact same target timestamps for both models)
     n_matched = len(matched_obs)
     pers_matched_metrics = compute_regression_metrics(matched_obs, matched_pers)
     seas_matched_metrics = compute_regression_metrics(matched_obs, matched_seas)
@@ -737,7 +779,7 @@ def evaluate_station_baselines(
             else:
                 split_metrics[split_name] = {
                     "status": "sealed_not_evaluated",
-                    "reason": "Frozen test split is sealed by default during development; pass --evaluate-test explicitly for final holdout evaluation.",
+                    "reason": "Frozen test split is sealed by default during development; pass --evaluate-test together with an existing --split-manifest to unseal.",
                 }
 
         val_rolling = _evaluate_rolling_origin_validation(
@@ -755,12 +797,14 @@ def evaluate_station_baselines(
             duplicate_log=st_dup_log,
             max_valid_pm25_ug_m3=max_pm25,
         )
+        canonical_sha = compute_canonical_series_sha256(by_station_rows[sid])
 
         station_reports.append({
             "station_id": sid,
             "station_name": station_names.get(sid),
             "backtest_mode": "reconstructed_from_observed_at",
             "test_split_unsealed": bool(evaluate_test),
+            "canonical_series_sha256": canonical_sha,
             "data_window": {
                 "first_observed_at_utc": first_utc.isoformat(),
                 "last_observed_at_utc": last_utc.isoformat(),
@@ -787,7 +831,7 @@ def evaluate_station_baselines(
             "test_ratio": test_ratio,
             "rolling_origin_folds": rolling_folds,
             "test_evaluation_policy": (
-                "explicit_opt_in_holdout_unsealed"
+                "manifest_verified_holdout_unsealed"
                 if evaluate_test
                 else "sealed_validation_only_default"
             ),
@@ -811,25 +855,56 @@ def build_split_manifest(
     on_duplicate: str,
     max_valid_pm25_ug_m3: float | None,
 ) -> dict[str, Any]:
-    """建立可重用之 Frozen Split Manifest，鎖定資料 SHA256、QC 門檻與各站 UTC 切分邊界。"""
-    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
-    prov_by_station: dict[str, Mapping[str, Any]] = {}
-    for p in provenances:
-        sid = p.get("station_id")
-        if sid is not None:
-            prov_by_station[str(sid)] = p
-    fallback_prov = provenances[0] if len(provenances) == 1 else None
+    """建立可重用且不含敏感資訊／原始資料之 Frozen Split Manifest（v2）。
 
+    完整鎖定：
+    - 全部輸入來源之有序 SHA256 清單（all_source_sha256s，不覆蓋同測站先前輸入）
+    - 精確站點集合（station_ids）
+    - 每站所有貢獻來源之有序 SHA256 清單（source_sha256s）與正規化序列 SHA256（canonical_series_sha256）
+    - 檔案完整性與官方來源證據等級、QC 參數與各站 UTC 切分邊界
+    """
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
+
+    # 收集每站對應之所有來源 SHA256（絕不覆蓋同站較早來源）
+    sources_by_station: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    all_source_sha256s: list[str] = []
+    for p in provenances:
+        sha = str(p.get("sha256") or "")
+        all_source_sha256s.append(sha)
+        st_ids = p.get("station_ids_present")
+        if isinstance(st_ids, Sequence) and not isinstance(st_ids, (str, bytes)) and st_ids:
+            target_sids = [str(x) for x in st_ids]
+        elif p.get("station_id") is not None:
+            target_sids = [str(p["station_id"])]
+        else:
+            target_sids = [str(st["station_id"]) for st in evaluation.get("stations", [])]
+        for sid in target_sids:
+            sources_by_station[sid].append({
+                "sha256": sha,
+                "data_origin": p.get("data_origin"),
+                "snapshot_integrity_verified": bool(p.get("snapshot_integrity_verified", False)),
+                "official_origin_independently_verified": bool(
+                    p.get("official_origin_independently_verified", False)
+                ),
+                "official_origin_evidence": p.get("official_origin_evidence"),
+            })
+
+    origin_summary = summarize_data_origin(provenances)
     stations_lock: dict[str, Any] = {}
+    station_ids_sorted: list[str] = []
     for st in evaluation.get("stations", []):
         sid = str(st["station_id"])
-        prov = prov_by_station.get(sid) or fallback_prov or {}
+        station_ids_sorted.append(sid)
+        st_sources = sorted(
+            sources_by_station.get(sid, []),
+            key=lambda x: str(x["sha256"]),
+        )
+        st_shas = [str(x["sha256"]) for x in st_sources]
         stations_lock[sid] = {
             "station_id": sid,
             "station_name": st.get("station_name"),
-            "data_sha256": prov.get("sha256"),
-            "data_origin": prov.get("data_origin"),
-            "official_verified": bool(prov.get("official_verified", False)),
+            "source_sha256s": st_shas,
+            "canonical_series_sha256": st.get("canonical_series_sha256"),
             "first_observed_at_utc": st["data_window"]["first_observed_at_utc"],
             "last_observed_at_utc": st["data_window"]["last_observed_at_utc"],
             "total_timeline_hours": st["data_window"]["total_timeline_hours"],
@@ -845,6 +920,13 @@ def build_split_manifest(
 
     return {
         "manifest_version": SPLIT_MANIFEST_VERSION,
+        "backtest_mode": "reconstructed_from_observed_at",
+        "data_origin": origin_summary["data_origin"],
+        "snapshot_integrity_verified": origin_summary["snapshot_integrity_verified"],
+        "official_origin_independently_verified": origin_summary["official_origin_independently_verified"],
+        "official_origin_evidence": origin_summary["official_origin_evidence"],
+        "all_source_sha256s": sorted(all_source_sha256s),
+        "station_ids": sorted(station_ids_sorted, key=lambda x: (0, int(x)) if x.isdigit() else (1, x)),
         "split_config": {
             "split_by": evaluation["split_config"]["split_by"],
             "train_ratio": evaluation["split_config"]["train_ratio"],
@@ -868,7 +950,7 @@ def verify_split_manifest(
     on_duplicate: str,
     max_valid_pm25_ug_m3: float | None,
 ) -> dict[str, Any]:
-    """嚴格驗證當前資料快照 SHA256、QC 參數與 UTC 切分邊界是否與凍結之 split manifest 一致。"""
+    """嚴格驗證全部輸入來源 SHA256、站點集合、每站序列 SHA256、QC 參數與 UTC 切分邊界。"""
     if manifest.get("manifest_version") != SPLIT_MANIFEST_VERSION:
         raise DataError(
             f"Frozen split manifest 版本不符（預期 {SPLIT_MANIFEST_VERSION}，實得 {manifest.get('manifest_version')}）"
@@ -891,14 +973,30 @@ def verify_split_manifest(
     if not isinstance(locked_stations, Mapping):
         raise DataError("Frozen split manifest 缺少 stations 定義")
 
+    locked_station_set = set(locked_stations.keys())
+    current_station_set = set(current["stations"].keys())
+    if locked_station_set != current_station_set:
+        raise DataError(
+            f"Frozen split manifest 驗證失敗：站點集合不符（鎖定={sorted(locked_station_set)}，當前={sorted(current_station_set)}）"
+        )
+
+    if manifest.get("all_source_sha256s") != current["all_source_sha256s"]:
+        raise DataError(
+            "Frozen split manifest 驗證失敗：輸入來源 SHA256 集合不符"
+            f"（鎖定={manifest.get('all_source_sha256s')}，當前={current['all_source_sha256s']}）"
+        )
+
     for sid, cur_st in current["stations"].items():
-        if sid not in locked_stations:
-            raise DataError(f"Frozen split manifest 驗證失敗：測站 {sid} 未列於凍結清單中")
         exp_st = locked_stations[sid]
-        if exp_st.get("data_sha256") != cur_st.get("data_sha256"):
+        if exp_st.get("source_sha256s") != cur_st.get("source_sha256s"):
             raise DataError(
-                f"Frozen split manifest 驗證失敗：測站 {sid} 資料 SHA256 不符"
-                f"（鎖定={exp_st.get('data_sha256')}，當前={cur_st.get('data_sha256')}）"
+                f"Frozen split manifest 驗證失敗：測站 {sid} 來源 SHA256 清單不符"
+                f"（鎖定={exp_st.get('source_sha256s')}，當前={cur_st.get('source_sha256s')}）"
+            )
+        if exp_st.get("canonical_series_sha256") != cur_st.get("canonical_series_sha256"):
+            raise DataError(
+                f"Frozen split manifest 驗證失敗：測站 {sid} 正規化序列 SHA256 不符"
+                f"（鎖定={exp_st.get('canonical_series_sha256')}，當前={cur_st.get('canonical_series_sha256')}）"
             )
         if exp_st.get("splits") != cur_st.get("splits"):
             raise DataError(
@@ -907,7 +1005,8 @@ def verify_split_manifest(
     return {
         "verified": True,
         "manifest_version": SPLIT_MANIFEST_VERSION,
-        "stations_verified": sorted(current["stations"].keys()),
+        "stations_verified": current["station_ids"],
+        "sources_verified_count": len(current["all_source_sha256s"]),
     }
 
 
@@ -990,7 +1089,7 @@ def main(argv: list[str] | None = None) -> int:
         "--source-kind",
         choices=list(ALLOWED_SOURCE_KINDS),
         default="auto",
-        help="來源真偽分類政策（預設 auto：自動區分 official_snapshot_verified / local_unverified / synthetic）",
+        help="來源分類政策（預設 auto：自動區分 local_snapshot_integrity_verified / local_unverified / synthetic）",
     )
     parser.add_argument(
         "--on-duplicate",
@@ -1016,17 +1115,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--evaluate-test",
         action="store_true",
-        help="明確解封並評分凍結測試集（預設關閉，日常開發與 W3 選模僅使用 Validation）",
+        help="明確解封並評分凍結測試集（必須同時提供既有 --split-manifest，且不可同時使用 --save-split-manifest）",
     )
     parser.add_argument(
         "--split-manifest",
         type=Path,
-        help="指定既有的 Frozen Split Manifest JSON，強制核對資料 SHA256、QC 門檻與 UTC 切分邊界",
+        help="指定既有的 Frozen Split Manifest JSON，強制核對全部來源 SHA256、站點集合、QC 門檻與 UTC 切分邊界",
     )
     parser.add_argument(
         "--save-split-manifest",
         type=Path,
-        help="將本次凍結之 Split Manifest 寫出至指定 JSON 路徑，供後續 W3 強制驗證",
+        help="將本次凍結之 Split Manifest 寫出至指定 JSON 路徑（僅限開發模式，不可與 --evaluate-test 併用）",
     )
     parser.add_argument(
         "--output-dir",
@@ -1036,6 +1135,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        # 強制 Frozen Test 保護：無既有 --split-manifest 或試圖同時重建鎖時，立即拒絕解封 Test
+        if args.evaluate_test:
+            if not args.split_manifest:
+                raise ValueError(
+                    "啟用 --evaluate-test 時必須同時提供既有的 --split-manifest 進行鎖定驗證，禁止無鎖解封測試集"
+                )
+            if args.save_split_manifest:
+                raise ValueError(
+                    "啟用 --evaluate-test 時不可同時使用 --save-split-manifest 重新建立或覆蓋切分鎖"
+                )
+
         effective_max_pm25 = validate_max_valid_pm25(None if args.disable_max_pm25 else args.max_pm25)
         all_rows: list[dict[str, Any]] = []
         provenances: list[dict[str, Any]] = []
@@ -1053,7 +1163,8 @@ def main(argv: list[str] | None = None) -> int:
             provenances.append(prov)
             all_dup_logs.extend(dup_log)
 
-        evaluation = evaluate_station_baselines(
+        # 先以密封模式建立切分與正規化序列 SHA，完成 --split-manifest 驗證後才允許解封評分 Test
+        precheck_evaluation = evaluate_station_baselines(
             all_rows,
             train_ratio=args.train_ratio,
             val_ratio=args.val_ratio,
@@ -1061,7 +1172,7 @@ def main(argv: list[str] | None = None) -> int:
             rolling_folds=args.rolling_folds,
             duplicate_log=all_dup_logs,
             max_valid_pm25_ug_m3=effective_max_pm25,
-            evaluate_test=args.evaluate_test,
+            evaluate_test=False,
         )
 
         split_manifest_verification: dict[str, Any] | None = None
@@ -1071,18 +1182,34 @@ def main(argv: list[str] | None = None) -> int:
             locked_manifest = json.loads(args.split_manifest.read_text(encoding="utf-8-sig"))
             split_manifest_verification = verify_split_manifest(
                 locked_manifest,
-                evaluation,
+                precheck_evaluation,
                 provenances,
                 on_duplicate=args.on_duplicate,
                 max_valid_pm25_ug_m3=effective_max_pm25,
             )
             split_manifest_verification["manifest_path"] = str(args.split_manifest)
 
-        data_origin, official_verified = summarize_data_origin(provenances)
+        if args.evaluate_test:
+            evaluation = evaluate_station_baselines(
+                all_rows,
+                train_ratio=args.train_ratio,
+                val_ratio=args.val_ratio,
+                test_ratio=args.test_ratio,
+                rolling_folds=args.rolling_folds,
+                duplicate_log=all_dup_logs,
+                max_valid_pm25_ug_m3=effective_max_pm25,
+                evaluate_test=True,
+            )
+        else:
+            evaluation = precheck_evaluation
+
+        origin_summary = summarize_data_origin(provenances)
 
         full_report: dict[str, Any] = {
-            "data_origin": data_origin,
-            "official_verified": official_verified,
+            "data_origin": origin_summary["data_origin"],
+            "snapshot_integrity_verified": origin_summary["snapshot_integrity_verified"],
+            "official_origin_independently_verified": origin_summary["official_origin_independently_verified"],
+            "official_origin_evidence": origin_summary["official_origin_evidence"],
             "experiment_metadata": {
                 "stage": "W2_PM25_BASELINES",
                 "schema_version": W2_SCHEMA_VERSION,
@@ -1126,7 +1253,6 @@ def main(argv: list[str] | None = None) -> int:
             csv_path = args.output_dir / "w2_baseline_metrics.csv"
             artifacts["report_json"] = str(json_path)
             artifacts["metrics_csv"] = str(csv_path)
-            # 先完整組裝 artifacts 再序列化寫盤，確保磁碟上的 JSON 報告包含完整 artifacts 路徑
             full_report["artifacts"] = artifacts
             json_path.write_text(
                 json.dumps(full_report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
@@ -1179,7 +1305,9 @@ def main(argv: list[str] | None = None) -> int:
         summary = {
             "stage": "W2_PM25_BASELINES",
             "data_origin": full_report["data_origin"],
-            "official_verified": full_report["official_verified"],
+            "snapshot_integrity_verified": full_report["snapshot_integrity_verified"],
+            "official_origin_independently_verified": full_report["official_origin_independently_verified"],
+            "official_origin_evidence": full_report["official_origin_evidence"],
             "evaluation_phase": full_report["evaluation_phase"],
             "test_split_unsealed": full_report["test_split_unsealed"],
             "backtest_mode": full_report["backtest_mode"],

@@ -1,4 +1,4 @@
-"""W2 離線單元測試：PM2.5 1/3/6h Baseline、來源真偽、Frozen Test、防洩漏、QC 驗證與指標計算。
+"""W2 離線單元測試：PM2.5 1/3/6h Baseline、完整性與來源分離、Frozen Test 鎖定、多來源 SHA、防洩漏與指標計算。
 
 全部使用合成資料，不讀取真實 .env 或官方原始檔。
 """
@@ -18,6 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from airguard.baselines import (
     DataLeakageError,
+    SPLIT_MANIFEST_VERSION,
     assert_no_future_leakage,
     compute_chronological_splits,
     compute_regression_metrics,
@@ -30,7 +31,9 @@ from airguard.baselines import (
 )
 from airguard.moenv import DataError, TW, UTC, parse_hourly_pm25
 
-FIXTURES_DIR = Path(__file__).resolve().parents[1] / "data" / "fixtures"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FIXTURES_DIR = REPO_ROOT / "data" / "fixtures"
+EXPERIMENTS_DIR = REPO_ROOT / "experiments"
 
 
 def _make_synthetic_daily_records(
@@ -98,22 +101,17 @@ def _write_snapshot_dir(
 
 class BaselineTests(unittest.TestCase):
     def test_exact_1h_3h_6h_predictions_and_diurnal_skill(self):
-        # 純週期訊號：y(day, hour) = 10 + 2 * hour（完全以 24 小時為週期重複）
-        # Seasonal Naive (24h) 誤差必為 0（MAE=0, RMSE=0, Skill=1.0），
-        # Persistence 對於 h=1, 3, 6 必有非零誤差。
         records = _make_synthetic_daily_records(
             num_days=10,
             value_fn=lambda d, h: 10.0 + 2.0 * h,
         )
         rows = parse_hourly_pm25(records)
 
-        # 1) 預設 evaluate_test=False：僅評分 train 與 validation，test 保持密封
         dev_report = evaluate_station_baselines(rows, rolling_folds=3)
         self.assertEqual(dev_report["evaluation_phase"], "development_validation_only")
         self.assertFalse(dev_report["test_split_unsealed"])
         self.assertEqual(dev_report["stations"][0]["metrics_by_split"]["test"]["status"], "sealed_not_evaluated")
 
-        # 2) 明示 evaluate_test=True：解封並評分 test
         report = evaluate_station_baselines(rows, rolling_folds=3, evaluate_test=True)
         self.assertEqual(report["backtest_mode"], "reconstructed_from_observed_at")
         self.assertEqual(report["evaluation_phase"], "final_holdout_test_unsealed")
@@ -169,7 +167,6 @@ class BaselineTests(unittest.TestCase):
         with self.assertRaises(DataLeakageError):
             assert_no_future_leakage(t_future, t0)
 
-        # 公開函式入口必須拒絕 naive datetime（不可依機器本地時區推定）
         naive_dt = datetime(2026, 10, 5, 0, 0)
         series = {t0: {"quality_flag": "ok", "value_ug_m3": 15.0}}
         with self.assertRaisesRegex(DataError, "時區"):
@@ -181,7 +178,6 @@ class BaselineTests(unittest.TestCase):
         with self.assertRaisesRegex(DataError, "時區"):
             compute_chronological_splits(naive_dt, t0 + timedelta(days=5))
 
-        # 季節週期小於 horizon 導致 source_at > origin_at 時必須拋出 DataLeakageError
         with self.assertRaises(DataLeakageError):
             predict_seasonal_naive(series, t0, 6, seasonal_period_hours=4)
 
@@ -193,7 +189,6 @@ class BaselineTests(unittest.TestCase):
                     predict_seasonal_naive(series, t0, bad_h)
 
     def test_chronological_split_boundaries_and_zero_test_leakage(self):
-        # 10 天 = 240 小時：70% = 168h train (idx 0..167), 15% = 36h val (idx 168..203), 15% = 36h test (idx 204..239)
         records_a = _make_synthetic_daily_records(num_days=10, value_fn=lambda d, h: float(15 + (d % 3) + h))
         records_b = _make_synthetic_daily_records(
             num_days=10,
@@ -265,11 +260,11 @@ class BaselineTests(unittest.TestCase):
         with self.assertRaises(DataError):
             compute_regression_metrics([float("inf")], [10.0])
 
-    def test_source_origin_distinguishes_synthetic_local_unverified_and_official_snapshot(self):
+    def test_integrity_and_official_origin_evidence_are_strictly_separated(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
 
-            # 1) 合成 fixture（data/fixtures/aqx_p_13_synthetic.json）絕不可標記為官方已驗證來源
+            # 1) 合成 fixture：檔案完整性 False、官方來源獨立驗證 False、evidence=synthetic_test_data
             syn_out = root / "syn_out"
             buf = io.StringIO()
             with redirect_stdout(buf):
@@ -280,144 +275,264 @@ class BaselineTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             syn_report = json.loads((syn_out / "w2_baseline_report.json").read_text(encoding="utf-8"))
             self.assertEqual(syn_report["data_origin"], "synthetic")
-            self.assertFalse(syn_report["official_verified"])
-            self.assertEqual(syn_report["data_provenance"][0]["data_origin"], "synthetic")
-            self.assertEqual(syn_report["data_provenance"][0]["source_id"], "synthetic_aqx_p_13")
+            self.assertFalse(syn_report["snapshot_integrity_verified"])
+            self.assertFalse(syn_report["official_origin_independently_verified"])
+            self.assertEqual(syn_report["official_origin_evidence"], "synthetic_test_data")
             self.assertIsNone(syn_report["data_provenance"][0]["source_url"])
 
-            # 2) 一般本機未驗證 JSON 檔（非 fixtures、名稱非合成）必須標記為 local_unverified 且不可偽造官方 URL
+            # 2) 一般本機未驗證 JSON：無快照完整性，也無官方來源證據
             plain_json = root / "local_data.json"
             plain_records = _make_synthetic_daily_records(station_id="32", station_name="西屯", num_days=5)
             plain_json.write_text(json.dumps(plain_records, ensure_ascii=False), encoding="utf-8")
             _, plain_prov, _ = load_hourly_pm25_source(plain_json)
             self.assertEqual(plain_prov["data_origin"], "local_unverified")
-            self.assertFalse(plain_prov["official_verified"])
+            self.assertFalse(plain_prov["snapshot_integrity_verified"])
+            self.assertFalse(plain_prov["official_origin_independently_verified"])
+            self.assertEqual(plain_prov["official_origin_evidence"], "none_unverified_local_file")
             self.assertIsNone(plain_prov["source_url"])
 
-            # 嘗試強制 --source-kind official_snapshot 於一般 JSON 必須失敗
             with self.assertRaises(DataError):
-                load_hourly_pm25_source(plain_json, source_kind="official_snapshot")
+                load_hourly_pm25_source(plain_json, source_kind="local_snapshot")
 
-            # 3) 具 manifest + page bytes SHA256 驗證之非合成原始快照才可標記 official_snapshot_verified
-            snap_dir = root / "verified_snap"
-            _write_snapshot_dir(snap_dir, plain_records, station_id="32")
-            _, snap_prov, _ = load_hourly_pm25_source(snap_dir)
-            self.assertEqual(snap_prov["data_origin"], "official_snapshot_verified")
-            self.assertTrue(snap_prov["official_verified"])
-            self.assertEqual(snap_prov["source_id"], "AQX_P_13")
-            self.assertEqual(snap_prov["source_url"], "https://data.moenv.gov.tw/dataset/detail/AQX_P_13")
+            # 3) 自製的「西屯」本機快照（無 MOENVClient 擷取中繼資料）：
+            #    僅通過本地檔案完整性檢查（snapshot_integrity_verified=True），絕不冒稱已獨立核實官方來源！
+            crafted_snap = root / "crafted_xitun_snap"
+            _write_snapshot_dir(crafted_snap, plain_records, station_id="32")
+            _, crafted_prov, _ = load_hourly_pm25_source(crafted_snap)
+            self.assertEqual(crafted_prov["data_origin"], "local_snapshot_integrity_verified")
+            self.assertTrue(crafted_prov["snapshot_integrity_verified"])
+            self.assertFalse(crafted_prov["official_origin_independently_verified"])
+            self.assertEqual(crafted_prov["official_origin_evidence"], "unverified_local_manifest_claim")
+            self.assertIsNone(crafted_prov["source_url"])
 
-            # 若快照內為合成站點，即使有 manifest 也必須標為 synthetic 且拒絕強制 official_snapshot
-            syn_snap = root / "syn_snap"
-            _write_snapshot_dir(syn_snap, _make_synthetic_daily_records(num_days=5), station_id="999")
-            _, syn_snap_prov, _ = load_hourly_pm25_source(syn_snap)
-            self.assertEqual(syn_snap_prov["data_origin"], "synthetic")
-            self.assertFalse(syn_snap_prov["official_verified"])
-            with self.assertRaises(DataError):
-                load_hourly_pm25_source(syn_snap, source_kind="official_snapshot")
+            # 4) 具 MOENVClient 擷取紀錄之快照：標記為「自述本機擷取、非獨立加密簽章驗證」
+            client_snap = root / "moenv_client_snap"
+            _write_snapshot_dir(
+                client_snap,
+                plain_records,
+                station_id="32",
+                extra_manifest={
+                    "capture_metadata": {
+                        "tool": "airguard.MOENVClient",
+                        "endpoint_host": "data.moenv.gov.tw",
+                        "transport": "https",
+                        "signed_by_moenv": False,
+                    }
+                },
+            )
+            _, client_prov, _ = load_hourly_pm25_source(client_snap)
+            self.assertEqual(client_prov["data_origin"], "local_snapshot_integrity_verified")
+            self.assertTrue(client_prov["snapshot_integrity_verified"])
+            self.assertFalse(client_prov["official_origin_independently_verified"])
+            self.assertEqual(
+                client_prov["official_origin_evidence"],
+                "self_recorded_moenv_capture_not_independently_verified",
+            )
 
-    def test_frozen_split_manifest_default_sealed_test_and_artifacts_in_written_json(self):
-        records = _make_synthetic_daily_records(num_days=6, value_fn=lambda d, h: 12.0 + h)
+    def test_frozen_test_requires_manifest_and_blocks_unlocked_unseal(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            snap_dir = root / "snap_aqx_p_13"
-            page_sha = _write_snapshot_dir(snap_dir, records, station_id="999")
-            split_manifest_path = root / "frozen_split_manifest.json"
-            dev_out = root / "w2_dev"
+            unlocked_out = root / "unlocked_probe"
 
-            # 1) 預設模式（不加 --evaluate-test）：test 密封，並寫出 split manifest 與完整 artifacts
-            dev_buf = io.StringIO()
-            with redirect_stdout(dev_buf):
-                rc_dev = baselines_cli_main([
-                    "--input", str(snap_dir),
-                    "--station-id", "999",
-                    "--rolling-folds", "2",
-                    "--save-split-manifest", str(split_manifest_path),
-                    "--output-dir", str(dev_out),
-                ])
-            self.assertEqual(rc_dev, 0)
-            dev_json_path = dev_out / "w2_baseline_report.json"
-            dev_report = json.loads(dev_json_path.read_text(encoding="utf-8"))
-            self.assertEqual(dev_report["evaluation_phase"], "development_validation_only")
-            self.assertFalse(dev_report["test_split_unsealed"])
-            self.assertEqual(dev_report["stations"][0]["metrics_by_split"]["test"]["status"], "sealed_not_evaluated")
-            # 驗證磁碟上寫入的 JSON 報告已包含完整 artifacts 欄位
-            self.assertEqual(dev_report["artifacts"]["report_json"], str(dev_json_path))
-            self.assertEqual(dev_report["artifacts"]["metrics_csv"], str(dev_out / "w2_baseline_metrics.csv"))
-            self.assertEqual(dev_report["artifacts"]["split_manifest"], str(split_manifest_path))
-            with (dev_out / "w2_baseline_metrics.csv").open("r", encoding="utf-8") as fh:
-                dev_csv = list(csv.DictReader(fh))
-            # 僅含 train + validation（2 splits × 3 horizons × 2 scopes × 2 models = 24 rows，不含 test）
-            self.assertEqual(len(dev_csv), 24)
-            self.assertTrue(all(r["split"] != "test" for r in dev_csv))
-
-            # 2) 使用相同快照、切分比例與 QC 門檻並明示 --evaluate-test + --split-manifest -> 通過並解封 test
-            final_out = root / "w2_final"
-            final_buf = io.StringIO()
-            with redirect_stdout(final_buf):
-                rc_final = baselines_cli_main([
-                    "--input", str(snap_dir),
-                    "--station-id", "999",
-                    "--rolling-folds", "2",
-                    "--split-manifest", str(split_manifest_path),
-                    "--evaluate-test",
-                    "--output-dir", str(final_out),
-                ])
-            self.assertEqual(rc_final, 0)
-            final_report = json.loads((final_out / "w2_baseline_report.json").read_text(encoding="utf-8"))
-            self.assertEqual(final_report["data_provenance"][0]["sha256"], page_sha)
-            self.assertTrue(final_report["test_split_unsealed"])
-            self.assertTrue(final_report["experiment_metadata"]["split_manifest_verification"]["verified"])
-            with (final_out / "w2_baseline_metrics.csv").open("r", encoding="utf-8") as fh:
-                final_csv = list(csv.DictReader(fh))
-            self.assertEqual(len(final_csv), 36)
-
-            # 3) 調整切分比例 -> 必須觸發 Frozen Split Manifest 不一致拒絕
-            err_ratio = io.StringIO()
-            with redirect_stderr(err_ratio):
-                rc_ratio = baselines_cli_main([
-                    "--input", str(snap_dir),
-                    "--station-id", "999",
+            # 1) 重現 Review 反例：無 --split-manifest 直接 --evaluate-test 必須以 exit=1 拒絕且不產出檔案
+            err_no_manifest = io.StringIO()
+            with redirect_stderr(err_no_manifest):
+                rc_no_manifest = baselines_cli_main([
+                    "--input", str(FIXTURES_DIR / "aqx_p_13_synthetic.json"),
                     "--train-ratio", "0.60",
                     "--val-ratio", "0.20",
                     "--test-ratio", "0.20",
+                    "--evaluate-test",
+                    "--output-dir", str(unlocked_out),
+                ])
+            self.assertEqual(rc_no_manifest, 1)
+            self.assertIn("--split-manifest", err_no_manifest.getvalue())
+            self.assertFalse((unlocked_out / "w2_baseline_report.json").exists())
+
+            # 2) 禁止同時 --evaluate-test 與 --save-split-manifest（不可在解封時順便改鎖）
+            snap_dir = root / "snap_single"
+            _write_snapshot_dir(snap_dir, _make_synthetic_daily_records(num_days=6), station_id="999")
+            manifest_path = root / "frozen_split.json"
+            err_both = io.StringIO()
+            with redirect_stderr(err_both):
+                rc_both = baselines_cli_main([
+                    "--input", str(snap_dir),
+                    "--station-id", "999",
+                    "--save-split-manifest", str(manifest_path),
+                    "--split-manifest", str(manifest_path),
+                    "--evaluate-test",
+                ])
+            self.assertEqual(rc_both, 1)
+            self.assertIn("--save-split-manifest", err_both.getvalue())
+
+    def test_multi_source_sha_and_station_set_verification_in_split_manifest(self):
+        # 同一測站 999 拆為兩份快照：A (Oct 1..3) 與 B (Oct 4..6)
+        # 驗證修改第一份 A（但保持 B 完全相同、首尾日期與切分邊界皆不變）時，Manifest 必須偵測並拒絕！
+        recs_a = _make_synthetic_daily_records(
+            station_id="999", start_date="2026-10-01", num_days=3, value_fn=lambda d, h: 10.0 + h
+        )
+        recs_b = _make_synthetic_daily_records(
+            station_id="999", start_date="2026-10-04", num_days=3, value_fn=lambda d, h: 15.0 + h
+        )
+        recs_a_modified = _make_synthetic_daily_records(
+            station_id="999",
+            start_date="2026-10-01",
+            num_days=3,
+            # 只修改中間一天（d=1, h=12）的單一數值，首尾時間戳完全相同
+            value_fn=lambda d, h: 88.0 if (d == 1 and h == 12) else (10.0 + h),
+        )
+        recs_extra_station = _make_synthetic_daily_records(
+            station_id="998", start_date="2026-10-01", num_days=6, value_fn=lambda d, h: 20.0 + h
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            snap_a = root / "snap_a"
+            snap_b = root / "snap_b"
+            snap_a_mod = root / "snap_a_mod"
+            snap_998 = root / "snap_998"
+            sha_a = _write_snapshot_dir(snap_a, recs_a, station_id="999")
+            sha_b = _write_snapshot_dir(snap_b, recs_b, station_id="999")
+            _write_snapshot_dir(snap_a_mod, recs_a_modified, station_id="999")
+            _write_snapshot_dir(snap_998, recs_extra_station, station_id="998")
+
+            manifest_path = root / "multi_source_manifest.json"
+            dev_out = root / "dev_out"
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc_dev = baselines_cli_main([
+                    "--input", str(snap_a), str(snap_b),
                     "--rolling-folds", "2",
-                    "--split-manifest", str(split_manifest_path),
+                    "--save-split-manifest", str(manifest_path),
+                    "--output-dir", str(dev_out),
+                ])
+            self.assertEqual(rc_dev, 0)
+            saved_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_manifest["manifest_version"], SPLIT_MANIFEST_VERSION)
+            self.assertEqual(saved_manifest["all_source_sha256s"], sorted([sha_a, sha_b]))
+            self.assertEqual(saved_manifest["stations"]["999"]["source_sha256s"], sorted([sha_a, sha_b]))
+            self.assertEqual(len(saved_manifest["stations"]["999"]["canonical_series_sha256"]), 64)
+
+            # 1) 原始 A + B 搭配 --split-manifest + --evaluate-test 通過且產出完整 artifacts
+            final_out = root / "final_out"
+            final_buf = io.StringIO()
+            with redirect_stdout(final_buf):
+                rc_ok = baselines_cli_main([
+                    "--input", str(snap_a), str(snap_b),
+                    "--rolling-folds", "2",
+                    "--split-manifest", str(manifest_path),
+                    "--evaluate-test",
+                    "--output-dir", str(final_out),
+                ])
+            self.assertEqual(rc_ok, 0)
+            final_json = json.loads((final_out / "w2_baseline_report.json").read_text(encoding="utf-8"))
+            self.assertTrue(final_json["test_split_unsealed"])
+            self.assertEqual(final_json["artifacts"]["report_json"], str(final_out / "w2_baseline_report.json"))
+            with (final_out / "w2_baseline_metrics.csv").open("r", encoding="utf-8") as fh:
+                self.assertEqual(len(list(csv.DictReader(fh))), 36)
+
+            # 2) 修改第一份快照 A 但不改第二份 B（首尾日期與切分完全相同）-> 必須偵測 SHA 不一致並拒絕解封 Test
+            mod_out = root / "mod_out"
+            err_mod = io.StringIO()
+            with redirect_stderr(err_mod):
+                rc_mod = baselines_cli_main([
+                    "--input", str(snap_a_mod), str(snap_b),
+                    "--rolling-folds", "2",
+                    "--split-manifest", str(manifest_path),
+                    "--evaluate-test",
+                    "--output-dir", str(mod_out),
+                ])
+            self.assertEqual(rc_mod, 1)
+            self.assertIn("SHA256", err_mod.getvalue())
+            self.assertFalse((mod_out / "w2_baseline_report.json").exists())
+
+            # 3) 新增未鎖定站點 998 -> 站點集合不符，必須拒絕
+            err_add = io.StringIO()
+            with redirect_stderr(err_add):
+                rc_add = baselines_cli_main([
+                    "--input", str(snap_a), str(snap_b), str(snap_998),
+                    "--rolling-folds", "2",
+                    "--split-manifest", str(manifest_path),
+                    "--evaluate-test",
+                ])
+            self.assertEqual(rc_add, 1)
+            self.assertIn("站點集合不符", err_add.getvalue())
+
+            # 4) 鎖定兩站 (998 + 999) 後移除其中一站 (只跑 999) -> 站點集合不符，必須拒絕
+            two_station_manifest = root / "two_station_manifest.json"
+            with redirect_stdout(io.StringIO()):
+                rc_two = baselines_cli_main([
+                    "--input", str(snap_a), str(snap_b), str(snap_998),
+                    "--rolling-folds", "2",
+                    "--save-split-manifest", str(two_station_manifest),
+                ])
+            self.assertEqual(rc_two, 0)
+            err_rem = io.StringIO()
+            with redirect_stderr(err_rem):
+                rc_rem = baselines_cli_main([
+                    "--input", str(snap_a), str(snap_b),
+                    "--rolling-folds", "2",
+                    "--split-manifest", str(two_station_manifest),
+                    "--evaluate-test",
+                ])
+            self.assertEqual(rc_rem, 1)
+            self.assertIn("站點集合不符", err_rem.getvalue())
+
+            # 5) 調整比例或 QC 門檻 -> 必須拒絕
+            err_ratio = io.StringIO()
+            with redirect_stderr(err_ratio):
+                rc_ratio = baselines_cli_main([
+                    "--input", str(snap_a), str(snap_b),
+                    "--train-ratio", "0.60", "--val-ratio", "0.20", "--test-ratio", "0.20",
+                    "--rolling-folds", "2",
+                    "--split-manifest", str(manifest_path),
+                    "--evaluate-test",
                 ])
             self.assertEqual(rc_ratio, 1)
             self.assertIn("切分設定不符", err_ratio.getvalue())
 
-            # 4) 調整 QC 門檻 -> 必須觸發 Frozen Split Manifest 不一致拒絕
             err_qc = io.StringIO()
             with redirect_stderr(err_qc):
                 rc_qc = baselines_cli_main([
-                    "--input", str(snap_dir),
-                    "--station-id", "999",
+                    "--input", str(snap_a), str(snap_b),
                     "--max-pm25", "500",
                     "--rolling-folds", "2",
-                    "--split-manifest", str(split_manifest_path),
+                    "--split-manifest", str(manifest_path),
+                    "--evaluate-test",
                 ])
             self.assertEqual(rc_qc, 1)
             self.assertIn("QC 參數不符", err_qc.getvalue())
 
-            # 5) 更換原始快照內容（SHA256 改變）-> 必須觸發 Frozen Split Manifest 不一致拒絕
-            snap_dir_v2 = root / "snap_aqx_p_13_v2"
-            records_v2 = _make_synthetic_daily_records(num_days=6, value_fn=lambda d, h: 15.0 + h)
-            _write_snapshot_dir(snap_dir_v2, records_v2, station_id="999")
-            err_sha = io.StringIO()
-            with redirect_stderr(err_sha):
-                rc_sha = baselines_cli_main([
-                    "--input", str(snap_dir_v2),
-                    "--station-id", "999",
-                    "--rolling-folds", "2",
-                    "--split-manifest", str(split_manifest_path),
-                ])
-            self.assertEqual(rc_sha, 1)
-            self.assertIn("SHA256 不符", err_sha.getvalue())
+    def test_w2_cli_rejects_nan_inf_negative_max_pm25_and_bad_inputs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            out_dir = root / "qc_nan_probe"
+            for bad_arg in ("NaN", "Infinity", "-Infinity", "-10", "0"):
+                with self.subTest(bad_arg=bad_arg):
+                    err_buf = io.StringIO()
+                    with redirect_stderr(err_buf):
+                        rc = baselines_cli_main([
+                            "--input", str(FIXTURES_DIR / "aqx_p_13_synthetic.json"),
+                            f"--max-pm25={bad_arg}",
+                            "--output-dir", str(out_dir),
+                        ])
+                    self.assertEqual(rc, 1)
+                    self.assertFalse((out_dir / "w2_baseline_report.json").exists())
 
-            # 6) 非 AQX_P_13 快照與非 hourly JSONL 必須被拒絕
+            ok_dir = root / "qc_disable_ok"
+            with redirect_stdout(io.StringIO()):
+                rc_ok = baselines_cli_main([
+                    "--input", str(FIXTURES_DIR / "aqx_p_13_synthetic.json"),
+                    "--disable-max-pm25",
+                    "--output-dir", str(ok_dir),
+                ])
+            self.assertEqual(rc_ok, 0)
+            rep = json.loads((ok_dir / "w2_baseline_report.json").read_text(encoding="utf-8"))
+            self.assertIsNone(rep["qc_thresholds"]["max_valid_pm25_ug_m3"])
+
+            # 非 AQX_P_13 快照與非 hourly JSONL 必須拒絕
             bad_snap = root / "snap_aqx_p_432"
-            _write_snapshot_dir(bad_snap, records, source_id="AQX_P_432", station_id="999")
+            _write_snapshot_dir(bad_snap, _make_synthetic_daily_records(num_days=4), source_id="AQX_P_432")
             err_ds = io.StringIO()
             with redirect_stderr(err_ds):
                 rc_ds = baselines_cli_main(["--input", str(bad_snap)])
@@ -440,33 +555,29 @@ class BaselineTests(unittest.TestCase):
             with self.assertRaisesRegex(DataError, "averaging_window"):
                 load_hourly_pm25_source(bad_jsonl)
 
-    def test_w2_cli_rejects_nan_inf_negative_max_pm25_and_emits_strict_json(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            out_dir = Path(tmpdir) / "qc_nan_probe"
-            for bad_arg in ("NaN", "Infinity", "-Infinity", "-10", "0"):
-                with self.subTest(bad_arg=bad_arg):
-                    err_buf = io.StringIO()
-                    with redirect_stderr(err_buf):
-                        rc = baselines_cli_main([
-                            "--input", str(FIXTURES_DIR / "aqx_p_13_synthetic.json"),
-                            f"--max-pm25={bad_arg}",
-                            "--output-dir", str(out_dir),
-                        ])
-                    self.assertEqual(rc, 1)
-                    self.assertFalse((out_dir / "w2_baseline_report.json").exists())
-
-            # 正常值與 --disable-max-pm25 可正常執行且產生合法 JSON
-            ok_dir = Path(tmpdir) / "qc_disable_ok"
-            out_buf = io.StringIO()
-            with redirect_stdout(out_buf):
-                rc_ok = baselines_cli_main([
-                    "--input", str(FIXTURES_DIR / "aqx_p_13_synthetic.json"),
-                    "--disable-max-pm25",
-                    "--output-dir", str(ok_dir),
-                ])
-            self.assertEqual(rc_ok, 0)
-            rep = json.loads((ok_dir / "w2_baseline_report.json").read_text(encoding="utf-8"))
-            self.assertIsNone(rep["qc_thresholds"]["max_valid_pm25_ug_m3"])
+    def test_versioned_w2_frozen_split_manifests_are_sanitized_and_valid(self):
+        for name, expected_stations in (
+            ("w2_frozen_split_manifest_site32.json", ["32"]),
+            ("w2_frozen_split_manifest_taichung6.json", ["28", "29", "30", "31", "32", "88"]),
+        ):
+            path = EXPERIMENTS_DIR / name
+            with self.subTest(manifest=name):
+                raw_text = path.read_text(encoding="utf-8")
+                self.assertNotIn("api_key", raw_text.lower())
+                self.assertNotIn("MOENV_API_KEY", raw_text)
+                manifest = json.loads(raw_text)
+                self.assertEqual(manifest["manifest_version"], SPLIT_MANIFEST_VERSION)
+                self.assertEqual(manifest["station_ids"], expected_stations)
+                self.assertFalse(manifest["official_origin_independently_verified"])
+                self.assertEqual(manifest["split_config"]["train_ratio"], 0.7)
+                self.assertEqual(manifest["split_config"]["val_ratio"], 0.15)
+                self.assertEqual(manifest["split_config"]["test_ratio"], 0.15)
+                for sid in expected_stations:
+                    st = manifest["stations"][sid]
+                    self.assertTrue(st["source_sha256s"])
+                    self.assertEqual(len(st["canonical_series_sha256"]), 64)
+                    self.assertLess(st["splits"]["train"]["end_utc"], st["splits"]["validation"]["start_utc"])
+                    self.assertLess(st["splits"]["validation"]["end_utc"], st["splits"]["test"]["start_utc"])
 
 
 if __name__ == "__main__":

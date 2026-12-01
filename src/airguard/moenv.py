@@ -30,7 +30,7 @@ UTC = timezone.utc
 BASE_URL = "https://data.moenv.gov.tw/api/v2"
 DATASET_DETAIL_URL = "https://data.moenv.gov.tw/dataset/detail"
 ALLOWED_DATASETS = frozenset({"AQX_P_432", "AQX_P_488", "AQX_P_13", "AQX_P_07"})
-ALLOWED_DATA_ORIGINS = frozenset({"official_snapshot_verified", "local_unverified", "synthetic"})
+ALLOWED_DATA_ORIGINS = frozenset({"local_snapshot_integrity_verified", "local_unverified", "synthetic", "official_live_api"})
 MISSING_TOKENS = frozenset({"", "-", "--", "NA", "N/A", "NULL", "ND", "X", "*", "－"})
 ALLOWED_DUPLICATE_POLICIES = frozenset({"error", "dedup_identical", "flag_conflict"})
 VALID_PM25_UNITS = frozenset({"μg/m3", "μg/m³", "ug/m3", "ug/m³", "μg/m^3", "ug/m^3", "µg/m3", "µg/m³"})
@@ -820,23 +820,55 @@ def load_raw_snapshot(snapshot_path: Path, *, expected_dataset: str | None = Non
     synthetic_detected = is_synthetic_payload(
         path=manifest_file, payload=combined_records, manifest=manifest
     )
+    capture_meta = manifest.get("capture_metadata") if isinstance(manifest.get("capture_metadata"), Mapping) else {}
+    has_moenv_client_capture = (
+        capture_meta.get("tool") == "airguard.MOENVClient"
+        and capture_meta.get("endpoint_host") == "data.moenv.gov.tw"
+    ) or (
+        # 相容 W1 已保存之 MOENVClient 原始快照格式（具完整授權說明、官方 detail URL 與擷取參數）
+        str(manifest.get("source_url") or "") == f"{DATASET_DETAIL_URL}/{manifest_source}"
+        and bool(manifest.get("license_notes"))
+        and isinstance(manifest.get("query_params_without_api_key"), Mapping)
+        and "pages_fetched" in manifest.get("query_params_without_api_key", {})
+    )
+
     if synthetic_detected:
         data_origin = "synthetic"
-        official_verified = False
+        official_origin_evidence = "synthetic_test_data"
         source_url = None
-        authenticity_note = "Synthetic snapshot for offline testing only; NOT official MOENV observations."
+        source_id = f"synthetic_{manifest_source.lower()}"
+        authenticity_note = (
+            "Local snapshot SHA256 integrity verified, but payload is synthetic test data; "
+            "NOT official MOENV observations."
+        )
+    elif has_moenv_client_capture:
+        data_origin = "local_snapshot_integrity_verified"
+        official_origin_evidence = "self_recorded_moenv_capture_not_independently_verified"
+        source_url = manifest.get("source_url")
+        source_id = manifest_source
+        authenticity_note = (
+            "Snapshot page bytes match local manifest SHA256 (snapshot_integrity_verified=true). "
+            "Capture metadata indicates local MOENVClient fetch, but MOENV provides no official "
+            "cryptographic signature; official origin is self-recorded and NOT independently verified."
+        )
     else:
-        data_origin = "official_snapshot_verified"
-        official_verified = True
-        source_url = manifest.get("source_url") or f"{DATASET_DETAIL_URL}/{manifest_source}"
-        authenticity_note = "Verified raw API page bytes and SHA256 against manifest.json."
+        data_origin = "local_snapshot_integrity_verified"
+        official_origin_evidence = "unverified_local_manifest_claim"
+        source_url = None
+        source_id = f"local_snapshot_{manifest_source.lower()}"
+        authenticity_note = (
+            "Snapshot page bytes match local manifest SHA256 (snapshot_integrity_verified=true), "
+            "but manifest lacks verifiable MOENVClient capture metadata; official origin is NOT verified."
+        )
 
     provenance = {
         "dataset_schema": manifest_source,
-        "source_id": f"synthetic_{manifest_source.lower()}" if synthetic_detected else manifest_source,
+        "source_id": source_id,
         "source_url": source_url,
         "data_origin": data_origin,
-        "official_verified": official_verified,
+        "snapshot_integrity_verified": True,
+        "official_origin_independently_verified": False,
+        "official_origin_evidence": official_origin_evidence,
         "authenticity_note": authenticity_note,
         "query_params_without_api_key": manifest.get("query_params_without_api_key"),
         "retrieved_at_utc": manifest.get("retrieved_at_utc"),
@@ -844,7 +876,7 @@ def load_raw_snapshot(snapshot_path: Path, *, expected_dataset: str | None = Non
         "page_sha256s": page_sha256s,
         "record_count": len(combined_records),
         "station_id": manifest.get("station_id"),
-        "license_notes": manifest.get("license_notes", LICENSE_NOTES),
+        "license_notes": None if synthetic_detected else manifest.get("license_notes", LICENSE_NOTES),
         "schema_version": manifest.get("schema_version", SCHEMA_VERSION),
         "replayed_from_snapshot": str(manifest_file),
     }
@@ -1045,6 +1077,12 @@ class MOENVClient:
             manifest_path = target_raw_dir / "manifest.json"
             manifest_payload = {
                 **provenance,
+                "capture_metadata": {
+                    "tool": "airguard.MOENVClient",
+                    "endpoint_host": "data.moenv.gov.tw",
+                    "transport": "https",
+                    "signed_by_moenv": False,
+                },
                 "pages": manifest_pages,
             }
             manifest_path.write_text(

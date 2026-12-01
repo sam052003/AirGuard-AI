@@ -1,0 +1,205 @@
+{
+  "manifest_version": "w2.split.v2",
+  "backtest_mode": "reconstructed_from_observed_at",
+  "data_origin": "local_snapshot_integrity_verified",
+  "snapshot_integrity_verified": true,
+  "official_origin_independently_verified": false,
+  "official_origin_evidence": "self_recorded_moenv_capture_not_independently_verified",
+  "all_source_sha256s": [
+    "17476cd07e513ba438502de2b7a7a044d426cbab9a7ef8063b4fa7e6e8cc6f41",
+    "2534f51925dbe313f4575e280639d0a5f4859676b46ed2d17a787cd291f59f21",
+    "641b58e7ea18f240ff9fee1b068295b6f8ff0fa72ea1ef314c07c389c0ee539b",
+    "68e8247f2f3745bedbf30eb46e17755056dee23c08de77e9e0df50612de4c213",
+    "7f0456f726c8e49c76d0eb38181e474f9d950bfd05c3c5f9c668f5b23d347261",
+    "a5c210821c24d804f03c0206e03b26b056db5de8bd4f45936c4ce07561ffc4f8"
+  ],
+  "station_ids": [
+    "28",
+    "29",
+    "30",
+    "31",
+    "32",
+    "88"
+  ],
+  "split_config": {
+    "split_by": "target_observed_at_utc",
+    "train_ratio": 0.7,
+    "val_ratio": 0.15,
+    "test_ratio": 0.15,
+    "rolling_origin_folds": 5
+  },
+  "qc_options": {
+    "on_duplicate": "dedup_identical",
+    "max_valid_pm25_ug_m3": 1000.0
+  },
+  "stations": {
+    "28": {
+      "station_id": "28",
+      "station_name": "豐原",
+      "source_sha256s": [
+        "641b58e7ea18f240ff9fee1b068295b6f8ff0fa72ea1ef314c07c389c0ee539b"
+      ],
+      "canonical_series_sha256": "61646196cd87d38f806e9465d978c2faa21ebd819ac12f5a168eb453bda425a8",
+      "first_observed_at_utc": "2024-03-17T16:00:00+00:00",
+      "last_observed_at_utc": "2026-11-30T15:00:00+00:00",
+      "total_timeline_hours": 23712,
+      "splits": {
+        "train": {
+          "start_utc": "2024-03-17T16:00:00+00:00",
+          "end_utc": "2026-02-07T05:00:00+00:00",
+          "timeline_hours": 16598
+        },
+        "validation": {
+          "start_utc": "2026-02-07T06:00:00+00:00",
+          "end_utc": "2026-07-05T09:00:00+00:00",
+          "timeline_hours": 3556
+        },
+        "test": {
+          "start_utc": "2026-07-05T10:00:00+00:00",
+          "end_utc": "2026-11-30T15:00:00+00:00",
+          "timeline_hours": 3558
+        }
+      }
+    },
+    "29": {
+      "station_id": "29",
+      "station_name": "沙鹿",
+      "source_sha256s": [
+        "2534f51925dbe313f4575e280639d0a5f4859676b46ed2d17a787cd291f59f21"
+      ],
+      "canonical_series_sha256": "7cc6495cf08a21772106cd1bade76fc8aad1bd23fce3c40fc73cbdf49a671288",
+      "first_observed_at_utc": "2024-03-17T16:00:00+00:00",
+      "last_observed_at_utc": "2026-11-30T15:00:00+00:00",
+      "total_timeline_hours": 23712,
+      "splits": {
+        "train": {
+          "start_utc": "2024-03-17T16:00:00+00:00",
+          "end_utc": "2026-02-07T05:00:00+00:00",
+          "timeline_hours": 16598
+        },
+        "validation": {
+          "start_utc": "2026-02-07T06:00:00+00:00",
+          "end_utc": "2026-07-05T09:00:00+00:00",
+          "timeline_hours": 3556
+        },
+        "test": {
+          "start_utc": "2026-07-05T10:00:00+00:00",
+          "end_utc": "2026-11-30T15:00:00+00:00",
+          "timeline_hours": 3558
+        }
+      }
+    },
+    "30": {
+      "station_id": "30",
+      "station_name": "大里",
+      "source_sha256s": [
+        "17476cd07e513ba438502de2b7a7a044d426cbab9a7ef8063b4fa7e6e8cc6f41"
+      ],
+      "canonical_series_sha256": "e374bc149a35cb0b97cb2b7708473918ec2777a50cac05aa38b6b18b814dba1c",
+      "first_observed_at_utc": "2024-03-17T16:00:00+00:00",
+      "last_observed_at_utc": "2026-11-30T15:00:00+00:00",
+      "total_timeline_hours": 23712,
+      "splits": {
+        "train": {
+          "start_utc": "2024-03-17T16:00:00+00:00",
+          "end_utc": "2026-02-07T05:00:00+00:00",
+          "timeline_hours": 16598
+        },
+        "validation": {
+          "start_utc": "2026-02-07T06:00:00+00:00",
+          "end_utc": "2026-07-05T09:00:00+00:00",
+          "timeline_hours": 3556
+        },
+        "test": {
+          "start_utc": "2026-07-05T10:00:00+00:00",
+          "end_utc": "2026-11-30T15:00:00+00:00",
+          "timeline_hours": 3558
+        }
+      }
+    },
+    "31": {
+      "station_id": "31",
+      "station_name": "忠明",
+      "source_sha256s": [
+        "a5c210821c24d804f03c0206e03b26b056db5de8bd4f45936c4ce07561ffc4f8"
+      ],
+      "canonical_series_sha256": "561f75367f383f2d633afaa26ef5f6e56130a1c107708e4fa4b04cbb3358e3d9",
+      "first_observed_at_utc": "2024-03-17T16:00:00+00:00",
+      "last_observed_at_utc": "2026-11-30T15:00:00+00:00",
+      "total_timeline_hours": 23712,
+      "splits": {
+        "train": {
+          "start_utc": "2024-03-17T16:00:00+00:00",
+          "end_utc": "2026-02-07T05:00:00+00:00",
+          "timeline_hours": 16598
+        },
+        "validation": {
+          "start_utc": "2026-02-07T06:00:00+00:00",
+          "end_utc": "2026-07-05T09:00:00+00:00",
+          "timeline_hours": 3556
+        },
+        "test": {
+          "start_utc": "2026-07-05T10:00:00+00:00",
+          "end_utc": "2026-11-30T15:00:00+00:00",
+          "timeline_hours": 3558
+        }
+      }
+    },
+    "32": {
+      "station_id": "32",
+      "station_name": "西屯",
+      "source_sha256s": [
+        "68e8247f2f3745bedbf30eb46e17755056dee23c08de77e9e0df50612de4c213"
+      ],
+      "canonical_series_sha256": "0744893b77c941a3bfa93580c277e4a1410801ff04b57c85a1389bfd393ad516",
+      "first_observed_at_utc": "2024-03-10T16:00:00+00:00",
+      "last_observed_at_utc": "2026-11-23T15:00:00+00:00",
+      "total_timeline_hours": 23712,
+      "splits": {
+        "train": {
+          "start_utc": "2024-03-10T16:00:00+00:00",
+          "end_utc": "2026-01-31T05:00:00+00:00",
+          "timeline_hours": 16598
+        },
+        "validation": {
+          "start_utc": "2026-01-31T06:00:00+00:00",
+          "end_utc": "2026-06-28T09:00:00+00:00",
+          "timeline_hours": 3556
+        },
+        "test": {
+          "start_utc": "2026-06-28T10:00:00+00:00",
+          "end_utc": "2026-11-23T15:00:00+00:00",
+          "timeline_hours": 3558
+        }
+      }
+    },
+    "88": {
+      "station_id": "88",
+      "station_name": "臺灣大道",
+      "source_sha256s": [
+        "7f0456f726c8e49c76d0eb38181e474f9d950bfd05c3c5f9c668f5b23d347261"
+      ],
+      "canonical_series_sha256": "1407b450ac41cac2cf30b4989b6d24322a9d6e9aa249ceb806060008e03786d1",
+      "first_observed_at_utc": "2026-01-01T16:00:00+00:00",
+      "last_observed_at_utc": "2026-11-30T15:00:00+00:00",
+      "total_timeline_hours": 7992,
+      "splits": {
+        "train": {
+          "start_utc": "2026-01-01T16:00:00+00:00",
+          "end_utc": "2026-08-22T17:00:00+00:00",
+          "timeline_hours": 5594
+        },
+        "validation": {
+          "start_utc": "2026-08-22T18:00:00+00:00",
+          "end_utc": "2026-10-11T15:00:00+00:00",
+          "timeline_hours": 1198
+        },
+        "test": {
+          "start_utc": "2026-10-11T16:00:00+00:00",
+          "end_utc": "2026-11-30T15:00:00+00:00",
+          "timeline_hours": 1200
+        }
+      }
+    }
+  }
+}

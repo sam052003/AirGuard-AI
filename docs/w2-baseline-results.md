@@ -1,7 +1,7 @@
 # W2｜PM2.5 1／3／6h Baseline 評估與前向回測報告
 
 **階段狀態（2026-12-01）**：
-- **已完成（本機實測＋離線單元測試）**：W1 資料一致性補強、資料來源真偽分離（`official_snapshot_verified`／`local_unverified`／`synthetic`）、官方 `AQX_P_13` 逐時 PM2.5 `Persistence` 與 `Seasonal Naive (24h)` Baseline、按目標時間先後凍結之 `70% / 15% / 15%` 時序切分與 Frozen Split Manifest 鎖定機制（預設密封測試集，須明示 `--evaluate-test` 才解封）、Validation 5 折前向回測（rolling-origin）、W2 基準測試集評估、共同有效樣本（matched pairs）公平比較與 Skill Score。
+- **已完成（本機實測＋離線單元測試）**：W1 資料一致性補強、檔案完整性與官方來源證據分離（`snapshot_integrity_verified` vs `official_origin_independently_verified`／`official_origin_evidence`）、官方 `AQX_P_13` 逐時 PM2.5 `Persistence` 與 `Seasonal Naive (24h)` Baseline、按目標時間先後凍結之 `70% / 15% / 15%` 時序切分與版本化 Frozen Split Manifest（[site32](../experiments/w2_frozen_split_manifest_site32.json)、[taichung6](../experiments/w2_frozen_split_manifest_taichung6.json)，採預設密封＋強制 manifest 檢核之明示開封＋程序治理）、Validation 5 折前向回測（rolling-origin）、W2 基準測試集評估、共同有效樣本（matched pairs）公平比較與 Skill Score。
 - **尚未開始（不在此階段宣稱完成）**：W3 ML 模型（Ridge、Random Forest、XGBoost）、SHAP 解釋、AI Agent 30 題評估、Web Dashboard 與部署 Demo。
 - **驗證邊界聲明**：本文件所列臺中市 6 座官方測站之實測 MAE／RMSE／Skill 為開發者本機依 `data/raw/` 原始快照重算產出（不含 API Key，原始檔案與實驗產物位於 `.gitignore` 排除目錄）；GitHub Actions CI（Python 3.11／3.12）僅執行不依賴真實金鑰之離線合成 fixture 測試。ChatGPT Reviewer 依 PR diff 與 CI 審查，未獨立持有金鑰或原始 bytes 重算官方數據。請專案負責人於本機使用原始快照執行離線重播核對後留存紀錄。
 
@@ -11,10 +11,10 @@
 
 | 項目 | 規格 |
 |---|---|
-| 資料來源與真偽標記 | 嚴格區分 `dataset_schema`（`AQX_P_13` 逐時原始 PM2.5，單位 μg/m³）與 `data_origin`：僅經 `manifest.json`＋各頁原始 bytes SHA256 核對之非合成快照才標為 `official_snapshot_verified`（`official_verified=true`）；任意本機 JSON／JSONL 標為 `local_unverified`，合成 fixture 標為 `synthetic`（`source_url=null`，不得冒充官方實測） |
+| 完整性與來源證據分離 | 嚴格分離 `snapshot_integrity_verified`（檔案 SHA256 是否與本地 `manifest.json` 一致）與 `official_origin_evidence`／`official_origin_independently_verified`（因環境部開放資料無官方數位簽章，離線檔案之 `official_origin_independently_verified` 恆為 `false`）：本機 `MOENVClient` 擷取快照標為 `self_recorded_moenv_capture_not_independently_verified`，自製快照標為 `unverified_local_manifest_claim`，一般本機 JSON／JSONL 標為 `none_unverified_local_file`，合成 fixture 標為 `synthetic_test_data` |
 | 預測時距 | `h ∈ {1, 3, 6}` 小時（以明確時區之 UTC 真實 timestamp 精確對齊 `target_at = origin_at + h`；公開函式入口拒絕 naive datetime） |
 | Baseline 模型 | 1. **Persistence**：`ŷ(t+h) = y(t)`<br>2. **Seasonal Naive (24h)**：`ŷ(t+h) = y(t+h−24h)`（因 `h≤6`，來源時間恆滿足 `t+h−24h ≤ t`，嚴格依 UTC timestamp 查表，絕不以壓縮列索引偏移） |
-| 防洩漏與 Frozen Test 保護 | `assert_no_future_leakage(source_at, origin_at)` 強制檢查 `source_at ≤ origin_at`；各 split 評估視窗僅存取 `timestamp ≤ split_end_utc` 之觀測。CLI 預設為 `development_validation_only`（**預設密封 Test**，不對測試集評分），須明確傳入 `--evaluate-test` 才解封；並透過 `--save-split-manifest`／`--split-manifest` 鎖定資料 SHA256、QC 門檻與 UTC 切分邊界，任何比例、QC 或快照異動都會觸發拒絕 |
+| 防洩漏與 Frozen Test 保護 | `assert_no_future_leakage(source_at, origin_at)` 強制檢查 `source_at ≤ origin_at`；各 split 評估視窗僅存取 `timestamp ≤ split_end_utc` 之觀測。CLI 採**預設密封＋明示開封＋程序治理**：預設為 `development_validation_only`（密封 Test 不評分）；啟用 `--evaluate-test` 時**強制**提供既有 `--split-manifest` 且禁止同時 `--save-split-manifest`，完整核對全部輸入來源 SHA256（`all_source_sha256s` 與每站 `source_sha256s`／`canonical_series_sha256`）、精確站點集合、QC 參數與 UTC 切分邊界，任一不符立即拒絕（exit code `1`） |
 | 時序切分規則 | 依**目標時間（`target_observed_at_utc`）**將該站連續小時時間軸按 `70% train / 15% validation / 15% test` 切分（不 shuffle）；Validation 另切分為 5 折連續時間前向區塊（rolling-origin）。註：本報告已揭露之 W2 Test 數據為明示 `--evaluate-test` 取得之 W2 基準歷史紀錄；**後續 W3 選模階段一律僅使用預設 Validation 模式，禁止以 Test 反覆調參** |
 | 缺值與 QC 規則 | 缺值（`missing`）、無效值（`invalid`，含 `< 0` 或超過可調整 QC 啟發式門檻 `--max-pm25 1000.0`，嚴格拒絕 `NaN`/`Infinity`/`<= 0`，所有 JSON 輸出採 `allow_nan=False`）與整日未觀測時槽（`unobserved`）絕不補 0 或內插；來源或目標缺失時跳過並記錄原因；上游完全相同重複日採 `--on-duplicate dedup_identical` 去重 |
 | 公平比較與指標 | 分站、分 split、分時距輸出全體可用樣本與**共同有效樣本（`matched_comparison`）**之 `MAE`、`RMSE`（μg/m³）與 `Skill_MAE = 1 − MAE_model / MAE_persistence`；分母為 0 或無共同樣本回傳 `null + reason` |
@@ -107,18 +107,18 @@
 ## 5. 可重現執行指令（Windows PowerShell）
 
 ```powershell
-# 1. 安裝鎖定依賴並執行全部 30 項離線單元測試（W1 + 契約 + W2）
+# 1. 安裝鎖定依賴並執行全部 32 項離線單元測試（W1 + 契約 + W2）
 py -m pip install -c requirements.lock.txt -e .
 py -m unittest discover -s tests -v
 
-# 2. 開發模式（預設密封 Test，僅評分 Train/Validation）並儲存 Frozen Split Manifest 鎖定 SHA256、QC 與 UTC 切分邊界
-py -m airguard.baselines --input data/raw/aqx_p_13_site32 --station-id 32 --on-duplicate dedup_identical --save-split-manifest experiments/outputs/w2_site32/frozen_split_manifest.json --output-dir experiments/outputs/w2_site32_dev
+# 2. 開發模式（預設密封 Test，僅評分 Train/Validation；驗證版本化 Frozen Split Manifest）
+py -m airguard.baselines --input data/raw/aqx_p_13_site32 --station-id 32 --on-duplicate dedup_identical --split-manifest experiments/w2_frozen_split_manifest_site32.json --output-dir experiments/outputs/w2_site32_dev
 
-# 3. 驗證 Frozen Split Manifest 並明示 --evaluate-test 解封評分西屯站 32 之 W2 Baseline（無需網路與 API Key）
-py -m airguard.baselines --input data/raw/aqx_p_13_site32 --station-id 32 --on-duplicate dedup_identical --split-manifest experiments/outputs/w2_site32/frozen_split_manifest.json --evaluate-test --output-dir experiments/outputs/w2_site32
+# 3. 驗證版本化 Frozen Split Manifest 並明示 --evaluate-test 解封重播西屯站 32 之 W2 Baseline（無需網路與 API Key）
+py -m airguard.baselines --input data/raw/aqx_p_13_site32 --station-id 32 --on-duplicate dedup_identical --split-manifest experiments/w2_frozen_split_manifest_site32.json --evaluate-test --output-dir experiments/outputs/w2_site32
 
-# 4. 對臺中市 6 座測站原始快照執行聯合 W2 回測（明示 --evaluate-test 產出本文件第 4 節對照表）
-py -m airguard.baselines --input data/raw/aqx_p_13_site28 data/raw/aqx_p_13_site29 data/raw/aqx_p_13_site30 data/raw/aqx_p_13_site31 data/raw/aqx_p_13_site32 data/raw/aqx_p_13_site88 --on-duplicate dedup_identical --evaluate-test --output-dir experiments/outputs/w2_taichung_all6
+# 4. 驗證 6 站版本化 Frozen Split Manifest 並明示 --evaluate-test 重播臺中市 6 座測站 W2 回測
+py -m airguard.baselines --input data/raw/aqx_p_13_site28 data/raw/aqx_p_13_site29 data/raw/aqx_p_13_site30 data/raw/aqx_p_13_site31 data/raw/aqx_p_13_site32 data/raw/aqx_p_13_site88 --on-duplicate dedup_identical --split-manifest experiments/w2_frozen_split_manifest_taichung6.json --evaluate-test --output-dir experiments/outputs/w2_taichung_all6
 ```
 
 輸出檔案（均位於 `.gitignore` 排除路徑 `experiments/outputs/`）：
