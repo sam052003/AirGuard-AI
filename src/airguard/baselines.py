@@ -2,8 +2,12 @@
 
 嚴格遵守：
 - 預測標的為官方 AQX_P_13 測站逐時 PM2.5（μg/m³），不混用官方 AQI 或移動平均 PM2.5_AVG。
+- 嚴格區分資料來源真偽：僅經 manifest + page bytes SHA256 驗證之原始快照才標為 official_snapshot_verified；
+  一般本機 JSON/JSONL 標為 local_unverified，合成測試資料標為 synthetic（不得偽造官方 URL 或實測身份）。
 - 所有預測僅使用觀測時間 <= origin_at (t) 的歷史資料，嚴禁未來資訊洩漏。
 - Seasonal Naive 依真實 UTC timestamp 查詢 t + h - 24h，絕不使用壓縮列索引偏移。
+- 開發與 CI 預設僅評分 train 與 validation（Frozen Test 預設密封），須明確傳入 --evaluate-test 才執行最終測試集評分；
+  並支援 --save-split-manifest / --split-manifest 鎖定資料 SHA256、QC 門檻與 UTC 切分邊界。
 - 缺值、無效值或未觀測時槽絕不補 0 或內插；Skill 分母為 0 或無共同樣本時回傳 null + reason。
 - 歷史資料無真實發布延遲時間戳，所有回測一律標記 backtest_mode="reconstructed_from_observed_at"。
 """
@@ -17,44 +21,54 @@ import math
 import subprocess
 import sys
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .moenv import (
     ALLOWED_DUPLICATE_POLICIES,
-    DATASET_DETAIL_URL,
     LICENSE_NOTES,
     MAX_VALID_PM25_UG_M3,
     TW,
     UTC,
     DataError,
     _timestamp,
+    is_synthetic_payload,
     load_raw_snapshot,
     parse_hourly_pm25,
     quality_summary,
     station_month_quality_report,
+    validate_max_valid_pm25,
     validate_station_id,
 )
 
 ALLOWED_HORIZONS: tuple[int, ...] = (1, 3, 6)
 SEASONAL_PERIOD_HOURS = 24
 BASELINE_MODELS: tuple[str, ...] = ("persistence", "seasonal_naive_24h")
+ALLOWED_SOURCE_KINDS: tuple[str, ...] = ("auto", "official_snapshot", "local_unverified", "synthetic")
 ELEVATED_PM25_THRESHOLD_UG_M3 = 35.5
 W2_SCHEMA_VERSION = "w2.v1"
+SPLIT_MANIFEST_VERSION = "w2.split.v1"
 
 
 class DataLeakageError(ValueError):
     """偵測到使用預測起點之後（未來）資料或非時間先後切分之洩漏錯誤。"""
 
 
+def _require_aware_utc(dt: datetime, *, name: str) -> datetime:
+    """要求輸入 datetime 必須具明確時區（tzinfo 與 utcoffset 均非 None），避免跨機器推定本機時區。"""
+    if not isinstance(dt, datetime) or dt.tzinfo is None or dt.utcoffset() is None:
+        raise DataError(f"{name} 必須包含明確時區資訊（不可為 naive datetime）")
+    return dt.astimezone(UTC)
+
+
 def assert_no_future_leakage(source_at: datetime, origin_at: datetime) -> None:
     """確保模型參考時間 source_at 不晚於預測起點 origin_at。"""
-    if source_at.tzinfo is None or origin_at.tzinfo is None:
-        raise DataError("source_at 與 origin_at 必須包含時區資訊")
-    if source_at.astimezone(UTC) > origin_at.astimezone(UTC):
+    src_utc = _require_aware_utc(source_at, name="source_at")
+    ori_utc = _require_aware_utc(origin_at, name="origin_at")
+    if src_utc > ori_utc:
         raise DataLeakageError(
-            f"偵測到未來資料洩漏：source_at ({source_at.isoformat()}) > origin_at ({origin_at.isoformat()})"
+            f"偵測到未來資料洩漏：source_at ({src_utc.isoformat()}) > origin_at ({ori_utc.isoformat()})"
         )
 
 
@@ -81,7 +95,7 @@ def predict_persistence(
     """Persistence Baseline：ŷ(t+h) = y(t)，依真實 UTC timestamp 查詢 origin_at。"""
     if horizon_h not in ALLOWED_HORIZONS:
         raise ValueError(f"不支援的預測時距：{horizon_h}（僅允許 {ALLOWED_HORIZONS}）")
-    origin_utc = origin_at.astimezone(UTC)
+    origin_utc = _require_aware_utc(origin_at, name="origin_at")
     source_at = origin_utc
     assert_no_future_leakage(source_at, origin_utc)
     return _record_value_status(series.get(source_at), prefix="origin")
@@ -99,7 +113,7 @@ def predict_seasonal_naive(
         raise ValueError(f"不支援的預測時距：{horizon_h}（僅允許 {ALLOWED_HORIZONS}）")
     if seasonal_period_hours <= 0:
         raise ValueError("seasonal_period_hours 必須大於零")
-    origin_utc = origin_at.astimezone(UTC)
+    origin_utc = _require_aware_utc(origin_at, name="origin_at")
     target_utc = origin_utc + timedelta(hours=horizon_h)
     source_at = target_utc - timedelta(hours=seasonal_period_hours)
     assert_no_future_leakage(source_at, origin_utc)
@@ -110,7 +124,7 @@ def compute_regression_metrics(
     observed: Sequence[float],
     predicted: Sequence[float],
 ) -> dict[str, float | None]:
-    """計算 MAE 與 RMSE（單位 μg/m³）；無有效樣本時回傳 None，絕不產生 NaN/Inf。"""
+    """計算 MAE、RMSE 與 bias（單位 μg/m³）；無有效樣本時回傳 None，嚴格防止 NaN/Inf/溢位。"""
     if len(observed) != len(predicted):
         raise ValueError("observed 與 predicted 長度必須相同")
     n = len(observed)
@@ -120,6 +134,8 @@ def compute_regression_metrics(
     sq_err_sum = 0.0
     err_sum = 0.0
     for y_true, y_hat in zip(observed, predicted):
+        if not (math.isfinite(y_true) and math.isfinite(y_hat)):
+            raise DataError("指標計算輸入包含非有限數值（NaN 或 Infinity）")
         err = y_hat - y_true
         abs_err_sum += abs(err)
         sq_err_sum += err * err
@@ -127,6 +143,8 @@ def compute_regression_metrics(
     mae = abs_err_sum / n
     rmse = math.sqrt(sq_err_sum / n)
     bias = err_sum / n
+    if not (math.isfinite(mae) and math.isfinite(rmse) and math.isfinite(bias)):
+        raise DataError("指標計算發生數值溢位或非有限結果")
     return {
         "mae_ug_m3": round(mae, 6),
         "rmse_ug_m3": round(rmse, 6),
@@ -153,12 +171,65 @@ def compute_skill_score(
     return round(skill, 6), "ok"
 
 
+def _apply_source_kind_policy(
+    provenance: dict[str, Any],
+    *,
+    source_kind: str,
+    is_verified_snapshot: bool,
+    detected_synthetic: bool,
+) -> dict[str, Any]:
+    """依來源真偽與 --source-kind 政策設定 data_origin、official_verified、source_id 與 source_url。"""
+    if source_kind not in ALLOWED_SOURCE_KINDS:
+        raise ValueError(f"不支援的 source_kind：{source_kind}（允許 {ALLOWED_SOURCE_KINDS}）")
+    updated = dict(provenance)
+    updated["dataset_schema"] = "AQX_P_13"
+
+    if source_kind == "official_snapshot":
+        if not is_verified_snapshot or detected_synthetic:
+            raise DataError(
+                "無法將非驗證原始快照或合成資料標記為 official_snapshot；僅接受含 manifest.json 與原始分頁 SHA256 之非合成快照"
+            )
+        updated["data_origin"] = "official_snapshot_verified"
+        updated["official_verified"] = True
+        updated["source_id"] = "AQX_P_13"
+        return updated
+
+    if source_kind == "synthetic" or (source_kind == "auto" and detected_synthetic):
+        updated["data_origin"] = "synthetic"
+        updated["official_verified"] = False
+        updated["source_id"] = "synthetic_aqx_p_13"
+        updated["source_url"] = None
+        updated["license_notes"] = None
+        updated["authenticity_note"] = (
+            "Synthetic fixture for offline testing only; NOT official MOENV observations."
+        )
+        return updated
+
+    if source_kind == "local_unverified" or not is_verified_snapshot:
+        updated["data_origin"] = "local_unverified"
+        updated["official_verified"] = False
+        updated["source_id"] = "local_unverified_aqx_p_13"
+        updated["source_url"] = None
+        updated["authenticity_note"] = (
+            "Local JSON/JSONL without verified MOENV raw snapshot manifest; NOT verified official snapshot."
+        )
+        return updated
+
+    # source_kind == "auto" and is_verified_snapshot and not detected_synthetic
+    updated["data_origin"] = "official_snapshot_verified"
+    updated["official_verified"] = True
+    updated["source_id"] = "AQX_P_13"
+    return updated
+
+
 def _load_normalized_jsonl(
     jsonl_path: Path,
     *,
     station_id: str | None = None,
     max_valid_pm25_ug_m3: float | None = MAX_VALID_PM25_UG_M3,
+    source_kind: str = "auto",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
     raw_bytes = jsonl_path.read_bytes()
     target_station = validate_station_id(station_id) if station_id else None
     rows: list[dict[str, Any]] = []
@@ -192,7 +263,7 @@ def _load_normalized_jsonl(
         val = rec.get("value_ug_m3")
         if flag == "ok" and val is not None:
             fval = float(val)
-            if not math.isfinite(fval) or fval < 0.0 or (max_valid_pm25_ug_m3 is not None and fval > max_valid_pm25_ug_m3):
+            if not math.isfinite(fval) or fval < 0.0 or (max_pm25 is not None and fval > max_pm25):
                 fval = None
                 flag = "invalid"
         else:
@@ -212,17 +283,22 @@ def _load_normalized_jsonl(
             "averaging_window": "hourly",
         })
     rows.sort(key=lambda r: (r["station_id"], r["observed_at_utc"]))
-    provenance = {
-        "source_id": "AQX_P_13",
-        "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
+    detected_synthetic = is_synthetic_payload(path=jsonl_path, payload=rows)
+    base_prov = {
         "query_params_without_api_key": {"input": str(jsonl_path), "input_format": "normalized_jsonl"},
         "retrieved_at_utc": datetime.now(UTC).isoformat(),
         "sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "record_count": len(rows),
-        "station_id": target_station,
+        "station_id": target_station or (rows[0]["station_id"] if len({r["station_id"] for r in rows}) == 1 else None),
         "license_notes": LICENSE_NOTES,
         "schema_version": W2_SCHEMA_VERSION,
     }
+    provenance = _apply_source_kind_policy(
+        base_prov,
+        source_kind=source_kind,
+        is_verified_snapshot=False,
+        detected_synthetic=detected_synthetic,
+    )
     return rows, provenance
 
 
@@ -232,10 +308,14 @@ def load_hourly_pm25_source(
     station_id: str | None = None,
     on_duplicate: str = "error",
     max_valid_pm25_ug_m3: float | None = MAX_VALID_PM25_UG_M3,
+    source_kind: str = "auto",
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
-    """從 W1 原始快照目錄／manifest.json、AQX_P_13 JSON 或正規化 JSONL 載入逐時 PM2.5 資料。"""
+    """從 W1 原始快照目錄／manifest.json、AQX_P_13 JSON 或正規化 JSONL 載入逐時 PM2.5 資料並標記來源真偽。"""
     if on_duplicate not in ALLOWED_DUPLICATE_POLICIES:
         raise ValueError(f"不支援的重複資料處理策略：{on_duplicate}")
+    if source_kind not in ALLOWED_SOURCE_KINDS:
+        raise ValueError(f"不支援的 source_kind：{source_kind}")
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
     validated_station = validate_station_id(station_id) if station_id else None
     duplicate_log: list[dict[str, Any]] = []
 
@@ -246,15 +326,23 @@ def load_hourly_pm25_source(
             on_duplicate=on_duplicate,
             duplicate_log=duplicate_log,
             station_id=validated_station,
-            max_valid_pm25_ug_m3=max_valid_pm25_ug_m3,
+            max_valid_pm25_ug_m3=max_pm25,
         )
-        return rows, snapshot["provenance"], duplicate_log
+        detected_synthetic = snapshot["provenance"].get("data_origin") == "synthetic"
+        provenance = _apply_source_kind_policy(
+            snapshot["provenance"],
+            source_kind=source_kind,
+            is_verified_snapshot=True,
+            detected_synthetic=detected_synthetic,
+        )
+        return rows, provenance, duplicate_log
 
     if input_path.suffix.lower() == ".jsonl":
         rows, provenance = _load_normalized_jsonl(
             input_path,
             station_id=validated_station,
-            max_valid_pm25_ug_m3=max_valid_pm25_ug_m3,
+            max_valid_pm25_ug_m3=max_pm25,
+            source_kind=source_kind,
         )
         return rows, provenance, duplicate_log
 
@@ -267,29 +355,56 @@ def load_hourly_pm25_source(
             on_duplicate=on_duplicate,
             duplicate_log=duplicate_log,
             station_id=validated_station,
-            max_valid_pm25_ug_m3=max_valid_pm25_ug_m3,
+            max_valid_pm25_ug_m3=max_pm25,
         )
-        return rows, snapshot["provenance"], duplicate_log
+        detected_synthetic = snapshot["provenance"].get("data_origin") == "synthetic"
+        provenance = _apply_source_kind_policy(
+            snapshot["provenance"],
+            source_kind=source_kind,
+            is_verified_snapshot=True,
+            detected_synthetic=detected_synthetic,
+        )
+        return rows, provenance, duplicate_log
 
     rows = parse_hourly_pm25(
         payload,
         on_duplicate=on_duplicate,
         duplicate_log=duplicate_log,
         station_id=validated_station,
-        max_valid_pm25_ug_m3=max_valid_pm25_ug_m3,
+        max_valid_pm25_ug_m3=max_pm25,
     )
-    provenance = {
-        "source_id": "AQX_P_13",
-        "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
+    detected_synthetic = is_synthetic_payload(path=input_path, payload=payload)
+    unique_stations = {r["station_id"] for r in rows}
+    base_prov = {
         "query_params_without_api_key": {"input": str(input_path), "input_format": "aqx_p_13_json"},
         "retrieved_at_utc": datetime.now(UTC).isoformat(),
         "sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "record_count": len(rows),
-        "station_id": validated_station,
+        "station_id": validated_station or (next(iter(unique_stations)) if len(unique_stations) == 1 else None),
         "license_notes": LICENSE_NOTES,
         "schema_version": W2_SCHEMA_VERSION,
     }
+    provenance = _apply_source_kind_policy(
+        base_prov,
+        source_kind=source_kind,
+        is_verified_snapshot=False,
+        detected_synthetic=detected_synthetic,
+    )
     return rows, provenance, duplicate_log
+
+
+def summarize_data_origin(provenances: Sequence[Mapping[str, Any]]) -> tuple[str, bool]:
+    """彙整所有輸入來源的 data_origin 與 official_verified 布林狀態。"""
+    origins = {str(p.get("data_origin") or "local_unverified") for p in provenances}
+    if not origins:
+        return "local_unverified", False
+    if origins == {"official_snapshot_verified"}:
+        return "official_snapshot_verified", True
+    if origins == {"synthetic"}:
+        return "synthetic", False
+    if origins == {"local_unverified"}:
+        return "local_unverified", False
+    return "mixed_unverified", False
 
 
 def compute_chronological_splits(
@@ -301,12 +416,12 @@ def compute_chronological_splits(
     test_ratio: float = 0.15,
 ) -> dict[str, dict[str, Any]]:
     """依目標觀測時間連續切分約 70% train / 15% validation / 15% test，確保無重疊且時間嚴格遞增。"""
-    if first_utc.tzinfo is None or last_utc.tzinfo is None:
-        raise DataError("first_utc 與 last_utc 必須包含時區資訊")
-    start = first_utc.astimezone(UTC)
-    end = last_utc.astimezone(UTC)
+    start = _require_aware_utc(first_utc, name="first_utc")
+    end = _require_aware_utc(last_utc, name="last_utc")
     if end < start:
         raise DataLeakageError("結束時間早於開始時間，無法建立時間切分")
+    if not (math.isfinite(train_ratio) and math.isfinite(val_ratio) and math.isfinite(test_ratio)):
+        raise ValueError("切分比例必須為有限正數")
     if train_ratio <= 0 or val_ratio <= 0 or test_ratio <= 0:
         raise ValueError("train_ratio、val_ratio、test_ratio 皆須大於零")
     if not math.isclose(train_ratio + val_ratio + test_ratio, 1.0, abs_tol=1e-6):
@@ -349,7 +464,7 @@ def compute_chronological_splits(
     return {
         "train": _entry("train", train_start, train_end, n_train, "historical_reference_fit_window"),
         "validation": _entry("validation", val_start, val_end, n_val, "rolling_origin_development_validation"),
-        "test": _entry("test", test_start, test_end, n_test, "frozen_holdout_single_pass"),
+        "test": _entry("test", test_start, test_end, n_test, "frozen_holdout_opt_in"),
     }
 
 
@@ -571,11 +686,13 @@ def evaluate_station_baselines(
     rolling_folds: int = 5,
     duplicate_log: list[dict[str, Any]] | None = None,
     max_valid_pm25_ug_m3: float | None = MAX_VALID_PM25_UG_M3,
+    evaluate_test: bool = False,
 ) -> dict[str, Any]:
-    """對輸入的逐時 PM2.5 紀錄分站執行 70/15/15 時間切分、validation rolling-origin 與一次性 test 評估。"""
+    """對輸入的逐時 PM2.5 紀錄分站執行 70/15/15 時間切分與 validation rolling-origin；預設密封 test，須明示 evaluate_test=True 才評分。"""
     for h in horizons:
         if h not in ALLOWED_HORIZONS:
             raise ValueError(f"不支援的預測時距：{h}（僅允許 {ALLOWED_HORIZONS}）")
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
     if not rows:
         raise DataError("沒有任何逐時 PM2.5 資料可供評估")
 
@@ -592,6 +709,8 @@ def evaluate_station_baselines(
         by_station_rows[sid].append(rec)
         station_names.setdefault(sid, rec.get("station_name"))
 
+    evaluated_splits: tuple[str, ...] = ("train", "validation", "test") if evaluate_test else ("train", "validation")
+
     station_reports: list[dict[str, Any]] = []
     for sid in sorted(by_station.keys(), key=lambda x: (0, int(x)) if x.isdigit() else (1, x)):
         series = by_station[sid]
@@ -605,18 +724,21 @@ def evaluate_station_baselines(
             test_ratio=test_ratio,
         )
 
-        # Clean serializable split summary
         splits_public: dict[str, Any] = {}
         split_metrics: dict[str, Any] = {}
         for split_name in ("train", "validation", "test"):
             sp = splits_internal[split_name]
-            s_dt = sp["_start_dt"]
-            e_dt = sp["_end_dt"]
             splits_public[split_name] = {k: v for k, v in sp.items() if not k.startswith("_")}
-            split_metrics[split_name] = {
-                f"{h}h": _evaluate_window_for_horizon(series, s_dt, e_dt, h)
-                for h in horizons
-            }
+            if split_name in evaluated_splits:
+                split_metrics[split_name] = {
+                    f"{h}h": _evaluate_window_for_horizon(series, sp["_start_dt"], sp["_end_dt"], h)
+                    for h in horizons
+                }
+            else:
+                split_metrics[split_name] = {
+                    "status": "sealed_not_evaluated",
+                    "reason": "Frozen test split is sealed by default during development; pass --evaluate-test explicitly for final holdout evaluation.",
+                }
 
         val_rolling = _evaluate_rolling_origin_validation(
             series,
@@ -631,13 +753,14 @@ def evaluate_station_baselines(
         st_month_report = station_month_quality_report(
             by_station_rows[sid],
             duplicate_log=st_dup_log,
-            max_valid_pm25_ug_m3=max_valid_pm25_ug_m3,
+            max_valid_pm25_ug_m3=max_pm25,
         )
 
         station_reports.append({
             "station_id": sid,
             "station_name": station_names.get(sid),
             "backtest_mode": "reconstructed_from_observed_at",
+            "test_split_unsealed": bool(evaluate_test),
             "data_window": {
                 "first_observed_at_utc": first_utc.isoformat(),
                 "last_observed_at_utc": last_utc.isoformat(),
@@ -655,37 +778,151 @@ def evaluate_station_baselines(
     return {
         "schema_version": W2_SCHEMA_VERSION,
         "backtest_mode": "reconstructed_from_observed_at",
+        "evaluation_phase": "final_holdout_test_unsealed" if evaluate_test else "development_validation_only",
+        "test_split_unsealed": bool(evaluate_test),
         "split_config": {
             "split_by": "target_observed_at_utc",
             "train_ratio": train_ratio,
             "val_ratio": val_ratio,
             "test_ratio": test_ratio,
             "rolling_origin_folds": rolling_folds,
-            "test_evaluation_policy": "frozen_holdout_single_pass",
+            "test_evaluation_policy": (
+                "explicit_opt_in_holdout_unsealed"
+                if evaluate_test
+                else "sealed_validation_only_default"
+            ),
         },
         "horizons": list(horizons),
         "models": list(BASELINE_MODELS),
         "elevated_pm25_threshold_ug_m3": ELEVATED_PM25_THRESHOLD_UG_M3,
         "qc_thresholds": {
             "min_valid_pm25_ug_m3": 0.0,
-            "max_valid_pm25_ug_m3": max_valid_pm25_ug_m3,
+            "max_valid_pm25_ug_m3": max_pm25,
             "threshold_type": "configurable_qc_heuristic",
         },
         "stations": station_reports,
     }
 
 
+def build_split_manifest(
+    evaluation: Mapping[str, Any],
+    provenances: Sequence[Mapping[str, Any]],
+    *,
+    on_duplicate: str,
+    max_valid_pm25_ug_m3: float | None,
+) -> dict[str, Any]:
+    """建立可重用之 Frozen Split Manifest，鎖定資料 SHA256、QC 門檻與各站 UTC 切分邊界。"""
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
+    prov_by_station: dict[str, Mapping[str, Any]] = {}
+    for p in provenances:
+        sid = p.get("station_id")
+        if sid is not None:
+            prov_by_station[str(sid)] = p
+    fallback_prov = provenances[0] if len(provenances) == 1 else None
+
+    stations_lock: dict[str, Any] = {}
+    for st in evaluation.get("stations", []):
+        sid = str(st["station_id"])
+        prov = prov_by_station.get(sid) or fallback_prov or {}
+        stations_lock[sid] = {
+            "station_id": sid,
+            "station_name": st.get("station_name"),
+            "data_sha256": prov.get("sha256"),
+            "data_origin": prov.get("data_origin"),
+            "official_verified": bool(prov.get("official_verified", False)),
+            "first_observed_at_utc": st["data_window"]["first_observed_at_utc"],
+            "last_observed_at_utc": st["data_window"]["last_observed_at_utc"],
+            "total_timeline_hours": st["data_window"]["total_timeline_hours"],
+            "splits": {
+                sp_name: {
+                    "start_utc": st["splits"][sp_name]["start_utc"],
+                    "end_utc": st["splits"][sp_name]["end_utc"],
+                    "timeline_hours": st["splits"][sp_name]["timeline_hours"],
+                }
+                for sp_name in ("train", "validation", "test")
+            },
+        }
+
+    return {
+        "manifest_version": SPLIT_MANIFEST_VERSION,
+        "split_config": {
+            "split_by": evaluation["split_config"]["split_by"],
+            "train_ratio": evaluation["split_config"]["train_ratio"],
+            "val_ratio": evaluation["split_config"]["val_ratio"],
+            "test_ratio": evaluation["split_config"]["test_ratio"],
+            "rolling_origin_folds": evaluation["split_config"]["rolling_origin_folds"],
+        },
+        "qc_options": {
+            "on_duplicate": on_duplicate,
+            "max_valid_pm25_ug_m3": max_pm25,
+        },
+        "stations": stations_lock,
+    }
+
+
+def verify_split_manifest(
+    manifest: Mapping[str, Any],
+    evaluation: Mapping[str, Any],
+    provenances: Sequence[Mapping[str, Any]],
+    *,
+    on_duplicate: str,
+    max_valid_pm25_ug_m3: float | None,
+) -> dict[str, Any]:
+    """嚴格驗證當前資料快照 SHA256、QC 參數與 UTC 切分邊界是否與凍結之 split manifest 一致。"""
+    if manifest.get("manifest_version") != SPLIT_MANIFEST_VERSION:
+        raise DataError(
+            f"Frozen split manifest 版本不符（預期 {SPLIT_MANIFEST_VERSION}，實得 {manifest.get('manifest_version')}）"
+        )
+    current = build_split_manifest(
+        evaluation,
+        provenances,
+        on_duplicate=on_duplicate,
+        max_valid_pm25_ug_m3=max_valid_pm25_ug_m3,
+    )
+    if manifest.get("split_config") != current["split_config"]:
+        raise DataError(
+            f"Frozen split manifest 驗證失敗：切分設定不符（鎖定={manifest.get('split_config')}，當前={current['split_config']}）"
+        )
+    if manifest.get("qc_options") != current["qc_options"]:
+        raise DataError(
+            f"Frozen split manifest 驗證失敗：QC 參數不符（鎖定={manifest.get('qc_options')}，當前={current['qc_options']}）"
+        )
+    locked_stations = manifest.get("stations")
+    if not isinstance(locked_stations, Mapping):
+        raise DataError("Frozen split manifest 缺少 stations 定義")
+
+    for sid, cur_st in current["stations"].items():
+        if sid not in locked_stations:
+            raise DataError(f"Frozen split manifest 驗證失敗：測站 {sid} 未列於凍結清單中")
+        exp_st = locked_stations[sid]
+        if exp_st.get("data_sha256") != cur_st.get("data_sha256"):
+            raise DataError(
+                f"Frozen split manifest 驗證失敗：測站 {sid} 資料 SHA256 不符"
+                f"（鎖定={exp_st.get('data_sha256')}，當前={cur_st.get('data_sha256')}）"
+            )
+        if exp_st.get("splits") != cur_st.get("splits"):
+            raise DataError(
+                f"Frozen split manifest 驗證失敗：測站 {sid} 時間切分邊界不符"
+            )
+    return {
+        "verified": True,
+        "manifest_version": SPLIT_MANIFEST_VERSION,
+        "stations_verified": sorted(current["stations"].keys()),
+    }
+
+
 def flatten_metrics_to_csv_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """將 W2 評估報告攤平為 CSV 列，便於表格檢視與後續 W3 模型對照。"""
+    """將 W2 評估報告攤平為 CSV 列（僅輸出已評分之 split，跳過未解封之 sealed test）。"""
     csv_rows: list[dict[str, Any]] = []
     for st in report.get("stations", []):
         sid = st["station_id"]
         sname = st.get("station_name") or ""
         for split_name in ("train", "validation", "test"):
-            sp_data = st["metrics_by_split"][split_name]
+            sp_data = st["metrics_by_split"].get(split_name)
+            if not isinstance(sp_data, Mapping) or sp_data.get("status") == "sealed_not_evaluated":
+                continue
             for h_key, h_data in sp_data.items():
                 h_val = h_data["horizon_h"]
-                # Individual model scope (all valid predictions for each model)
                 for model_name in BASELINE_MODELS:
                     m = h_data["models"][model_name]
                     csv_rows.append({
@@ -704,7 +941,6 @@ def flatten_metrics_to_csv_rows(report: Mapping[str, Any]) -> list[dict[str, Any
                         "skill_mae": None,
                         "skill_reason": "not_matched_scope",
                     })
-                # Matched fair comparison scope (exact common valid pairs across both baselines)
                 mc = h_data["matched_comparison"]
                 for model_name in BASELINE_MODELS:
                     m = mc[model_name]
@@ -751,6 +987,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--station-id", type=str, help="篩選特定官方測站數字代碼（如 32）")
     parser.add_argument(
+        "--source-kind",
+        choices=list(ALLOWED_SOURCE_KINDS),
+        default="auto",
+        help="來源真偽分類政策（預設 auto：自動區分 official_snapshot_verified / local_unverified / synthetic）",
+    )
+    parser.add_argument(
         "--on-duplicate",
         choices=sorted(ALLOWED_DUPLICATE_POLICIES),
         default="error",
@@ -760,7 +1002,7 @@ def main(argv: list[str] | None = None) -> int:
         "--max-pm25",
         type=float,
         default=MAX_VALID_PM25_UG_M3,
-        help=f"PM2.5 可調整 QC 啟發式上限門檻（μg/m³，預設 {MAX_VALID_PM25_UG_M3}）",
+        help=f"PM2.5 可調整 QC 啟發式上限門檻（μg/m³，預設 {MAX_VALID_PM25_UG_M3}；必須為有限正數）",
     )
     parser.add_argument(
         "--disable-max-pm25",
@@ -772,6 +1014,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--test-ratio", type=float, default=0.15, help="測試集時間比例（預設 0.15）")
     parser.add_argument("--rolling-folds", type=int, default=5, help="Validation rolling-origin 折數（預設 5）")
     parser.add_argument(
+        "--evaluate-test",
+        action="store_true",
+        help="明確解封並評分凍結測試集（預設關閉，日常開發與 W3 選模僅使用 Validation）",
+    )
+    parser.add_argument(
+        "--split-manifest",
+        type=Path,
+        help="指定既有的 Frozen Split Manifest JSON，強制核對資料 SHA256、QC 門檻與 UTC 切分邊界",
+    )
+    parser.add_argument(
+        "--save-split-manifest",
+        type=Path,
+        help="將本次凍結之 Split Manifest 寫出至指定 JSON 路徑，供後續 W3 強制驗證",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         help="輸出 w2_baseline_report.json 與 w2_baseline_metrics.csv 的目錄（建議位於 experiments/outputs/）",
@@ -779,7 +1036,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        effective_max_pm25 = None if args.disable_max_pm25 else args.max_pm25
+        effective_max_pm25 = validate_max_valid_pm25(None if args.disable_max_pm25 else args.max_pm25)
         all_rows: list[dict[str, Any]] = []
         provenances: list[dict[str, Any]] = []
         all_dup_logs: list[dict[str, Any]] = []
@@ -790,6 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
                 station_id=args.station_id,
                 on_duplicate=args.on_duplicate,
                 max_valid_pm25_ug_m3=effective_max_pm25,
+                source_kind=args.source_kind,
             )
             all_rows.extend(rows)
             provenances.append(prov)
@@ -803,9 +1061,28 @@ def main(argv: list[str] | None = None) -> int:
             rolling_folds=args.rolling_folds,
             duplicate_log=all_dup_logs,
             max_valid_pm25_ug_m3=effective_max_pm25,
+            evaluate_test=args.evaluate_test,
         )
 
+        split_manifest_verification: dict[str, Any] | None = None
+        if args.split_manifest:
+            if not args.split_manifest.is_file():
+                raise DataError(f"找不到指定的 Frozen Split Manifest：{args.split_manifest}")
+            locked_manifest = json.loads(args.split_manifest.read_text(encoding="utf-8-sig"))
+            split_manifest_verification = verify_split_manifest(
+                locked_manifest,
+                evaluation,
+                provenances,
+                on_duplicate=args.on_duplicate,
+                max_valid_pm25_ug_m3=effective_max_pm25,
+            )
+            split_manifest_verification["manifest_path"] = str(args.split_manifest)
+
+        data_origin, official_verified = summarize_data_origin(provenances)
+
         full_report: dict[str, Any] = {
+            "data_origin": data_origin,
+            "official_verified": official_verified,
             "experiment_metadata": {
                 "stage": "W2_PM25_BASELINES",
                 "schema_version": W2_SCHEMA_VERSION,
@@ -813,23 +1090,46 @@ def main(argv: list[str] | None = None) -> int:
                 "git_head_sha": _git_head_sha(),
                 "python_version": sys.version.split()[0],
                 "backtest_mode": "reconstructed_from_observed_at",
+                "evaluation_phase": evaluation["evaluation_phase"],
+                "test_split_unsealed": evaluation["test_split_unsealed"],
                 "parsing_options": {
                     "on_duplicate": args.on_duplicate,
                     "max_valid_pm25_ug_m3": effective_max_pm25,
                     "station_id": validate_station_id(args.station_id) if args.station_id else None,
+                    "source_kind": args.source_kind,
                 },
+                "split_manifest_verification": split_manifest_verification,
                 "inputs": [str(p) for p in args.input],
             },
             "data_provenance": provenances,
             **evaluation,
         }
 
+        artifacts: dict[str, str] = {}
+        if args.save_split_manifest:
+            split_manifest_obj = build_split_manifest(
+                evaluation,
+                provenances,
+                on_duplicate=args.on_duplicate,
+                max_valid_pm25_ug_m3=effective_max_pm25,
+            )
+            args.save_split_manifest.parent.mkdir(parents=True, exist_ok=True)
+            args.save_split_manifest.write_text(
+                json.dumps(split_manifest_obj, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            artifacts["split_manifest"] = str(args.save_split_manifest)
+
         if args.output_dir:
             args.output_dir.mkdir(parents=True, exist_ok=True)
             json_path = args.output_dir / "w2_baseline_report.json"
             csv_path = args.output_dir / "w2_baseline_metrics.csv"
+            artifacts["report_json"] = str(json_path)
+            artifacts["metrics_csv"] = str(csv_path)
+            # 先完整組裝 artifacts 再序列化寫盤，確保磁碟上的 JSON 報告包含完整 artifacts 路徑
+            full_report["artifacts"] = artifacts
             json_path.write_text(
-                json.dumps(full_report, ensure_ascii=False, indent=2) + "\n",
+                json.dumps(full_report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
                 encoding="utf-8",
             )
             csv_rows = flatten_metrics_to_csv_rows(full_report)
@@ -842,43 +1142,51 @@ def main(argv: list[str] | None = None) -> int:
                 writer = csv.DictWriter(fh, fieldnames=fieldnames)
                 writer.writeheader()
                 writer.writerows(csv_rows)
-            full_report["artifacts"] = {
-                "report_json": str(json_path),
-                "metrics_csv": str(csv_path),
-            }
+        elif artifacts:
+            full_report["artifacts"] = artifacts
+
+        summary_stations = []
+        for st in full_report["stations"]:
+            test_block = st["metrics_by_split"]["test"]
+            if isinstance(test_block, Mapping) and test_block.get("status") == "sealed_not_evaluated":
+                test_summary: Any = test_block
+            else:
+                test_summary = {
+                    h_key: {
+                        "n_matched": test_block[h_key]["matched_comparison"]["n_matched"],
+                        "persistence_mae": test_block[h_key]["matched_comparison"]["persistence"]["mae_ug_m3"],
+                        "seasonal_mae": test_block[h_key]["matched_comparison"]["seasonal_naive_24h"]["mae_ug_m3"],
+                        "seasonal_skill_mae": test_block[h_key]["matched_comparison"]["seasonal_naive_24h"]["skill_mae"],
+                    }
+                    for h_key in ("1h", "3h", "6h")
+                }
+            summary_stations.append({
+                "station_id": st["station_id"],
+                "station_name": st["station_name"],
+                "window": st["data_window"],
+                "validation_matched": {
+                    h_key: {
+                        "n_matched": st["metrics_by_split"]["validation"][h_key]["matched_comparison"]["n_matched"],
+                        "persistence_mae": st["metrics_by_split"]["validation"][h_key]["matched_comparison"]["persistence"]["mae_ug_m3"],
+                        "seasonal_mae": st["metrics_by_split"]["validation"][h_key]["matched_comparison"]["seasonal_naive_24h"]["mae_ug_m3"],
+                        "seasonal_skill_mae": st["metrics_by_split"]["validation"][h_key]["matched_comparison"]["seasonal_naive_24h"]["skill_mae"],
+                    }
+                    for h_key in ("1h", "3h", "6h")
+                },
+                "test_matched": test_summary,
+            })
 
         summary = {
             "stage": "W2_PM25_BASELINES",
+            "data_origin": full_report["data_origin"],
+            "official_verified": full_report["official_verified"],
+            "evaluation_phase": full_report["evaluation_phase"],
+            "test_split_unsealed": full_report["test_split_unsealed"],
             "backtest_mode": full_report["backtest_mode"],
-            "stations_evaluated": [
-                {
-                    "station_id": st["station_id"],
-                    "station_name": st["station_name"],
-                    "window": st["data_window"],
-                    "validation_matched": {
-                        h_key: {
-                            "n_matched": st["metrics_by_split"]["validation"][h_key]["matched_comparison"]["n_matched"],
-                            "persistence_mae": st["metrics_by_split"]["validation"][h_key]["matched_comparison"]["persistence"]["mae_ug_m3"],
-                            "seasonal_mae": st["metrics_by_split"]["validation"][h_key]["matched_comparison"]["seasonal_naive_24h"]["mae_ug_m3"],
-                            "seasonal_skill_mae": st["metrics_by_split"]["validation"][h_key]["matched_comparison"]["seasonal_naive_24h"]["skill_mae"],
-                        }
-                        for h_key in ("1h", "3h", "6h")
-                    },
-                    "test_matched": {
-                        h_key: {
-                            "n_matched": st["metrics_by_split"]["test"][h_key]["matched_comparison"]["n_matched"],
-                            "persistence_mae": st["metrics_by_split"]["test"][h_key]["matched_comparison"]["persistence"]["mae_ug_m3"],
-                            "seasonal_mae": st["metrics_by_split"]["test"][h_key]["matched_comparison"]["seasonal_naive_24h"]["mae_ug_m3"],
-                            "seasonal_skill_mae": st["metrics_by_split"]["test"][h_key]["matched_comparison"]["seasonal_naive_24h"]["skill_mae"],
-                        }
-                        for h_key in ("1h", "3h", "6h")
-                    },
-                }
-                for st in full_report["stations"]
-            ],
+            "stations_evaluated": summary_stations,
             "artifacts": full_report.get("artifacts"),
         }
-        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
         return 0
     except (OSError, ValueError, DataError, DataLeakageError, json.JSONDecodeError) as exc:
         print(f"W2 Baseline 評估失敗：{exc}", file=sys.stderr)

@@ -24,6 +24,7 @@ from airguard.moenv import (
     quality_summary,
     resolve_api_key,
     station_month_quality_report,
+    validate_max_valid_pm25,
     validate_moenv_filters,
 )
 
@@ -376,6 +377,47 @@ class MOENVTests(unittest.TestCase):
             page0_path.write_text("[]", encoding="utf-8")
             with self.assertRaises(DataError):
                 load_raw_snapshot(raw_dir, expected_dataset="AQX_P_13")
+
+    def test_qc_max_pm25_rejects_nan_inf_non_positive_and_allows_disable(self):
+        for bad_val in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0, True):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(ValueError):
+                    validate_max_valid_pm25(bad_val)
+                with self.assertRaises(ValueError):
+                    parse_hourly_pm25(self.fixture("aqx_p_13_synthetic.json"), max_valid_pm25_ug_m3=bad_val)
+
+        self.assertEqual(validate_max_valid_pm25(500.0), 500.0)
+        self.assertIsNone(validate_max_valid_pm25(None))
+
+        # W1 CLI 必須拒絕 NaN / Infinity / 負數，且 synthetic fixture 不可標記為官方已驗證來源
+        for bad_arg in ("NaN", "Infinity", "-Infinity", "-1", "0"):
+            with self.subTest(bad_arg=bad_arg):
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    rc = cli_main([
+                        "--dataset", "AQX_P_13",
+                        "--input", str(BASE / "aqx_p_13_synthetic.json"),
+                        f"--max-pm25={bad_arg}",
+                    ])
+                self.assertEqual(rc, 1)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rep_file = Path(tmpdir) / "w1_report.json"
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc = cli_main([
+                    "--dataset", "AQX_P_13",
+                    "--input", str(BASE / "aqx_p_13_synthetic.json"),
+                    "--disable-max-pm25",
+                    "--report-output", str(rep_file),
+                ])
+            self.assertEqual(rc, 0)
+            written = json.loads(rep_file.read_text(encoding="utf-8"))
+            self.assertEqual(written["data_origin"], "synthetic")
+            self.assertFalse(written["official_verified"])
+            self.assertIsNone(written["provenance"]["source_url"])
+            self.assertIsNone(written["parsing_options"]["max_valid_pm25_ug_m3"])
+            self.assertEqual(written["report_output"], str(rep_file))
 
 
 if __name__ == "__main__":

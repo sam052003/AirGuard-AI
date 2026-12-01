@@ -36,6 +36,6 @@ SHAP 圖表須綁定實際模型版本及特徵；跨活動記錄彙總需有資
 
 ## 實際結果狀態
 
-- **Track A — W2 Baselines（2026-12-01 本機已完成實測）**：已於 `src/airguard/baselines.py` 完成 `1/3/6h` Persistence 與 Seasonal Naive (24h)、目標時間 70/15/15 切分、Validation 5 折 rolling-origin 與 Frozen Test 一次性評估，並於本機臺中 6 站（優先試點西屯 `32`，沿用 W1 原始快照 SHA256）完成共同有效樣本實測，結果詳見 [docs/w2-baseline-results.md](w2-baseline-results.md)。GitHub CI 僅執行合成資料測試。
+- **Track A — W2 Baselines（2026-12-01 本機已完成實測）**：已於 `src/airguard/baselines.py` 完成 `1/3/6h` Persistence 與 Seasonal Naive (24h)、目標時間 70/15/15 切分、Frozen Split Manifest 鎖定與預設密封 Test 機制（須明示 `--evaluate-test` 才解封）、Validation 5 折 rolling-origin 與 W2 基準 Test 評估，並於本機臺中 6 站（優先試點西屯 `32`，沿用 W1 原始快照 SHA256）完成共同有效樣本實測，結果詳見 [docs/w2-baseline-results.md](w2-baseline-results.md)。後續 W3 選模須維持預設 Validation 模式，禁止使用 Test 反覆調參；GitHub CI 僅執行合成資料測試。
 - **Track A — W3 ML 模型（Ridge／Random Forest／XGBoost）**：**尚未實作與訓練**，維持待實測。
 - **Track B（Agent 30 題）與暴露指數單元測試**：**尚未執行**，不得事先填入假成功率或假指標。

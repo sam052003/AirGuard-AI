@@ -30,6 +30,7 @@ UTC = timezone.utc
 BASE_URL = "https://data.moenv.gov.tw/api/v2"
 DATASET_DETAIL_URL = "https://data.moenv.gov.tw/dataset/detail"
 ALLOWED_DATASETS = frozenset({"AQX_P_432", "AQX_P_488", "AQX_P_13", "AQX_P_07"})
+ALLOWED_DATA_ORIGINS = frozenset({"official_snapshot_verified", "local_unverified", "synthetic"})
 MISSING_TOKENS = frozenset({"", "-", "--", "NA", "N/A", "NULL", "ND", "X", "*", "－"})
 ALLOWED_DUPLICATE_POLICIES = frozenset({"error", "dedup_identical", "flag_conflict"})
 VALID_PM25_UNITS = frozenset({"μg/m3", "μg/m³", "ug/m3", "ug/m³", "μg/m^3", "ug/m^3", "µg/m3", "µg/m³"})
@@ -121,6 +122,54 @@ def resolve_api_key(
             return file_key
 
     raise ValueError(missing_msg)
+
+
+def validate_max_valid_pm25(value: float | None) -> float | None:
+    """驗證 PM2.5 QC 啟發式上限門檻：必須為有限正數或 None，嚴格拒絕 NaN、Infinity、布林與 <= 0。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("max_valid_pm25_ug_m3 必須為有限正數或 None（不可為布林值）")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_valid_pm25_ug_m3 格式無效；必須為有限正數或 None") from exc
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise ValueError("max_valid_pm25_ug_m3 必須為有限正數或 None（不可為 NaN、Infinity 或 <= 0）")
+    return numeric
+
+
+def is_synthetic_payload(
+    *,
+    path: Path | None = None,
+    payload: Any = None,
+    manifest: Mapping[str, Any] | None = None,
+) -> bool:
+    """判斷輸入是否為離線合成測試資料（避免將 synthetic fixture 誤標為官方實測）。"""
+    if manifest is not None:
+        if str(manifest.get("data_origin") or "").strip().lower() == "synthetic":
+            return True
+        if manifest.get("is_synthetic") is True:
+            return True
+    if path is not None:
+        parts_lower = [p.lower() for p in path.parts]
+        if "fixtures" in parts_lower or "synthetic" in path.name.lower():
+            return True
+    if isinstance(payload, dict):
+        meta = str(payload.get("metadata") or "")
+        if "合成" in meta or "synthetic" in meta.lower():
+            return True
+    records: list[Any] = []
+    if isinstance(payload, list):
+        records = payload[:20]
+    elif isinstance(payload, dict) and isinstance(payload.get("records"), list):
+        records = payload["records"][:20]
+    for item in records:
+        if isinstance(item, Mapping):
+            name = str(item.get("SiteName") or item.get("sitename") or item.get("station_name") or "")
+            if "合成" in name or "synthetic" in name.lower():
+                return True
+    return False
 
 
 def validate_station_id(station_id: str) -> str:
@@ -244,7 +293,7 @@ def parse_stations(
 ) -> list[dict[str, Any]]:
     """解析 AQX_P_07 官方測站基本資料，支援縣市過濾（自動正規化台／臺）。"""
     fetched_at = fetched_at or datetime.now(UTC)
-    if fetched_at.tzinfo is None:
+    if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
         raise DataError("fetched_at 必須含時區")
     target_county = _normalize_county(county) if county else None
     output: list[dict[str, Any]] = []
@@ -305,8 +354,9 @@ def parse_aqi(
 ) -> list[dict[str, Any]]:
     """讀取 AQX_P_432；發布時間缺失會明示 unknown，不捏造為即時。"""
     fetched_at = fetched_at or datetime.now(UTC)
-    if fetched_at.tzinfo is None:
+    if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
         raise DataError("fetched_at 必須含時區")
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
     target_county = _normalize_county(county) if county else None
     target_station = validate_station_id(station_id) if station_id else None
     output: list[dict[str, Any]] = []
@@ -320,7 +370,7 @@ def parse_aqi(
         if target_county and _normalize_county(row.get("county")) != target_county:
             continue
         aqi, status = _number(row.get("aqi"))
-        pm25, pm_status = _number(row.get("pm2.5"), max_value=max_valid_pm25_ug_m3)
+        pm25, pm_status = _number(row.get("pm2.5"), max_value=max_pm25)
         timestamp = row.get("publishtime")
         published_at = None
         if timestamp is not None and str(timestamp).strip():
@@ -347,8 +397,9 @@ def parse_historical_aqi(
 ) -> list[dict[str, Any]]:
     """解析 AQX_P_488 歷史 AQI；嚴格區分官方 AQI、當小時 PM2.5 與移動平均 PM2.5_AVG。"""
     fetched_at = fetched_at or datetime.now(UTC)
-    if fetched_at.tzinfo is None:
+    if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
         raise DataError("fetched_at 必須含時區")
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
     target_county = _normalize_county(county) if county else None
     target_station = validate_station_id(station_id) if station_id else None
     output: list[dict[str, Any]] = []
@@ -365,8 +416,8 @@ def parse_historical_aqi(
         raw_time = row.get("datacreationdate") or row.get("publishtime")
         observed_at = _timestamp(raw_time).isoformat()
         aqi, aqi_status = _number(row.get("aqi"))
-        pm25, pm25_status = _number(row.get("pm2.5"), max_value=max_valid_pm25_ug_m3)
-        pm25_avg, pm25_avg_status = _number(row.get("pm2.5_avg"), max_value=max_valid_pm25_ug_m3)
+        pm25, pm25_status = _number(row.get("pm2.5"), max_value=max_pm25)
+        pm25_avg, pm25_avg_status = _number(row.get("pm2.5_avg"), max_value=max_pm25)
         wind_speed, _ = _number(row.get("windspeed") if row.get("windspeed") is not None else row.get("wind_speed"))
         wind_direc, _ = _number(row.get("winddirec") if row.get("winddirec") is not None else row.get("wind_direc"))
 
@@ -408,8 +459,7 @@ def parse_hourly_pm25(
     """
     if on_duplicate not in ALLOWED_DUPLICATE_POLICIES:
         raise ValueError(f"不支援的重複資料處理策略：{on_duplicate}")
-    if max_valid_pm25_ug_m3 is not None and max_valid_pm25_ug_m3 <= 0:
-        raise ValueError("max_valid_pm25_ug_m3 必須大於零或為 None")
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
     target_station = validate_station_id(station_id) if station_id else None
     slots_by_key: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -430,7 +480,7 @@ def parse_hourly_pm25(
         day = _timestamp(row.get("monitordate"), allow_date=True).astimezone(TW).date()
         for hour in range(24):
             raw = row.get(f"monitorvalue{hour:02d}")
-            value, status = _number(raw, max_value=max_valid_pm25_ug_m3)
+            value, status = _number(raw, max_value=max_pm25)
             local_dt = datetime(day.year, day.month, day.day, hour, tzinfo=TW)
             obs_utc = local_dt.astimezone(UTC).isoformat()
             key = (sid, obs_utc)
@@ -530,6 +580,7 @@ def station_month_quality_report(
     - is_full_calendar_month_trainable（同 is_calendar_month_trainable）：同時滿足 is_full_calendar_span 且 is_calendar_coverage_trainable。
     - is_window_trainable（同 is_trainable）：已觀測片段視窗內完整率（valid_hours / window_expected_hours）>= min_trainable_coverage 且有效時數達標。
     """
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
     by_station: dict[str, dict[datetime, dict[str, Any]]] = defaultdict(dict)
     by_station_month: dict[tuple[str, str], list[tuple[datetime, dict[str, Any]]]] = defaultdict(list)
     station_names: dict[str, str | None] = {}
@@ -681,7 +732,7 @@ def station_month_quality_report(
         "backtest_mode": "reconstructed_from_observed_at",
         "qc_thresholds": {
             "min_valid_pm25_ug_m3": 0.0,
-            "max_valid_pm25_ug_m3": max_valid_pm25_ug_m3,
+            "max_valid_pm25_ug_m3": max_pm25,
             "threshold_type": "configurable_qc_heuristic",
             "max_pm25_reference": (
                 "1000.0 ug/m3 is a configurable QC heuristic threshold (adjustable via --max-pm25 or disabled with None); "
@@ -766,9 +817,27 @@ def load_raw_snapshot(snapshot_path: Path, *, expected_dataset: str | None = Non
             f"原始快照批次 SHA256 不符（預期 {expected_batch_sha}，實得 {computed_batch_sha}）"
         )
 
+    synthetic_detected = is_synthetic_payload(
+        path=manifest_file, payload=combined_records, manifest=manifest
+    )
+    if synthetic_detected:
+        data_origin = "synthetic"
+        official_verified = False
+        source_url = None
+        authenticity_note = "Synthetic snapshot for offline testing only; NOT official MOENV observations."
+    else:
+        data_origin = "official_snapshot_verified"
+        official_verified = True
+        source_url = manifest.get("source_url") or f"{DATASET_DETAIL_URL}/{manifest_source}"
+        authenticity_note = "Verified raw API page bytes and SHA256 against manifest.json."
+
     provenance = {
-        "source_id": manifest.get("source_id"),
-        "source_url": manifest.get("source_url"),
+        "dataset_schema": manifest_source,
+        "source_id": f"synthetic_{manifest_source.lower()}" if synthetic_detected else manifest_source,
+        "source_url": source_url,
+        "data_origin": data_origin,
+        "official_verified": official_verified,
+        "authenticity_note": authenticity_note,
         "query_params_without_api_key": manifest.get("query_params_without_api_key"),
         "retrieved_at_utc": manifest.get("retrieved_at_utc"),
         "sha256": computed_batch_sha,
@@ -979,7 +1048,7 @@ class MOENVClient:
                 "pages": manifest_pages,
             }
             manifest_path.write_text(
-                json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
+                json.dumps(manifest_payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
                 encoding="utf-8",
             )
             provenance["raw_snapshot_manifest"] = str(manifest_path)

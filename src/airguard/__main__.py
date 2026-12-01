@@ -19,6 +19,7 @@ from .moenv import (
     DataError,
     FetchError,
     MOENVClient,
+    is_synthetic_payload,
     load_raw_snapshot,
     parse_aqi,
     parse_historical_aqi,
@@ -26,6 +27,7 @@ from .moenv import (
     parse_stations,
     quality_summary,
     station_month_quality_report,
+    validate_max_valid_pm25,
     validate_station_id,
 )
 
@@ -53,14 +55,26 @@ def _load_offline_input(input_path: Path, dataset: str, station_id: str | None) 
         snapshot = load_raw_snapshot(input_path, expected_dataset=dataset)
         return snapshot["records"], snapshot["provenance"]
 
+    synthetic = is_synthetic_payload(path=input_path, payload=payload)
+    data_origin = "synthetic" if synthetic else "local_unverified"
+    source_id = f"{data_origin}_{dataset.lower()}"
+    authenticity_note = (
+        "Synthetic fixture for offline testing only; NOT official MOENV observations."
+        if synthetic
+        else "Local JSON without verified MOENV raw snapshot manifest; NOT verified official snapshot."
+    )
     provenance = {
-        "source_id": dataset,
-        "source_url": f"{DATASET_DETAIL_URL}/{dataset}",
+        "dataset_schema": dataset,
+        "source_id": source_id,
+        "source_url": None,
+        "data_origin": data_origin,
+        "official_verified": False,
+        "authenticity_note": authenticity_note,
         "query_params_without_api_key": {"input": str(input_path)},
         "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
         "sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "station_id": station_id,
-        "license_notes": LICENSE_NOTES,
+        "license_notes": None if synthetic else LICENSE_NOTES,
         "schema_version": SCHEMA_VERSION,
     }
     return payload, provenance
@@ -90,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
         "--max-pm25",
         type=float,
         default=MAX_VALID_PM25_UG_M3,
-        help=f"PM2.5 可調整 QC 啟發式上限門檻（μg/m³，預設 {MAX_VALID_PM25_UG_M3}；超過標記為 invalid）",
+        help=f"PM2.5 可調整 QC 啟發式上限門檻（μg/m³，預設 {MAX_VALID_PM25_UG_M3}；必須為有限正數，超過標記為 invalid）",
     )
     parser.add_argument(
         "--disable-max-pm25",
@@ -101,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        effective_max_pm25 = None if args.disable_max_pm25 else args.max_pm25
+        effective_max_pm25 = validate_max_valid_pm25(None if args.disable_max_pm25 else args.max_pm25)
         validated_station_id = validate_station_id(args.station_id) if args.station_id else None
         if args.input:
             payload, provenance = _load_offline_input(args.input, args.dataset, validated_station_id)
@@ -119,6 +133,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             payload = fetched["records"]
             provenance = fetched["provenance"]
+            provenance.setdefault("dataset_schema", args.dataset)
+            provenance.setdefault("data_origin", "official_live_api")
+            provenance.setdefault("official_verified", True)
 
         duplicate_log: list[dict[str, Any]] = []
         if args.dataset == "AQX_P_13":
@@ -155,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
             "dataset": args.dataset,
             "records": len(rows),
             "mode": "live" if args.live else "offline",
+            "data_origin": provenance.get("data_origin", "local_unverified"),
+            "official_verified": bool(provenance.get("official_verified", False)),
             "parsing_options": {
                 "on_duplicate": args.on_duplicate if args.dataset == "AQX_P_13" else None,
                 "max_valid_pm25_ug_m3": effective_max_pm25 if args.dataset != "AQX_P_07" else None,
@@ -175,18 +194,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(
-                "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows),
+                "".join(json.dumps(x, ensure_ascii=False, allow_nan=False) + "\n" for x in rows),
                 encoding="utf-8",
             )
             report["output"] = str(args.output)
         if args.report_output:
+            report["report_output"] = str(args.report_output)
             args.report_output.parent.mkdir(parents=True, exist_ok=True)
             args.report_output.write_text(
-                json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+                json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
                 encoding="utf-8",
             )
-            report["report_output"] = str(args.report_output)
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
         return 0
     except (OSError, ValueError, DataError, FetchError, json.JSONDecodeError) as exc:
         print(f"資料驗證失敗：{exc}", file=sys.stderr)
