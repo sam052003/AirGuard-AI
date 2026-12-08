@@ -1,6 +1,6 @@
 # AirGuard AI｜W6 Vercel 部署架構與操作指南（Synthetic Demo First）
 
-**對應 Issue**：`#19`（W6 P0｜Vercel 部署適配：Next.js 前端 + FastAPI 後端）  
+**對應 Issue**：`#19`（W6 P0｜Vercel 部署適配：Next.js 前端 + FastAPI 後端）、`#21`（W6a Hotfix｜移除衝突 `vercel.json` 內部 rewrite 恢復 FastAPI 原生 `/api/v1/*` 路由）  
 **最後更新**：2026-12-08  
 **部署策略**：採**雙 Vercel 專案隔離部署**與**兩階段上線（W6a Synthetic Demo → W6b Live MOENV）**，嚴格遵守本機開發相容、Production fail-closed、零密鑰外洩與誠實揭露驗證狀態原則。
 
@@ -8,14 +8,16 @@
 
 ## 1. 目前驗證狀態總覽（誠實揭露）
 
-> 本 PR 僅完成程式碼適配、離線回歸測試與部署文件；**尚未**建立 `air-guard-ai-api` Vercel 專案、未修改任何 Vercel 環境變數，亦未關閉 `air-guard-ai` 之 SSO Protection。所有尚未執行的雲端步驟一律標記為 `not_run`。
+> 本文件嚴格區分 `passed` / `failed` / `not_run`：先前 PR #20（merge `23f1a31`）部署之既有後端專案 `air-guard-ai-pm7m`（`dpl_7yLiidvVi1MpKVRCjuZpae9Rk8Qu`）雖建置 `READY` 且 `/openapi.json`、`/docs` 回傳 `200`，但因根目錄 `vercel.json` 誤設內部 rewrite 導致雲端 `/api/v1/*` 回傳 **HTTP 404（`failed`）**。本 Hotfix（Issue #21）移除該衝突 rewrite，**須於合併後重新部署並於真實雲端 URL 實測 `/api/v1/*` 回傳 200 後，方可標記為 verified，且在確認後端 200 前絕不先設定前端 `AIRGUARD_API_BASE_URL`**。
 
 | 驗證項目 | 狀態 | 說明 |
 |---|---|---|
-| `synthetic_ci`（Python + Web + Playwright E2E） | **已實測並由 GitHub Actions 驗證通過** | Python 72 項（含 W6 Vercel `module:variable` 入口契約／Fluid Compute `vercel.json`／延遲載入／CORS 6 項）、Vitest 22 項（含 `backendConfig`、`/api/v1/[...path]` fail-closed 與 64 KiB 有界串流限制 11 項）、Playwright E2E 4 組；本機與 GitHub Actions（Python 3.11／3.12 + Web CI）均實測通過 |
-| `vercel_preview_verified` | **`not_run`** | 既有前端專案 `air-guard-ai` 之 PR Preview `READY` 僅涵蓋前端靜態／Next.js 建置，**不代表後端 `air-guard-ai-api` 或雲端 E2E 已驗證**；須於 PR 合併後由負責人建立後端專案並設定 `AIRGUARD_API_BASE_URL` 驗證 |
-| `vercel_production_verified` | **`not_run`** | 同上；驗證完成前不對外宣稱已正式上線 |
-| `live_moenv_verified`（Vercel 雲端） | **`not_run`** | W6a 不注入 `MOENV_API_KEY`；僅於 W6b 由負責人在 `air-guard-ai-api` 獨立驗證（W5 本機煙霧實測另詳 `docs/w5-web-results.md`） |
+| `synthetic_ci`（Python + Web + Playwright E2E） | **`passed`（本機與 GitHub Actions 通過）** | Python 73 項（含 W6 Vercel `module:variable` 入口契約、Fluid Compute `vercel.json` 無 `memory`、無衝突 rewrite 防回歸、延遲載入、CORS 共 7 項）、Vitest 22 項（含 `backendConfig`、`/api/v1/[...path]` fail-closed 與 64 KiB 有界串流限制 11 項）、Playwright E2E 4 組 |
+| `vercel_backend_build`（`air-guard-ai-pm7m`） | **`passed`（`dpl_7yLiidvVi1MpKVRCjuZpae9Rk8Qu` READY）** | 2026-12-08 實測：Python 3.12 / `uv` / `pyproject.toml` 建置成功（`Bundle size 490.58 MB` 經 Large Functions 優化完成），`GET /openapi.json` 與 `GET /docs` 皆為 HTTP 200 |
+| `vercel_backend_api_v1_verified`（`https://air-guard-ai-pm7m.vercel.app/api/v1/*`） | **前版 `failed`（404）→ Hotfix 後 `not_run`** | 前版（`23f1a31`）因 `vercel.json` 將 `/api/v1/(.*)` rewrite 至 `/api/index.py` 導致 `/health`、`/stations`、`/aqi` 皆回 404；待本 Hotfix 合併重新部署後實測確認 200 |
+| `vercel_preview_verified`（前後端雲端串接） | **`not_run`** | 既有前端專案 `air-guard-ai` 之 PR Preview `READY` 僅涵蓋前端 Next.js 建置，**不代表後端或前後端雲端 E2E 已驗證**；須先確認後端 7 端點真實 200 後，再設定前端 `AIRGUARD_API_BASE_URL` |
+| `vercel_production_verified`（前後端雲端串接） | **`not_run`** | 同上；驗證完成前不對外宣稱已正式上線 |
+| `live_moenv_verified`（Vercel 雲端） | **`not_run`** | W6a 不注入 `MOENV_API_KEY`；僅於 W6b 由負責人在 `air-guard-ai-pm7m` 獨立驗證（W5 本機煙霧實測另詳 `docs/w5-web-results.md`） |
 | `ml_live_verified`（Vercel 雲端） | **`not_run`** | W6a 排除 `models/**`；雲端 Live 預測維持安全降級 `503 unavailable` |
 
 ---
@@ -25,7 +27,7 @@
 ```mermaid
 flowchart LR
     U["Browser / User"] -->|"HTTPS 同源請求 /api/v1/*"| FE["Vercel 前端專案：air-guard-ai\nRoot Directory: app\nNext.js 15 App Router"]
-    FE -->|"AIRGUARD_API_BASE_URL 合法 HTTPS\nServer-side Rewrite / Proxy"| BE["Vercel 後端專案：air-guard-ai-api\nRoot Directory: . (repo root)\nVercel Python Runtime (api/index.py)"]
+    FE -->|"AIRGUARD_API_BASE_URL 合法 HTTPS\nServer-side Rewrite / Proxy"| BE["Vercel 後端專案：air-guard-ai-pm7m\nRoot Directory: . (repo root)\nVercel FastAPI Native Routing (api.index:app)"]
     FE -.->|"未設定或非合法 HTTPS (fail-closed)\n絕不回退 127.0.0.1"| ERR["/api/v1/[...path] Route Handler\nHTTP 503 backend_not_configured\n+ UI Backend Not Configured 橫幅"]
     BE -->|"W6a Synthetic Demo"| DEMO["src/airguard/api/synthetic_demo.py\n固定合成臺中六站 + 8 情境\nRule-only Agent"]
     BE -.->|"W6b Live MOENV (後續)"| MOENV["環境部開放資料 API\nAQX_P_07 / 432 / 13"]
@@ -36,7 +38,7 @@ flowchart LR
 | 專案名稱 | 角色 | Vercel Project ID | Root Directory | 入口／組態 | 說明 |
 |---|---|---|---|---|---|
 | **`air-guard-ai`**（既有） | Next.js Web 前端 | `prj_XnmE7Qp5Vao5KxlFcRO8DuEVSVsn` | `app` | `app/next.config.ts`、`app/src/lib/backendConfig.ts`、`app/src/app/api/v1/[...path]/route.ts` | **嚴禁刪除、改名或重複建立**；目前啟用 SSO Protection，由負責人管控 |
-| **`air-guard-ai-api`**（待建立） | FastAPI Python 後端 | PR 審查合併後由負責人建立 | `.`（倉庫根目錄） | `api/__init__.py`、`api/index.py`、`vercel.json`、`pyproject.toml`（`[tool.vercel] entrypoint = "api.index:app"`） | 保留全部 7 項 `/api/v1/*` 端點與 W1–W5 安全邊界；排除 `app/**`、`tests/**`、`models/**` 等非後端資產 |
+| **`air-guard-ai-pm7m`**（既有後端） | FastAPI Python 後端 | `prj_h2b6ASOYVkoZ9nC20t5w9WwJgi95`（URL：`https://air-guard-ai-pm7m.vercel.app`） | `.`（倉庫根目錄） | `api/__init__.py`、`api/index.py`、`vercel.json`（無 `rewrites`、無 `memory`）、`pyproject.toml`（`[tool.vercel] entrypoint = "api.index:app"`） | **嚴禁重建或刪除**；由 FastAPI 原生 ASGI router 接住 `/api/v1/*`，保留全部 7 項端點與 W1–W5 安全邊界；排除 `app/**`、`tests/**`、`models/**` 等非後端資產 |
 
 ---
 
@@ -79,17 +81,26 @@ flowchart LR
    - `excludeFiles`: `{app/**,docs/**,tests/**,experiments/**,myplan/**,research/**,data/**,models/**,.github/**,*.md}`，排除前端、文件、測試、研究與本機模型封包。
    - `maxDuration: 30`（秒）：位於 Vercel Hobby（上限 300s）與 Pro 安全區間，並留有足夠餘裕給 10 秒工具逾時與 Agent 編排。
    - **刻意不設定 `functions["api/index.py"].memory`**：Vercel 官方文件明確規定 **Fluid Compute 啟用時不支援在 `vercel.json` 設定 `memory`**（否則建置期會產生警告或錯誤）；CPU／記憶體改由 Vercel Dashboard（**Settings → Functions → Function CPU / Memory**）管理，Hobby 方案採預設配置（2 GB / 1 vCPU）。
-   - `pyproject.toml` 的 `[tool.vercel].entrypoint` 採官方 `module:variable` 格式（`api.index:app`，搭配 `api/__init__.py` 與 `api/index.py`）；`rewrites` 僅將 `/api/v1/(.*)` 轉交 `/api/index.py`，避免非 API 雜訊請求消耗函式呼叫額度。
+   - `pyproject.toml` 的 `[tool.vercel].entrypoint` 採官方 `module:variable` 格式（`api.index:app`，搭配 `api/__init__.py` 與 `api/index.py`）；**根目錄 `vercel.json` 刻意不設定 `rewrites`**，由 Vercel FastAPI Backend Framework 原生將所有請求原始路徑直接送入 FastAPI ASGI router。
 3. **Vercel Large Functions（5 GB Public Beta）/ Fluid Compute 設定**：
-   - 因本專案遵循單一 `requirements.lock.txt` 與 `pyproject.toml` 完整相容原則，Vercel 使用 `uv` 讀取 `pyproject.toml` 時會安裝完整 ML 套件（Linux 總解壓約 ~680+ MB，無法單靠 Lazy Import 縮減）。
-   - 建立 `air-guard-ai-api` 時請確認啟用 **Vercel Fluid Compute 與 Large Functions（5 GB 未壓縮 public beta；新專案預設開啟 Fluid Compute）**，並建議於環境變數顯式設定 `VERCEL_SUPPORT_LARGE_FUNCTIONS=1`。
+   - 因本專案遵循單一 `requirements.lock.txt` 與 `pyproject.toml` 完整相容原則，Vercel 使用 `uv` 讀取 `pyproject.toml` 時會安裝完整 ML 套件（2026-12-08 `air-guard-ai-pm7m` 實測建置記錄：`Bundle size (490.58 MB) exceeds the standard size; optimizing dependencies.` 並成功 `READY`；Lazy Import 無法縮減建置包體積）。
+   - 於 `air-guard-ai-pm7m` 維持啟用 **Vercel Fluid Compute 與 Large Functions（5 GB 未壓縮 public beta）**，並建議維持環境變數 `VERCEL_SUPPORT_LARGE_FUNCTIONS=1`。
    - **備援方案**：若後續因帳戶方案限制無法使用 Large Functions 而於建置期觸發 500 MB 錯誤，可另開精準 PR 將 ML 套件移至 `pyproject.toml` 的 `[project.optional-dependencies] ml`，並同步更新 CI 安裝指令為 `pip install -c requirements.lock.txt -e ".[ml]"`（不於本次 PR 破壞既有單一安裝指令）。
+
+### 4.3 真實雲端 404 根因紀錄與 Hotfix（Issue #21，2026-12-08）
+
+- **實測現象**：於 PR #20（`23f1a31`）部署 `air-guard-ai-pm7m`（Deployment `dpl_7yLiidvVi1MpKVRCjuZpae9Rk8Qu`）後，實測 `GET /openapi.json` 與 `GET /docs` 均回傳 **HTTP 200**，確認 FastAPI ASGI app 已成功啟動；但 `GET /api/v1/health`、`/api/v1/stations`、`/api/v1/aqi` 與 `/api/index.py` 卻全數回傳 **HTTP 404**（`{"detail":"Not Found"}`）。
+- **根因**：Vercel Build Logs 明確發出警告：
+  > `WARNING! Internal rewrites in backend framework projects now route requests using the rewritten destination path. This behavior was previously unsupported and may change which application route handles a request.`
+  
+  先前根目錄 `vercel.json` 寫入 `{"rewrites":[{"source":"/api/v1/(.*)","destination":"/api/index.py"}]}`，導致 Vercel 在將請求送入 FastAPI 前，先把路徑從 `/api/v1/health` 改寫成 `/api/index.py`；而 FastAPI 原生僅註冊 `/api/v1/*`，並無 `/api/index.py` 路由，因此全數 404。相對地，`/openapi.json` 與 `/docs` 未命中該 rewrite，故正常回傳 200。
+- **Hotfix 修正**：完全移除根目錄 `vercel.json` 的 `rewrites` 區塊，僅保留有效的 `functions["api/index.py"].maxDuration` 與 `excludeFiles`，讓 Vercel FastAPI Framework Native Routing 直接把原始路徑傳遞給 FastAPI ASGI router；並於 `tests/test_vercel_deployment.py` 加入防回歸測試禁止未來再將 `/api/v1/*` 改寫至 `/api/index.py`。
 
 ---
 
 ## 5. 環境變數設定清單（僅列鍵名，嚴禁填入密鑰值）
 
-### 5.1 後端專案：`air-guard-ai-api`（Root Directory = `.`）
+### 5.1 後端專案：`air-guard-ai-pm7m`（Root Directory = `.`）
 
 | 變數鍵名 | W6a Synthetic Demo（首階段） | W6b Live MOENV（第二階段） | 適用環境 | 說明 |
 |---|---|---|---|---|
@@ -126,38 +137,35 @@ flowchart LR
 
 ## 7. 負責人手動部署順序與回滾步驟（PR 合併後執行）
 
-### 7.1 建立與連線步驟（W6a Synthetic Demo）
+### 7.1 Hotfix 合併後驗證與前端串接順序（W6a Synthetic Demo）
 
-1. **確認 PR 審查與合併**：完成 ChatGPT Code Review、所有 GitHub Actions CI 綠燈後，由負責人合併至 `main`。
-2. **建立獨立後端專案 `air-guard-ai-api`**：
-   - 於 Vercel Dashboard 匯入同一個 GitHub Repository `sam052003/AirGuard-AI`。
-   - Project Name 填 `air-guard-ai-api`，**Root Directory 保持 `.`（倉庫根目錄）**。
-   - 依第 5.1 節設定 W6a 環境變數：`AIRGUARD_DATA_MODE=synthetic_demo`、`VERCEL_SUPPORT_LARGE_FUNCTIONS=1`、`AIRGUARD_CORS_ORIGINS=https://<air-guard-ai-domain>`。
-   - 執行初次 Deploy，記錄實際分配之 HTTPS 網域（例：`https://air-guard-ai-api.vercel.app`）。
-3. **驗證後端 7 項端點**：
-   - `GET https://<backend>/api/v1/health?mode=synthetic_demo` → `200`、`status: "ok"`、`is_synthetic: true`、`Cache-Control: no-store`。
-   - `GET https://<backend>/api/v1/stations?county=臺中市&mode=synthetic_demo` → `200`、回傳臺中 6 站。
-   - `GET https://<backend>/api/v1/aqi?station_id=32&population_group=general&mode=synthetic_demo` → `200`。
-   - `GET https://<backend>/api/v1/history?station_id=32&hours=24&mode=synthetic_demo` → `200`（`partial`，缺值為 `null` 不補 0）。
-   - `POST https://<backend>/api/v1/forecast`、`POST /api/v1/activity/estimate`、`POST /api/v1/agent/query`（`mode: "synthetic_demo"`）→ 皆 `200`，無任何密鑰或本機路徑外洩。
-   - 額外確認 `GET https://<backend>/api/v1/health?mode=live` → `200`、`status: "degraded"`、`moenv_ready: false`、`model_bundle_ready: false`。
-   - 確認 `air-guard-ai-api` 之 Deployment Protection 設定不會阻擋前端 `air-guard-ai` 的 Server-side Rewrite（若後端開啟 Vercel Authentication 且未配置 bypass，前端同源 rewrite 呼叫 `/api/v1/*` 將遭 401 攔截）。
-4. **連接既有前端專案 `air-guard-ai`**：
+1. **確認 Hotfix PR（Issue #21）審查與合併**：完成 ChatGPT Code Review、所有 GitHub Actions CI 綠燈後，由負責人合併至 `main`，觸發既有後端專案 **`air-guard-ai-pm7m`**（`prj_h2b6ASOYVkoZ9nC20t5w9WwJgi95`，Root Directory = `.`）自動重新部署（**切勿重建或刪除既有後端專案**）。
+2. **確認 Build Logs 與原生路由**：確認部署 `READY` 且 Build Logs 不再出現 `Internal rewrites in backend framework projects...` 警告。
+3. **先獨立驗證後端 7 項端點（全數確認 200 前，切勿先設定前端 `AIRGUARD_API_BASE_URL`）**：
+   - `GET https://air-guard-ai-pm7m.vercel.app/openapi.json` → `200`（列有 7 項 `/api/v1/*` 端點）。
+   - `GET https://air-guard-ai-pm7m.vercel.app/api/v1/health?mode=synthetic_demo` → `200`、`status: "ok"`、`is_synthetic: true`、`Cache-Control: no-store`。
+   - `GET https://air-guard-ai-pm7m.vercel.app/api/v1/stations?county=臺中市&mode=synthetic_demo` → `200`、回傳臺中 6 站。
+   - `GET https://air-guard-ai-pm7m.vercel.app/api/v1/aqi?station_id=32&population_group=general&mode=synthetic_demo` → `200`。
+   - `GET https://air-guard-ai-pm7m.vercel.app/api/v1/history?station_id=32&hours=24&mode=synthetic_demo` → `200`（`partial`，缺值為 `null` 不補 0）。
+   - `POST https://air-guard-ai-pm7m.vercel.app/api/v1/forecast`、`POST /api/v1/activity/estimate`、`POST /api/v1/agent/query`（`mode: "synthetic_demo"`）→ 皆 `200`，無任何密鑰或本機路徑外洩。
+   - 額外確認 `GET https://air-guard-ai-pm7m.vercel.app/api/v1/health?mode=live` → `200`、`status: "degraded"`、`moenv_ready: false`、`model_bundle_ready: false`。
+   - 確認 `air-guard-ai-pm7m` 之 Deployment Protection 設定不會阻擋前端 `air-guard-ai` 的 Server-side Rewrite（若後端開啟 Vercel Authentication 且未配置 bypass，前端同源 rewrite 呼叫 `/api/v1/*` 將遭 401 攔截）。
+4. **確認後端真實 200 後，再連接既有前端專案 `air-guard-ai`**：
    - 開啟既有專案 `air-guard-ai`（`prj_XnmE7Qp5Vao5KxlFcRO8DuEVSVsn`，確認 Root Directory 維持 `app`）。
-   - 於 Settings → Environment Variables 設定 `AIRGUARD_API_BASE_URL=https://<backend>`（Production 與 Preview）。
+   - 於 Settings → Environment Variables 設定 `AIRGUARD_API_BASE_URL=https://air-guard-ai-pm7m.vercel.app`（Production 與 Preview）。
    - 觸發一次 Redeploy（讓 `next.config.ts` 讀入正式 HTTPS 上游）。
 5. **瀏覽器端到端人工驗收**：
    - 開啟前端網址，確認頂部顯示「**合成示範資料，非即時監測**」與 `Rule-only` 徽章。
    - 依序操作：臺中六站切換、官方 AQI vs W3 1/3/6h 分卡、24h 缺值斷點圖表、活動時長 `2h`（50% 覆蓋不補 0）、Rule-only Agent 查詢與 Tool Trace 展開。
    - 測試失效情境：`api_unavailable`、`missing_model`（未來暴露 `0%`）、`stale_aqi`、以及 `>6h` `out_of_horizon`。
    - 切換至「正式模式（Live）」，確認誠實降級為 `unavailable`（未設定金鑰），絕不顯示合成數值冒充即時。
-6. **紀錄證據**：完成後將實測結果回填至本文件第 1 節驗證狀態表（更新 `vercel_preview_verified` / `vercel_production_verified`）。
+6. **紀錄證據**：完成後將實測結果回填至本文件第 1 節驗證狀態表（更新 `vercel_backend_api_v1_verified`、`vercel_preview_verified`、`vercel_production_verified`）。
 
 ### 7.2 W6b Live MOENV（僅於 W6a 驗收完成後）
 
-- 僅在 `air-guard-ai-api` 加入 `MOENV_API_KEY`，驗證 Live 模式下 `/stations`、`/aqi`、`/history` 能回傳真實環境部資料且時間戳／來源正確，而無本機模型封包時 `/forecast` 與未來活動估算仍誠實降級為 `503 unavailable`。
+- 僅在 `air-guard-ai-pm7m` 加入 `MOENV_API_KEY`，驗證 Live 模式下 `/stations`、`/aqi`、`/history` 能回傳真實環境部資料且時間戳／來源正確，而無本機模型封包時 `/forecast` 與未來活動估算仍誠實降級為 `503 unavailable`。
 
 ### 7.3 回滾方式
 
-- **後端異常回滾**：於 `air-guard-ai-api` 使用 Vercel **Instant Rollback** 切回前一個正常 Deployment。
+- **後端異常回滾**：於 `air-guard-ai-pm7m` 使用 Vercel **Instant Rollback** 切回前一個正常 Deployment。
 - **前端緊急切斷**：於 `air-guard-ai` 移除 `AIRGUARD_API_BASE_URL` 並 Redeploy，前端會立即進入 fail-closed 狀態（`/api/v1/*` 回傳 `503 backend_not_configured`，介面顯示 `Backend Not Configured` 警示），確保不會誤連 `127.0.0.1` 或展示任何不實數值。

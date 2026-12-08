@@ -163,13 +163,41 @@ class VercelDeploymentTests(unittest.TestCase):
         for must_exclude in ("app/**", "docs/**", "tests/**", "experiments/**", "data/**", "models/**"):
             self.assertIn(must_exclude, exclude_pattern)
 
-        rewrites = cfg.get("rewrites", [])
-        self.assertTrue(
-            any(
-                r.get("source") == "/api/v1/(.*)" and r.get("destination") == "/api/index.py"
-                for r in rewrites
-            )
-        )
+        # Vercel FastAPI Backend Framework 採原生 ASGI 路由；禁止以內部 rewrite 將 /api/v1/* 改寫至 /api/index.py（否則線上全部 404）
+        rewrites = cfg.get("rewrites") or []
+        self.assertEqual(rewrites, [])
+
+    def test_vercel_native_fastapi_routing_never_rewrites_api_v1_to_index_py(self):
+        """回歸防護（Issue #21）：驗證 vercel.json 不含會改壞 FastAPI 路徑的 rewrite，且原生 ASGI 路由正確服務 /openapi.json、/docs 與 /api/v1/*。"""
+        cfg = json.loads(VERCEL_JSON_PATH.read_text(encoding="utf-8"))
+        for rule in cfg.get("rewrites") or []:
+            src = str(rule.get("source") or "")
+            dst = str(rule.get("destination") or "")
+            self.assertNotIn("/api/index.py", dst)
+            self.assertFalse(dst.endswith(".py"), f"不可將 FastAPI 路由改寫至 Python 檔案路徑：{rule!r}")
+            self.assertFalse(src.startswith("/api/v1"), f"不可攔截改寫 FastAPI 原生 /api/v1/* 路徑：{rule!r}")
+
+        _, _, asgi_app = _resolve_vercel_entrypoint()
+        client = TestClient(asgi_app)
+
+        # /openapi.json 與 /docs 由 FastAPI 原生提供 200
+        r_openapi = client.get("/openapi.json")
+        self.assertEqual(r_openapi.status_code, 200)
+        openapi_paths = r_openapi.json().get("paths", {})
+        for route in EXPECTED_SEVEN_ROUTES:
+            self.assertIn(route, openapi_paths)
+
+        r_docs = client.get("/docs")
+        self.assertEqual(r_docs.status_code, 200)
+
+        # 重現根因證據：FastAPI 並無 /api/index.py 路由，因此若被 Vercel rewrite 成 /api/index.py 必回 404
+        r_index_py = client.get("/api/index.py")
+        self.assertEqual(r_index_py.status_code, 404)
+
+        # 原生 /api/v1/* 路徑保持 200（此為本機 ASGI 契約驗證，真實雲端 200 仍須部署後實測）
+        r_health = client.get("/api/v1/health?mode=synthetic_demo")
+        self.assertEqual(r_health.status_code, 200)
+        self.assertTrue(r_health.json()["is_synthetic"])
 
     def test_cold_start_import_does_not_eagerly_import_heavy_ml_packages(self):
         # 驗證獨立子行程以官方 module:variable（api.index:app）冷啟動時不預載重型 ML 套件，降低冷啟動延遲與記憶體

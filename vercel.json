@@ -5,11 +5,5 @@
       "maxDuration": 30,
       "excludeFiles": "{app/**,docs/**,tests/**,experiments/**,myplan/**,research/**,data/**,models/**,.github/**,*.md}"
     }
-  },
-  "rewrites": [
-    {
-      "source": "/api/v1/(.*)",
-      "destination": "/api/index.py"
-    }
-  ]
+  }
 }
