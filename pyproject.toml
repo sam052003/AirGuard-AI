@@ -24,4 +24,4 @@ dependencies = [
 where = ["src"]
 
 [tool.vercel]
-entrypoint = "api/index.py"
+entrypoint = "api.index:app"

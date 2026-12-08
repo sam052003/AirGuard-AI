@@ -46,6 +46,69 @@ function normalizeAllowedPath(segments: string[] | undefined, method: "GET" | "P
   return null;
 }
 
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super("payload_too_large");
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+/**
+ * 有界串流讀取 POST 請求主體：
+ * 1) 先檢查合法 Content-Length 標頭，超過上限即快速拒絕，完全不讀取串流；
+ * 2) 無 Content-Length 或 chunked 傳輸時，逐塊計數至 maxBytes+1 立即取消串流，
+ *    避免先將超大型 payload 整包讀入記憶體才檢查。
+ */
+async function readBoundedRequestBody(req: NextRequest, maxBytes: number): Promise<string> {
+  const contentLengthHeader = req.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const trimmed = contentLengthHeader.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const declaredBytes = Number(trimmed);
+      if (Number.isSafeInteger(declaredBytes) && declaredBytes > maxBytes) {
+        throw new PayloadTooLargeError();
+      }
+    }
+  }
+
+  const stream = req.body;
+  if (!stream) {
+    return "";
+  }
+
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel("payload_too_large").catch(() => {});
+        throw new PayloadTooLargeError();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(combined);
+}
+
 async function handleApiFallback(
   req: NextRequest,
   context: { params: Promise<{ path?: string[] }> },
@@ -91,21 +154,24 @@ async function handleApiFallback(
   const targetUrl = `${upstream.destination}/api/v1/${normalizedPath}${req.nextUrl.search}`;
   let bodyText: string | undefined;
   if (method === "POST") {
-    const rawBody = await req.text();
-    if (Buffer.byteLength(rawBody, "utf8") > MAX_FORWARD_BODY_BYTES) {
-      return jsonNoStore(
-        413,
-        {
-          status: "needs_input",
-          reason: "payload_too_large",
-          is_synthetic: false,
-          limitations: [`請求主體超過大小上限（${MAX_FORWARD_BODY_BYTES} bytes）。`],
-          trace_id: traceId,
-        },
-        traceId,
-      );
+    try {
+      bodyText = await readBoundedRequestBody(req, MAX_FORWARD_BODY_BYTES);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return jsonNoStore(
+          413,
+          {
+            status: "needs_input",
+            reason: "payload_too_large",
+            is_synthetic: false,
+            limitations: [`請求主體超過大小上限（${MAX_FORWARD_BODY_BYTES} bytes）。`],
+            trace_id: traceId,
+          },
+          traceId,
+        );
+      }
+      throw err;
     }
-    bodyText = rawBody;
   }
 
   try {

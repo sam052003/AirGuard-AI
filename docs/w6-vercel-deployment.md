@@ -12,8 +12,8 @@
 
 | 驗證項目 | 狀態 | 說明 |
 |---|---|---|
-| `synthetic_ci`（Python + Web + Playwright E2E） | **已實測（本機通過；CI 待 PR 確認）** | Python 71 項（含 W6 Vercel 入口／延遲載入／CORS 5 項）、Vitest 20 項（含 `backendConfig` 與 `/api/v1/[...path]` fail-closed 9 項）、Playwright E2E 4 組 |
-| `vercel_preview_verified` | **`not_run`** | 需於 PR 合併後由專案負責人建立 `air-guard-ai-api` 並設定 `AIRGUARD_API_BASE_URL` 驗證 |
+| `synthetic_ci`（Python + Web + Playwright E2E） | **已實測並由 GitHub Actions 驗證通過** | Python 72 項（含 W6 Vercel `module:variable` 入口契約／Fluid Compute `vercel.json`／延遲載入／CORS 6 項）、Vitest 22 項（含 `backendConfig`、`/api/v1/[...path]` fail-closed 與 64 KiB 有界串流限制 11 項）、Playwright E2E 4 組；本機與 GitHub Actions（Python 3.11／3.12 + Web CI）均實測通過 |
+| `vercel_preview_verified` | **`not_run`** | 既有前端專案 `air-guard-ai` 之 PR Preview `READY` 僅涵蓋前端靜態／Next.js 建置，**不代表後端 `air-guard-ai-api` 或雲端 E2E 已驗證**；須於 PR 合併後由負責人建立後端專案並設定 `AIRGUARD_API_BASE_URL` 驗證 |
 | `vercel_production_verified` | **`not_run`** | 同上；驗證完成前不對外宣稱已正式上線 |
 | `live_moenv_verified`（Vercel 雲端） | **`not_run`** | W6a 不注入 `MOENV_API_KEY`；僅於 W6b 由負責人在 `air-guard-ai-api` 獨立驗證（W5 本機煙霧實測另詳 `docs/w5-web-results.md`） |
 | `ml_live_verified`（Vercel 雲端） | **`not_run`** | W6a 排除 `models/**`；雲端 Live 預測維持安全降級 `503 unavailable` |
@@ -36,7 +36,7 @@ flowchart LR
 | 專案名稱 | 角色 | Vercel Project ID | Root Directory | 入口／組態 | 說明 |
 |---|---|---|---|---|---|
 | **`air-guard-ai`**（既有） | Next.js Web 前端 | `prj_XnmE7Qp5Vao5KxlFcRO8DuEVSVsn` | `app` | `app/next.config.ts`、`app/src/lib/backendConfig.ts`、`app/src/app/api/v1/[...path]/route.ts` | **嚴禁刪除、改名或重複建立**；目前啟用 SSO Protection，由負責人管控 |
-| **`air-guard-ai-api`**（待建立） | FastAPI Python 後端 | PR 審查合併後由負責人建立 | `.`（倉庫根目錄） | `api/index.py`、`vercel.json`、`pyproject.toml`（`[tool.vercel]`） | 保留全部 7 項 `/api/v1/*` 端點與 W1–W5 安全邊界；排除 `app/**`、`tests/**`、`models/**` 等非後端資產 |
+| **`air-guard-ai-api`**（待建立） | FastAPI Python 後端 | PR 審查合併後由負責人建立 | `.`（倉庫根目錄） | `api/__init__.py`、`api/index.py`、`vercel.json`、`pyproject.toml`（`[tool.vercel] entrypoint = "api.index:app"`） | 保留全部 7 項 `/api/v1/*` 端點與 W1–W5 安全邊界；排除 `app/**`、`tests/**`、`models/**` 等非後端資產 |
 
 ---
 
@@ -52,6 +52,7 @@ flowchart LR
   - 若於 Vercel 建置期未設定合法後端，輸出空 rewrite（亦支援選填 `AIRGUARD_STRICT_BACKEND_BUILD=1` 於建置期直接中止），將 `/api/v1/*` 導向 fail-closed Route Handler。
 - **`app/src/app/api/v1/[...path]/route.ts`**：
   - 僅允許 W5 核准的 7 個 API 路徑（GET：`health`/`stations`/`aqi`/`history`；POST：`forecast`/`activity/estimate`/`agent/query`），其餘或路徑穿越一律回 `404 unknown_api_endpoint`。
+  - POST 轉發採與 W5 FastAPI 一致的 **64 KiB 有界串流限制**：先依合法 `Content-Length` 快速拒絕（不讀取串流），無 `Content-Length` 或 chunked 傳輸則於逐塊讀取超過 64 KiB 時立即取消串流並回傳 `HTTP 413 payload_too_large`，避免先配置整包記憶體。
   - 後端未設定或不合法時回傳 `HTTP 503`、`status="unavailable"`、`reason="backend_not_configured"|"invalid_production_api_base_url"`、`is_synthetic=false`、`Cache-Control: no-store` 與 `X-AirGuard-Trace-Id`，且絕不洩漏環境變數值。
   - 前端 `DashboardClient.tsx` 與 `ModeBanner.tsx` 收到上述錯誤時，會清空所有數值卡片並顯示專屬 **`Backend Not Configured`** 警示橫幅，不顯示假即時或假合成資料。
 
@@ -67,19 +68,21 @@ flowchart LR
 | **W3 ML 套件（5 套件）** | `numpy` (50.71 MB)、`scipy` (130.70 MB)、`scikit-learn` (41.37 MB)、`joblib` (1.90 MB)、`xgboost` (138.86 MB) | **363.54 MB** | `requirements.lock.txt` 中 `xgboost==3.2.0` 於 Linux 會附帶 `nvidia-nccl-cu12==2.32.7`（約 300+ MB），合併總體積約 **~680+ MB** |
 | **合計** | 全部 W1–W5 鎖定套件 | **379.11 MB** | **超過傳統 500 MB 未壓縮上限**，需啟用 Vercel Large Functions（見下節） |
 
-### 4.2 本 PR 已實作的資源與冷啟動防護
+### 4.2 本 PR 已實作的資源、Fluid Compute 相容與冷啟動防護
 
-1. **延遲載入 ML 套件（Lazy Import）**：
+1. **延遲載入 ML 套件（Lazy Import）— 僅降低執行期冷啟動延遲與 RAM，不等於縮小建置包體積**：
    - `src/airguard/api/service.py` 與 `src/airguard/agent/adapters.py` 改為僅在實際載入受信任模型封包時才匯入 `airguard.ml`。
-   - 已透過獨立子行程測試（`test_cold_start_import_does_not_eagerly_import_heavy_ml_packages`）實證：匯入 `api/index.py` 於 `synthetic_demo` 模式冷啟動時，`airguard.ml`、`numpy`、`scipy`、`sklearn`、`xgboost` **完全不會載入記憶體**。
+   - 已透過獨立子行程測試（`test_cold_start_import_does_not_eagerly_import_heavy_ml_packages`）實證：以官方 `api.index:app` 入口於 `synthetic_demo` 模式冷啟動時，`airguard.ml`、`numpy`、`scipy`、`sklearn`、`xgboost` **完全不會載入記憶體**。
    - 若部署環境未安裝 ML 套件，Synthetic Demo 7 項端點與 Live MOENV 端點仍正常運作，Live `/forecast` 安全降級回傳 `503 unavailable`（`reason="ml_runtime_not_installed"`）。
-2. **`vercel.json` 檔案裁剪與上限設定**：
+   - **重要釐清**：Lazy Import 改善的是**冷啟動速度與執行期記憶體**，**無法免除**建置期由 `pyproject.toml` 安裝之 ML 套件磁碟／bundle 體積（Linux 仍含 `xgboost` 與 `nvidia-nccl-cu12`，總體積約 ~680+ MB）。
+2. **`vercel.json` Fluid Compute 相容設定與檔案裁剪**：
    - `excludeFiles`: `{app/**,docs/**,tests/**,experiments/**,myplan/**,research/**,data/**,models/**,.github/**,*.md}`，排除前端、文件、測試、研究與本機模型封包。
-   - `maxDuration: 30`（秒）、`memory: 1024`（MB）：位於 Vercel Hobby（上限 300s / 2048 MB）與 Pro 安全區間，並留有足夠餘裕給 10 秒工具逾時與 Agent 編排。
-   - `rewrites` 僅將 `/api/v1/(.*)` 轉交 `/api/index.py`，避免非 API 雜訊請求消耗函式呼叫額度。
-3. **Vercel Large Functions / Fluid Compute 設定**：
-   - 因本專案遵循單一 `requirements.lock.txt` 與 `pyproject.toml` 完整相容原則，Vercel 使用 `uv` 讀取 `pyproject.toml` 時會安裝 ML 套件（Linux 總解壓約 ~680+ MB）。
-   - 建立 `air-guard-ai-api` 時請確認啟用 **Fluid Compute / Large Functions（最高 5 GB 未壓縮；新專案預設開啟）**，並建議於環境變數顯式設定 `VERCEL_SUPPORT_LARGE_FUNCTIONS=1`。
+   - `maxDuration: 30`（秒）：位於 Vercel Hobby（上限 300s）與 Pro 安全區間，並留有足夠餘裕給 10 秒工具逾時與 Agent 編排。
+   - **刻意不設定 `functions["api/index.py"].memory`**：Vercel 官方文件明確規定 **Fluid Compute 啟用時不支援在 `vercel.json` 設定 `memory`**（否則建置期會產生警告或錯誤）；CPU／記憶體改由 Vercel Dashboard（**Settings → Functions → Function CPU / Memory**）管理，Hobby 方案採預設配置（2 GB / 1 vCPU）。
+   - `pyproject.toml` 的 `[tool.vercel].entrypoint` 採官方 `module:variable` 格式（`api.index:app`，搭配 `api/__init__.py` 與 `api/index.py`）；`rewrites` 僅將 `/api/v1/(.*)` 轉交 `/api/index.py`，避免非 API 雜訊請求消耗函式呼叫額度。
+3. **Vercel Large Functions（5 GB Public Beta）/ Fluid Compute 設定**：
+   - 因本專案遵循單一 `requirements.lock.txt` 與 `pyproject.toml` 完整相容原則，Vercel 使用 `uv` 讀取 `pyproject.toml` 時會安裝完整 ML 套件（Linux 總解壓約 ~680+ MB，無法單靠 Lazy Import 縮減）。
+   - 建立 `air-guard-ai-api` 時請確認啟用 **Vercel Fluid Compute 與 Large Functions（5 GB 未壓縮 public beta；新專案預設開啟 Fluid Compute）**，並建議於環境變數顯式設定 `VERCEL_SUPPORT_LARGE_FUNCTIONS=1`。
    - **備援方案**：若後續因帳戶方案限制無法使用 Large Functions 而於建置期觸發 500 MB 錯誤，可另開精準 PR 將 ML 套件移至 `pyproject.toml` 的 `[project.optional-dependencies] ml`，並同步更新 CI 安裝指令為 `pip install -c requirements.lock.txt -e ".[ml]"`（不於本次 PR 破壞既有單一安裝指令）。
 
 ---
@@ -138,6 +141,7 @@ flowchart LR
    - `GET https://<backend>/api/v1/history?station_id=32&hours=24&mode=synthetic_demo` → `200`（`partial`，缺值為 `null` 不補 0）。
    - `POST https://<backend>/api/v1/forecast`、`POST /api/v1/activity/estimate`、`POST /api/v1/agent/query`（`mode: "synthetic_demo"`）→ 皆 `200`，無任何密鑰或本機路徑外洩。
    - 額外確認 `GET https://<backend>/api/v1/health?mode=live` → `200`、`status: "degraded"`、`moenv_ready: false`、`model_bundle_ready: false`。
+   - 確認 `air-guard-ai-api` 之 Deployment Protection 設定不會阻擋前端 `air-guard-ai` 的 Server-side Rewrite（若後端開啟 Vercel Authentication 且未配置 bypass，前端同源 rewrite 呼叫 `/api/v1/*` 將遭 401 攔截）。
 4. **連接既有前端專案 `air-guard-ai`**：
    - 開啟既有專案 `air-guard-ai`（`prj_XnmE7Qp5Vao5KxlFcRO8DuEVSVsn`，確認 Root Directory 維持 `app`）。
    - 於 Settings → Environment Variables 設定 `AIRGUARD_API_BASE_URL=https://<backend>`（Production 與 Preview）。

@@ -1,9 +1,14 @@
-"""W6｜Vercel Python Runtime 部署入口、延遲 ML 載入與組態回歸測試（全離線，無需外部金鑰）。"""
+"""W6｜Vercel Python Runtime 部署入口、延遲 ML 載入與組態回歸測試（全離線，無需外部金鑰）。
+
+注意：本檔驗證的是本機 ASGI 入口契約（`module:variable` 解析、FastAPI 路由、`vercel.json`
+Fluid Compute 相容性與冷啟動延遲載入），**不等同**已執行實際 Vercel 雲端建置（雲端驗證維持 `not_run`）。
+"""
 from __future__ import annotations
 
-import importlib.util
+import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,9 +26,12 @@ from airguard.api import AirGuardAPIService, create_app
 from airguard.moenv import UTC
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-VERCEL_ENTRYPOINT = REPO_ROOT / "api" / "index.py"
+VERCEL_ENTRYPOINT_FILE = REPO_ROOT / "api" / "index.py"
 VERCEL_JSON_PATH = REPO_ROOT / "vercel.json"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
+MODULE_VARIABLE_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$"
+)
 
 EXPECTED_SEVEN_ROUTES = (
     "/api/v1/health",
@@ -36,26 +44,43 @@ EXPECTED_SEVEN_ROUTES = (
 )
 
 
-def _load_vercel_entrypoint_module():
-    spec = importlib.util.spec_from_file_location("airguard_vercel_index_test", VERCEL_ENTRYPOINT)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def _resolve_vercel_entrypoint() -> tuple[str, object, FastAPI]:
+    """依 Vercel 官方 `module:variable` 格式解析 `[tool.vercel].entrypoint` 並回傳 `(spec, module, app)`。"""
+    pyproject = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
+    entrypoint = str(pyproject.get("tool", {}).get("vercel", {}).get("entrypoint") or "")
+    if not MODULE_VARIABLE_RE.match(entrypoint):
+        raise AssertionError(
+            f"[tool.vercel].entrypoint 必須符合官方 module:variable 格式，不得使用檔案路徑：{entrypoint!r}"
+        )
+    module_name, var_name = entrypoint.split(":", 1)
+    repo_str = str(REPO_ROOT)
+    if repo_str not in sys.path:
+        sys.path.insert(0, repo_str)
+    module = importlib.import_module(module_name)
+    asgi_app = getattr(module, var_name)
+    if not isinstance(asgi_app, FastAPI):
+        raise AssertionError(f"{entrypoint} 解析結果非 FastAPI 實例：{type(asgi_app)!r}")
+    return entrypoint, module, asgi_app
 
 
 class VercelDeploymentTests(unittest.TestCase):
-    def test_vercel_entrypoint_exports_fastapi_app_and_serves_all_seven_synthetic_endpoints(self):
-        self.assertTrue(VERCEL_ENTRYPOINT.is_file(), "缺少 api/index.py Vercel FastAPI 入口")
-        mod = _load_vercel_entrypoint_module()
-        self.assertTrue(hasattr(mod, "app"))
-        self.assertIsInstance(mod.app, FastAPI)
+    def test_pyproject_vercel_entrypoint_uses_official_module_variable_contract(self):
+        """驗證 `[tool.vercel].entrypoint` 嚴格採官方 `module:variable` 格式且可於倉庫根目錄正確匯入。"""
+        self.assertTrue(VERCEL_ENTRYPOINT_FILE.is_file(), "缺少 api/index.py Vercel FastAPI 入口")
+        entrypoint, module, asgi_app = _resolve_vercel_entrypoint()
 
-        openapi_paths = mod.app.openapi().get("paths", {})
+        self.assertEqual(entrypoint, "api.index:app")
+        self.assertNotIn("/", entrypoint)
+        self.assertFalse(entrypoint.endswith(".py"))
+        self.assertEqual(Path(str(getattr(module, "__file__", ""))).resolve(), VERCEL_ENTRYPOINT_FILE.resolve())
+
+        openapi_paths = asgi_app.openapi().get("paths", {})
         for route in EXPECTED_SEVEN_ROUTES:
             self.assertIn(route, openapi_paths)
 
-        client = TestClient(mod.app)
+    def test_vercel_entrypoint_serves_all_seven_synthetic_endpoints_without_secret_leakage(self):
+        _, _, asgi_app = _resolve_vercel_entrypoint()
+        client = TestClient(asgi_app)
         with patch.dict(
             os.environ,
             {
@@ -123,16 +148,16 @@ class VercelDeploymentTests(unittest.TestCase):
             self.assertNotIn("VERCEL_TEST_SECRET_MOENV_KEY", combined)
             self.assertNotIn("sk-vercel-test-secret-llm", combined)
 
-    def test_vercel_json_and_pyproject_configuration_valid_and_prunes_non_api_assets(self):
+    def test_vercel_json_is_fluid_compute_compatible_and_prunes_non_api_assets(self):
         self.assertTrue(VERCEL_JSON_PATH.is_file(), "缺少根目錄 vercel.json")
         cfg = json.loads(VERCEL_JSON_PATH.read_text(encoding="utf-8"))
 
         fn_cfg = cfg.get("functions", {}).get("api/index.py")
         self.assertIsInstance(fn_cfg, dict)
+        # Vercel Fluid Compute 禁止於 vercel.json 設定 function.memory（改由 Dashboard Settings → Functions 管理）
+        self.assertNotIn("memory", fn_cfg)
         self.assertGreaterEqual(fn_cfg["maxDuration"], 10)
         self.assertLessEqual(fn_cfg["maxDuration"], 300)
-        self.assertGreaterEqual(fn_cfg["memory"], 512)
-        self.assertLessEqual(fn_cfg["memory"], 2048)
 
         exclude_pattern = str(fn_cfg.get("excludeFiles") or "")
         for must_exclude in ("app/**", "docs/**", "tests/**", "experiments/**", "data/**", "models/**"):
@@ -146,16 +171,12 @@ class VercelDeploymentTests(unittest.TestCase):
             )
         )
 
-        pyproject = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(pyproject.get("tool", {}).get("vercel", {}).get("entrypoint"), "api/index.py")
-
     def test_cold_start_import_does_not_eagerly_import_heavy_ml_packages(self):
-        # 驗證冷啟動載入 api/index.py（synthetic_demo 且未掛載模型封包）不載入重型 ML 套件，降低 Vercel 冷啟動時間與記憶體
+        # 驗證獨立子行程以官方 module:variable（api.index:app）冷啟動時不預載重型 ML 套件，降低冷啟動延遲與記憶體
         probe_code = (
-            "import importlib.util, json, sys\n"
-            f"spec = importlib.util.spec_from_file_location('vercel_entry', r'{VERCEL_ENTRYPOINT}')\n"
-            "mod = importlib.util.module_from_spec(spec)\n"
-            "spec.loader.exec_module(mod)\n"
+            "import importlib, json, sys\n"
+            f"sys.path.insert(0, r'{REPO_ROOT}')\n"
+            "mod = importlib.import_module('api.index')\n"
             "heavy = [m for m in ('airguard.ml', 'numpy', 'scipy', 'sklearn', 'xgboost') if m in sys.modules]\n"
             "print(json.dumps({'heavy_loaded': heavy, 'has_app': hasattr(mod, 'app')}))\n"
         )

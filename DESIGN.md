@@ -1,7 +1,7 @@
 # AirGuard AI｜系統設計文件（可實作版 v3）
 
 **課程**：物聯網數據分析與應用（AIoT-DA）｜**第二組（三人團體）｜組長：林宏陽 7115056179；組員：蔡明憲 7115056013、許鈵昆 8114056002**｜**版本**：2026-11-24 v3  
-**定位**：依現存官方公開資料可合理實作並進行驗收的系統設計。**目前已完成 W1 資料工程、W2 Baseline（Persistence／Seasonal Naive）回測、W3 ML 模型（Ridge／Random Forest／XGBoost）Validation 五折前向實測與推論介面（W3 Test 維持密封）、W4 Domain Agent／環境部官方 AQI 規則（`moenv-aqi-rules-2025.1`）／Track B 30 題合成驗收（Rule-only 與 Mock LLM 各 30/30，真實外部 LLM 標記 `not_run`）、W5 FastAPI 後端與 Next.js 響應式 Web Dashboard，以及 W6a Vercel 雙專案部署適配（`api/index.py`、`vercel.json`、延遲 ML 載入、Next.js fail-closed Rewrite；Python 71 項、Vitest 20 項、Playwright E2E 4 組通過，雲端 Preview／Production 標記 `not_run`）；P1 SHAP 與 W6 期末整合報告尚未實作。**
+**定位**：依現存官方公開資料可合理實作並進行驗收的系統設計。**目前已完成 W1 資料工程、W2 Baseline（Persistence／Seasonal Naive）回測、W3 ML 模型（Ridge／Random Forest／XGBoost）Validation 五折前向實測與推論介面（W3 Test 維持密封）、W4 Domain Agent／環境部官方 AQI 規則（`moenv-aqi-rules-2025.1`）／Track B 30 題合成驗收（Rule-only 與 Mock LLM 各 30/30，真實外部 LLM 標記 `not_run`）、W5 FastAPI 後端與 Next.js 響應式 Web Dashboard，以及 W6a Vercel 雙專案部署適配（`api/index.py`、`[tool.vercel] entrypoint = "api.index:app"`、Fluid Compute 相容 `vercel.json`、延遲 ML 載入、Next.js fail-closed Rewrite 與 64 KiB 有界串流限制；Python 72 項、Vitest 22 項、Playwright E2E 4 組通過，雲端 Preview／Production 標記 `not_run`）；P1 SHAP 與 W6 期末整合報告尚未實作。**
 
 ## 1. 研究問題與範圍
 
@@ -154,7 +154,7 @@ flowchart TD
 | ML | scikit-learn／XGBoost／版本化模型封包（`PM25ForecastService`，延遲載入以降低冷啟動負擔） | `POST /api/v1/forecast`（僅支援 `1/3/6h` 離散時點） |
 | Agent | 8 項白名單工具、`RuleOnlyPlanner`／可替換 LLM Tool Calling、`verify_output` | `POST /api/v1/agent/query`（完全符合 `report.schema.json`） |
 | Activity | FR-06 保守時段比較 ＋ FR-08 測站尺度濃度×時間估算（`μg·h/m³`） | `POST /api/v1/activity/estimate` |
-| QA | `unittest`（71 項）、Vitest（20 項）、Playwright E2E（4 組）、GitHub Actions Python & Web CI | `tests/`、`app/e2e/`、`.github/workflows/` |
+| QA | `unittest`（72 項）、Vitest（22 項）、Playwright E2E（4 組）、GitHub Actions Python & Web CI | `tests/`、`app/e2e/`、`.github/workflows/` |
 
 目前已完成本機開發原型與 Vercel 雙專案（前端 `air-guard-ai` + 後端 `air-guard-ai-api`）部署適配（詳見 [W6 Vercel 部署指南](docs/w6-vercel-deployment.md)），**雲端 Preview／Production 部署與雲端 Live MOENV 尚未執行（`not_run`）**。API Key 只在 Server 端使用；前端與瀏覽器回應絕不暴露環境部金鑰或本機路徑。
 
