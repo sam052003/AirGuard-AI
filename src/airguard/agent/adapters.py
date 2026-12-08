@@ -13,15 +13,9 @@ import inspect
 import math
 from pathlib import Path
 import threading
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence
 
 from ..baselines import ALLOWED_HORIZONS, _require_aware_utc
-from ..ml import (
-    DEFAULT_INFERENCE_MAX_OBSERVATION_AGE_HOURS,
-    DEFAULT_INFERENCE_MIN_VALID_HISTORY_24H,
-    ModelCompatibilityError,
-    PM25ForecastService,
-)
 from ..moenv import (
     DATASET_DETAIL_URL,
     UTC,
@@ -34,6 +28,30 @@ from ..moenv import (
     quality_summary,
     validate_station_id,
 )
+
+if TYPE_CHECKING:
+    from ..ml import PM25ForecastService
+
+# 與 W3 airguard.ml 相同之保守線上推論門檻（延遲載入 ML 套件時仍嚴格鎖定，禁止外部輸入或 LLM 放寬）
+_FALLBACK_INFERENCE_MAX_OBSERVATION_AGE_HOURS = 2
+_FALLBACK_INFERENCE_MIN_VALID_HISTORY_24H = 6
+
+
+def _load_ml_inference_symbols() -> tuple[int, int, type[Exception], Any]:
+    """延遲載入 W3 ML 推論相依套件，避免僅使用 synthetic_demo 或官方 AQI 時於冷啟動載入重型科學運算庫。"""
+    from ..ml import (
+        DEFAULT_INFERENCE_MAX_OBSERVATION_AGE_HOURS,
+        DEFAULT_INFERENCE_MIN_VALID_HISTORY_24H,
+        ModelCompatibilityError,
+        PM25ForecastService,
+    )
+
+    return (
+        int(DEFAULT_INFERENCE_MAX_OBSERVATION_AGE_HOURS),
+        int(DEFAULT_INFERENCE_MIN_VALID_HISTORY_24H),
+        ModelCompatibilityError,
+        PM25ForecastService,
+    )
 
 
 class DataToolProvider(Protocol):
@@ -415,7 +433,8 @@ class LiveW1W3ToolProvider:
         if self._forecast_service is not None:
             return self._forecast_service
         if self._model_bundle_dir is not None:
-            self._forecast_service = PM25ForecastService.load(self._model_bundle_dir)
+            _, _, _, forecast_service_cls = _load_ml_inference_symbols()
+            self._forecast_service = forecast_service_cls.load(self._model_bundle_dir)
         return self._forecast_service
 
     def fetch_stations(
@@ -646,6 +665,9 @@ class LiveW1W3ToolProvider:
         observations: Sequence[Mapping[str, Any]],
         horizons: Sequence[int] = ALLOWED_HORIZONS,
     ) -> dict[str, Any]:
+        max_age_hours = _FALLBACK_INFERENCE_MAX_OBSERVATION_AGE_HOURS
+        min_valid_24h = _FALLBACK_INFERENCE_MIN_VALID_HISTORY_24H
+        compat_exc_types: tuple[type[Exception], ...] = ()
         try:
             svc = self._get_forecast_service()
             if svc is None:
@@ -657,16 +679,31 @@ class LiveW1W3ToolProvider:
                     "forecasts": [],
                     "limitations": ["尚未載入可信任之 W3 本機模型封包。"],
                 }
+            try:
+                max_age_hours, min_valid_24h, model_compat_cls, _ = _load_ml_inference_symbols()
+                compat_exc_types = (model_compat_cls,)
+            except ImportError:
+                # 允許測試注入 stub/mock forecast_service；仍嚴格鎖定保守門檻（2h / 6h）
+                pass
             # 強制鎖定 W3 線上推論保守新鮮度與歷史門檻，絕不允許外部輸入或 LLM 關閉
             return svc.predict(
                 station_id,
                 origin_at_utc,
                 observations,
                 horizons=horizons,
-                max_observation_age_hours=DEFAULT_INFERENCE_MAX_OBSERVATION_AGE_HOURS,
-                min_valid_history_24h=DEFAULT_INFERENCE_MIN_VALID_HISTORY_24H,
+                max_observation_age_hours=max_age_hours,
+                min_valid_history_24h=min_valid_24h,
             )
-        except (ModelCompatibilityError, ValueError, DataError, OSError) as exc:
+        except ImportError:
+            return {
+                "status": "unavailable",
+                "reason": "ml_runtime_not_installed",
+                "station_id": str(station_id),
+                "origin_at_utc": _require_aware_utc(origin_at_utc, name="origin_at_utc").isoformat(),
+                "forecasts": [],
+                "limitations": ["目前執行環境未安裝 W3 ML 推論套件，預測功能已安全降級為不可用。"],
+            }
+        except (*compat_exc_types, ValueError, DataError, OSError) as exc:
             return {
                 "status": "unavailable",
                 "reason": f"forecast_service_error:{type(exc).__name__}",

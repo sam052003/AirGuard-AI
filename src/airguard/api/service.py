@@ -7,7 +7,7 @@ import threading
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from ..agent import (
     AirGuardAgent,
@@ -36,10 +36,12 @@ from ..agent.tools import (
     align_utc_hour_slot,
 )
 from ..baselines import ALLOWED_HORIZONS
-from ..ml import ModelCompatibilityError, PM25ForecastService
 from ..moenv import DATASET_DETAIL_URL, UTC, DataError, FetchError, resolve_api_key, validate_station_id
 from .schemas import ActivityEstimateRequest, AgentQueryRequest, DataMode, ForecastRequest
 from .synthetic_demo import DEMO_AS_OF_UTC, build_synthetic_demo_provider
+
+if TYPE_CHECKING:
+    from ..ml import PM25ForecastService
 
 API_CONTRACT_VERSION = "0.3"
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -118,6 +120,7 @@ class AirGuardAPIService:
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._bundle_lock = threading.Lock()
         self._bundle_checked = False
+        self._ml_runtime_missing = False
         self._forecast_service: PM25ForecastService | None = None
         self._model_bundle_dir = self._discover_model_bundle(model_bundle_dir)
         self._live_provider_override = live_provider
@@ -166,9 +169,15 @@ class AirGuardAPIService:
                 return self._forecast_service
             if self._model_bundle_dir is not None:
                 try:
-                    self._forecast_service = PM25ForecastService.load(self._model_bundle_dir)
-                except (ModelCompatibilityError, OSError, ValueError):
+                    from ..ml import ModelCompatibilityError, PM25ForecastService
+                except ImportError:
+                    self._ml_runtime_missing = True
                     self._forecast_service = None
+                else:
+                    try:
+                        self._forecast_service = PM25ForecastService.load(self._model_bundle_dir)
+                    except (ModelCompatibilityError, OSError, ValueError):
+                        self._forecast_service = None
             self._bundle_checked = True
             return self._forecast_service
 
@@ -197,8 +206,10 @@ class AirGuardAPIService:
         if self._live_provider_override is not None:
             return self._live_provider_override, server_now, fc_origin, False
         if self._live_provider_instance is None:
+            forecast_svc = self._get_trusted_forecast_service()
             self._live_provider_instance = LiveW1W3ToolProvider(
-                forecast_service=self._get_trusted_forecast_service(),
+                forecast_service=forecast_svc,
+                model_bundle_dir=self._model_bundle_dir if self._ml_runtime_missing else None,
                 env_file=self._env_file,
             )
         return self._live_provider_instance, server_now, fc_origin, False
@@ -232,7 +243,10 @@ class AirGuardAPIService:
             if not moenv_ready:
                 notes.append("伺服器未設定 MOENV_API_KEY，正式模式（live）資料端點將安全降級為 unavailable。")
             if not model_ready:
-                notes.append("伺服器尚未載入可信任之 W3 本機模型封包，正式模式預測端點將安全降級為 unavailable。")
+                if self._ml_runtime_missing:
+                    notes.append("目前執行環境未安裝 W3 ML 推論套件，正式模式預測端點將安全降級為 unavailable。")
+                else:
+                    notes.append("伺服器尚未載入可信任之 W3 本機模型封包，正式模式預測端點將安全降級為 unavailable。")
         if not llm_ready:
             notes.append("未啟用外部 LLM API Key，Agent 採確定性 Rule-only 模式運作（絕不將 Mock LLM 冒稱為真實 LLM）。")
 

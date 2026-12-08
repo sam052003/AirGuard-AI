@@ -8,7 +8,7 @@
 - **v0.1（2026-11-24）**：初版規劃契約。
 
 ## 基本規則與安全邊界
-1. **Base URL**：本機 FastAPI 預設 `http://127.0.0.1:8000/api/v1`；Next.js 前端透過環境變數或同源 Proxy 呼叫。所有動態回應強制標頭 `Cache-Control: no-store` 與 `X-AirGuard-Trace-Id`。
+1. **Base URL 與部署 Proxy Fail-Closed**：本機 FastAPI 預設 `http://127.0.0.1:8000/api/v1`；Next.js 前端透過同源 Server-side Rewrite（`AIRGUARD_API_BASE_URL`）呼叫後端。於 Vercel 部署環境（`VERCEL=1`／`VERCEL_ENV=preview|production`）若未設定或設為非公開 HTTPS 網址，前端不回退 `127.0.0.1`，改由 `/api/v1/[...path]` fallback Route Handler 回傳 `503`（`status="unavailable"`、`reason="backend_not_configured"|"invalid_production_api_base_url"`、`is_synthetic=false`、`Cache-Control: no-store`）。所有動態回應強制標頭 `Cache-Control: no-store` 與 `X-AirGuard-Trace-Id`。
 2. **資料模式嚴格分流（`data_mode`）**：
    - `live`：呼叫環境部官方 API（需伺服器端 `MOENV_API_KEY`）與受信任本機 W3 模型封包；若缺少金鑰或模型封包，誠實回傳 `503` + `status="unavailable"`，絕不偷偷改回合成假資料。
    - `synthetic_demo`：使用固定合成測試資料與固定基準時間（`2026-12-01T06:00:00+00:00`），所有回應強制附帶 `data_mode="synthetic_demo"` 與 `is_synthetic=true`，UI 必須明顯標示「合成示範資料，非即時監測」。

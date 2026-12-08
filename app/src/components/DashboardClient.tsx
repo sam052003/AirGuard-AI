@@ -20,7 +20,7 @@ import {
   postActivityEstimate,
   postForecast,
 } from "@/lib/api";
-import { ModeBanner } from "./ModeBanner";
+import { ModeBanner, type BackendConfigErrorNotice } from "./ModeBanner";
 import { TaichungStationMap } from "./TaichungStationMap";
 import { OfficialAqiCard } from "./OfficialAqiCard";
 import { ForecastCards } from "./ForecastCards";
@@ -66,6 +66,27 @@ function matchesAqiContext(
   return modeChecked;
 }
 
+const BACKEND_CONFIG_ERROR_REASONS = new Set([
+  "backend_not_configured",
+  "invalid_production_api_base_url",
+  "invalid_api_base_url",
+]);
+
+function extractBackendConfigError(
+  payload: { reason?: string | null; limitations?: string[] } | null,
+): BackendConfigErrorNotice | null {
+  const reason = payload?.reason ?? null;
+  if (!reason || !BACKEND_CONFIG_ERROR_REASONS.has(reason)) {
+    return null;
+  }
+  return {
+    reason,
+    message:
+      payload?.limitations?.[0] ||
+      "部署環境尚未設定合法 HTTPS 的 AIRGUARD_API_BASE_URL；前端已停止連線 127.0.0.1 且不顯示假即時數值。",
+  };
+}
+
 export function DashboardClient() {
   const [mode, setMode] = useState<DataMode>("synthetic_demo");
   const [scenario, setScenario] = useState<DemoScenario>("normal");
@@ -74,6 +95,7 @@ export function DashboardClient() {
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [offline, setOffline] = useState<boolean>(false);
+  const [backendConfigError, setBackendConfigError] = useState<BackendConfigErrorNotice | null>(null);
 
   const [stations, setStations] = useState<StationItem[]>([]);
   const [stationsLoading, setStationsLoading] = useState<boolean>(true);
@@ -114,12 +136,26 @@ export function DashboardClient() {
       }
 
       if (healthRes.offline || stationsRes.offline) {
+        setBackendConfigError(null);
         setOffline(true);
         setStationsLoading(false);
         setStationsError("無法連線至 FastAPI 後端服務。");
         return;
       }
 
+      const configErr =
+        extractBackendConfigError(healthRes.data) || extractBackendConfigError(stationsRes.data);
+      if (configErr) {
+        setBackendConfigError(configErr);
+        setOffline(false);
+        setHealth(null);
+        setStations([]);
+        setStationsError(configErr.message);
+        setStationsLoading(false);
+        return;
+      }
+
+      setBackendConfigError(null);
       setOffline(false);
       const validHealth = matchesMode(healthRes.data, mode);
       setHealth(validHealth);
@@ -234,6 +270,7 @@ export function DashboardClient() {
         scenario={scenario}
         health={safeHealth}
         offline={offline}
+        backendConfigError={backendConfigError}
         onModeChange={(nextMode) => setMode(nextMode)}
         onScenarioChange={(nextScenario) => setScenario(nextScenario)}
       />

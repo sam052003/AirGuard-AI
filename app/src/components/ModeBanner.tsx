@@ -16,11 +16,17 @@ export const DEMO_SCENARIO_OPTIONS: Array<{ value: DemoScenario; label: string }
   { value: "missing_coords", label: "部分測站缺座標（列表仍可選）" },
 ];
 
+export interface BackendConfigErrorNotice {
+  reason: string;
+  message: string;
+}
+
 interface ModeBannerProps {
   mode: DataMode;
   scenario: DemoScenario;
   health: HealthResponse | null;
   offline: boolean;
+  backendConfigError?: BackendConfigErrorNotice | null;
   onModeChange: (mode: DataMode) => void;
   onScenarioChange: (scenario: DemoScenario) => void;
 }
@@ -30,6 +36,7 @@ export function ModeBanner({
   scenario,
   health,
   offline,
+  backendConfigError = null,
   onModeChange,
   onScenarioChange,
 }: ModeBannerProps) {
@@ -111,7 +118,21 @@ export function ModeBanner({
 
         {/* 狀態與模式誠實揭露橫幅 */}
         <div className="mt-4">
-          {offline ? (
+          {backendConfigError ? (
+            <div
+              role="alert"
+              data-testid="backend-not-configured-banner"
+              className="flex items-start gap-2.5 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-900"
+            >
+              <CloudOff className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" aria-hidden="true" />
+              <div>
+                <p className="font-semibold">
+                  後端 API 尚未設定（Backend Not Configured · {backendConfigError.reason}）
+                </p>
+                <p className="text-xs text-rose-800">{backendConfigError.message}</p>
+              </div>
+            </div>
+          ) : offline ? (
             <div
               role="alert"
               className="flex items-start gap-2.5 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-900"
