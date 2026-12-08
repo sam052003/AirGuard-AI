@@ -24,7 +24,8 @@ export interface SourceCitation {
 }
 
 export interface HealthResponse {
-  status: "ok" | "degraded";
+  status: "ok" | "degraded" | "unavailable";
+  reason?: string | null;
   api_version: string;
   data_mode: DataMode;
   is_synthetic: boolean;
@@ -37,6 +38,7 @@ export interface HealthResponse {
     supported_horizons: number[];
     notes: string[];
   };
+  limitations?: string[];
   checked_at_utc: string;
   trace_id: string;
 }
@@ -63,6 +65,7 @@ export interface StationItem {
 
 export interface StationsResponse {
   status: AppStatus;
+  reason?: string | null;
   data_mode: DataMode;
   is_synthetic: boolean;
   as_of_utc?: string;

@@ -1,6 +1,9 @@
-# AirGuard AI Web Dashboard（W5）
+# AirGuard AI Web Dashboard（W5–W6a）
 
-本目錄包含 AirGuard AI 的 **Next.js（App Router）+ TypeScript + Tailwind CSS** 響應式前端介面，透過同源 Server-side Rewrite（`/api/v1/*` → `AIRGUARD_API_BASE_URL`，預設 `http://127.0.0.1:8000`）串接 `src/airguard/api/` FastAPI 後端，**絕不在前端程式碼或 `NEXT_PUBLIC_*` 環境變數暴露 `MOENV_API_KEY` 或 `AIRGUARD_LLM_API_KEY`**。
+本目錄包含 AirGuard AI 的 **Next.js（App Router）+ TypeScript + Tailwind CSS** 響應式前端介面，透過同源 Server-side Rewrite（`/api/v1/*` → `AIRGUARD_API_BASE_URL`）串接 `src/airguard/api/` FastAPI 後端，**絕不在前端程式碼或 `NEXT_PUBLIC_*` 環境變數暴露 `MOENV_API_KEY` 或 `AIRGUARD_LLM_API_KEY`**。
+
+- **本機開發／CI**：未設定 `AIRGUARD_API_BASE_URL` 時預設連至 `http://127.0.0.1:8000`。
+- **Vercel Preview／Production 部署（Fail-Closed）**：未設定 `AIRGUARD_API_BASE_URL` 或設定為非公開 HTTPS（如 `http://127.0.0.1:8000`）時，**絕不回退 `127.0.0.1`**，改由 `src/app/api/v1/[...path]/route.ts` 回傳 `503 backend_not_configured`／`invalid_production_api_base_url` 並在介面顯示 `Backend Not Configured` 警示橫幅。完整雙專案部署步驟見 [docs/w6-vercel-deployment.md](../docs/w6-vercel-deployment.md)。
 
 ## 功能一覽
 

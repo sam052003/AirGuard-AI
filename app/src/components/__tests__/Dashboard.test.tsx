@@ -213,6 +213,26 @@ describe("ModeBanner", () => {
     );
     expect(screen.getByText(/後端 API 離線/)).toBeInTheDocument();
   });
+
+  it("shows fail-closed Backend Not Configured banner when deployment AIRGUARD_API_BASE_URL is missing", () => {
+    render(
+      <ModeBanner
+        mode="synthetic_demo"
+        scenario="normal"
+        health={null}
+        offline={false}
+        backendConfigError={{
+          reason: "backend_not_configured",
+          message: "Vercel 部署環境尚未設定 AIRGUARD_API_BASE_URL；前端已停用 127.0.0.1 回退。",
+        }}
+        onModeChange={vi.fn()}
+        onScenarioChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("backend-not-configured-banner")).toHaveTextContent("Backend Not Configured");
+    expect(screen.getByTestId("backend-not-configured-banner")).toHaveTextContent("backend_not_configured");
+    expect(screen.queryByTestId("synthetic-demo-banner")).not.toBeInTheDocument();
+  });
 });
 
 describe("OfficialAqiCard", () => {
