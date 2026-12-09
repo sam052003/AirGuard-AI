@@ -5,12 +5,12 @@
 **第二組｜組長：林宏陽（7115056179）｜組員：蔡明憲（7115056013）、許鈵昆（8114056002）**  
 **研究與設計修訂：2026-11-24｜版本：v3（依公開資料重新收斂可實作範圍）**
 
-> **目前為 W6a Production Synthetic Demo 已正式結案、W6b1 Live MOENV 雲端接入準備階段**：已完成 W1 環境部 `AQX_P_07`/`432`/`488`/`13` 驗證與快照重算、W2 Baseline（[docs/w2-baseline-results.md](docs/w2-baseline-results.md)）、W3 `Ridge`/`Random Forest`/`XGBoost` 5 折 Validation 實測與推論服務（[docs/w3-ml-results.md](docs/w3-ml-results.md)；Test 維持密封未評分）、W4 官方 AQI 規則（`moenv-aqi-rules-2025.1`）與 Domain Agent Track B 30 題合成驗收（[docs/w4-agent-results.md](docs/w4-agent-results.md)；Rule-only 與 Mock LLM 各 30/30，真實外部 LLM 標記 `not_run`）、W5 FastAPI 後端與 Next.js 響應式 Web Dashboard（[docs/w5-web-results.md](docs/w5-web-results.md)）、**W6a Vercel 雙專案正式部署與 Production Synthetic Demo 12/12 驗收通過**（Live Demo：https://air-guard-ai-mu.vercel.app/ ；GitHub Actions [Run #48252207893](https://github.com/sam052003/AirGuard-AI/actions/runs/48252207893)；詳見 [docs/w6a-production-acceptance.md](docs/w6a-production-acceptance.md)），以及 **W6b1 Live MOENV 接入準備與獨立雲端驗收工具**（`scripts/w6b_live_moenv_smoke.py`、`.github/workflows/w6b-live-moenv-smoke.yml`；詳見 [docs/w6b-live-moenv-acceptance.md](docs/w6b-live-moenv-acceptance.md)）。離線自動化驗證共 **Python 88 項、Vitest 22 項、Playwright E2E 4 組**；Live Demo 預設仍為固定 **2026-12-01 14:00 TST Synthetic Demo**，非即時環境部監測，雲端 Live MOENV（`live_moenv_verified=not_run`）、雲端 W3 Live 模型（`ml_live_verified=not_run`）、外部真實 LLM（`not_run`）、P1 SHAP 與 W6 期末整合報告尚未啟用或開始；原始與 v3 提案文件均保留於 `docs/proposal/`。
+> **目前 W6b2 Production Live MOENV 及 Synthetic-only 正式雲端驗收已通過，下一階段為 W6c 真實 W3 模型部署**：已完成 W1 環境部 `AQX_P_07`/`432`/`488`/`13` 驗證與快照重算、W2 Baseline（[docs/w2-baseline-results.md](docs/w2-baseline-results.md)）、W3 `Ridge`/`Random Forest`/`XGBoost` 5 折 Validation 實測與推論服務（[docs/w3-ml-results.md](docs/w3-ml-results.md)；Test 維持密封未評分）、W4 官方 AQI 規則（`moenv-aqi-rules-2025.1`）與 Domain Agent Track B 30 題合成驗收（[docs/w4-agent-results.md](docs/w4-agent-results.md)；Rule-only 與 Mock LLM 各 30/30，真實外部 LLM 標記 `not_run`）、W5 FastAPI 後端與 Next.js 響應式 Web Dashboard（[docs/w5-web-results.md](docs/w5-web-results.md)）、**W6a Vercel 雙專案正式部署與 Production Synthetic Demo 12/12 驗收通過**（Live Demo：https://air-guard-ai-mu.vercel.app/ ；GitHub Actions [Run #48252207893](https://github.com/sam052003/AirGuard-AI/actions/runs/48252207893)；詳見 [docs/w6a-production-acceptance.md](docs/w6a-production-acceptance.md)），以及 **W6b1 Live MOENV 接入準備與獨立雲端驗收工具**（`scripts/w6b_live_moenv_smoke.py`、`.github/workflows/w6b-live-moenv-smoke.yml`；詳見 [docs/w6b-live-moenv-acceptance.md](docs/w6b-live-moenv-acceptance.md)）。離線自動化驗證共 **Python 91 項、Vitest 22 項、Playwright E2E 4 組**；Live Demo 預設仍為固定 **2026-12-01 14:00 TST Synthetic Demo**，非即時環境部監測，雲端 Live MOENV（`live_moenv_verified=passed`，W6b 6/6 正式通過）、雲端 W3 Live 模型（`ml_live_verified=not_run`）、外部真實 LLM（`not_run`）、P1 SHAP 與 W6 期末整合報告尚未啟用或開始；原始與 v3 提案文件均保留於 `docs/proposal/`。
 
 ## 線上示範（W6a Production Synthetic Demo）
 
 - **Live Demo 網址**：https://air-guard-ai-mu.vercel.app/
-- **資料模式與安全警語**：本線上示範執行於 **Synthetic Demo 模式（固定基準時間：2026-12-01 14:00 TST，Rule-only Planner）**，畫面中所有測站 AQI、逐時 PM2.5 與 1／3／6h 預測皆為合成示範數值，**不是**臺中市當下即時監測資料；切換至「正式模式（Live）」時因未於雲端注入 `MOENV_API_KEY` 與模型封包，系統將誠實安全降級回傳 `503 unavailable`。
+- **資料模式與安全警語**：本線上示範執行於 **Synthetic Demo 模式（固定基準時間：2026-12-01 14:00 TST，Rule-only Planner）**，畫面中所有測站 AQI、逐時 PM2.5 與 1／3／6h 預測皆為合成示範數值，**不是**臺中市當下即時監測資料；切換至「正式模式（Live）」時可查詢環境部官方測站、AQI 與每日批次更新的歷史 PM2.5；由於尚未部署真正的 W3 模型封包，Live 未來預測與活動估算仍會安全降級回傳 `503 unavailable`。
 - **正式驗收證據**：2026-12-09 透過 [`scripts/w6a_cloud_smoke.py`](scripts/w6a_cloud_smoke.py) 實測正式前端同源網域 **12/12 GET／POST／負向契約全數通過**，詳見 [W6a 正式驗收報告](docs/w6a-production-acceptance.md)。
 
 ### 系統展示截圖（2026-12-09 實機擷取自 Production Synthetic Demo）
@@ -22,6 +22,14 @@
 | FR-06 保守時段比較與 FR-08 2h 50% 覆蓋估算（缺值未補 0） | W4 Rule-only Agent、`verify_output：通過` 與去敏 Tool Trace |
 |---|---|
 | ![W6a 活動比較與暴露估算](docs/screenshots/w6a/03-activity-exposure.png) | ![W6a Rule-only Agent 與 Tool Trace](docs/screenshots/w6a/04-agent-tool-trace.png) |
+
+### W6b2 正式 Live MOENV 驗收（2026-12-09）
+
+- **官方 Live MOENV 6/6 Passed**：[GitHub Actions Run #48260623830](https://github.com/sam052003/AirGuard-AI/actions/runs/48260623830)，[JSON／Markdown Artifact #16263465151](https://github.com/sam052003/AirGuard-AI/actions/runs/48260623830/artifacts/16263465151)；正式同源 API 驗證 `AQX_P_07` 臺中 6 站、`AQX_P_432` AQI 與當小時 PM2.5、`AQX_P_13` 逐時歷史，並確認 Live 無 W3 模型時的兩項 HTTP 503 安全降級正確。
+- **Synthetic-only 回歸 10/10 Passed**：[GitHub Actions Run #48261195869](https://github.com/sam052003/AirGuard-AI/actions/runs/48261195869)，[Artifact #16261923899](https://github.com/sam052003/AirGuard-AI/actions/runs/48261195869/artifacts/16261923899)，`profile=synthetic_only`；證實啟用 Production MOENV Secret 後原有示範功能未退化。
+- **測試快照與限制**：2026-12-09 16:25 TST 西屯站 AQI 52、當小時 PM2.5 9 μg/m³，官方發布 16:00；`AQX_P_13` 最新歷史為 2026-12-08 23:00 TST（資料滯後 17.42h，依每日批次更新）。以上僅為驗收當時的資料快照，**不是固定的目前值或真實 W3 預測**。
+- **驗收界線**：`live_moenv_verified=passed`、`synthetic_only_regression=passed`；`ml_live_verified=not_run`、`external_llm_verified=not_run`。金鑰只存放於既有 FastAPI 後端 Vercel Production Sensitive Environment Variable，未提交於 GitHub。
+- 詳細證據見 [W6b Live MOENV 正式驗收文件](docs/w6b-live-moenv-acceptance.md)。兩個 Artifacts 預計 2026-12-23 到期，請於到期前保存供期末報告引用。
 
 ## 1. 專題定位
 
@@ -100,7 +108,7 @@ LLM 解析情境與呼叫白名單工具，**數值運算、模型推論、官�
 - [版本變更記錄](docs/decisions/2026-11-24-scope-decision.md) — 說明為何取消路線導航必做承諾。
 - [myplan 文件索引](myplan/README.md) — 後續原始摘要與研究需求的重新整合。
 
-**目前狀態**：W1–W6b1（官方資料工程、W2 Baseline、W3 ML Validation、W4 Domain Agent、W5 FastAPI + Next.js Web Dashboard、W6a Vercel 雙專案正式部署驗收、W6b1 Live MOENV 雲端接入準備）已完成 **Python 91 項＋Vitest 22 項＋Playwright E2E 4 組**離線合成驗收、本機真實 API 煙霧檢查，以及 **2026-12-09 正式同源網址 `https://air-guard-ai-mu.vercel.app` 之 W6a 12/12 GET／POST／負向契約實測**（GitHub Actions [Run #48252207893](https://github.com/sam052003/AirGuard-AI/actions/runs/48252207893)；詳見 [W6a 正式驗收報告](docs/w6a-production-acceptance.md)）；另已完成 W6b 獨立 Live 驗收腳本與手動 `workflow_dispatch` 工作流（`.github/workflows/w6b-live-moenv-smoke.yml`）。雲端 `live_moenv_verified=not_run`、雲端 `ml_live_verified=not_run`、真實外部 LLM 標記 `not_run`，P1 SHAP 與 W6 期末報告尚未開發。
+**目前狀態**：W1–W6b2（官方資料工程、W2 Baseline、W3 ML Validation、W4 Domain Agent、W5 FastAPI + Next.js Web Dashboard、W6a Vercel 雙專案正式部署驗收、W6b1 Live MOENV 雲端接入準備）已完成 **Python 91 項＋Vitest 22 項＋Playwright E2E 4 組**離線合成驗收、本機真實 API 煙霧檢查，以及 **2026-12-09 正式同源網址 `https://air-guard-ai-mu.vercel.app` 之 W6a 12/12 GET／POST／負向契約實測**（GitHub Actions [Run #48252207893](https://github.com/sam052003/AirGuard-AI/actions/runs/48252207893)；詳見 [W6a 正式驗收報告](docs/w6a-production-acceptance.md)）；另已完成 W6b 獨立 Live 驗收腳本與手動 `workflow_dispatch` 工作流（`.github/workflows/w6b-live-moenv-smoke.yml`）。雲端 `live_moenv_verified=passed`（[W6b Run #48260623830](https://github.com/sam052003/AirGuard-AI/actions/runs/48260623830) 6/6；[W6a Run #48261195869](https://github.com/sam052003/AirGuard-AI/actions/runs/48261195869) `synthetic_only` 10/10）、雲端 `ml_live_verified=not_run`、真實外部 LLM 標記 `not_run`，P1 SHAP 與 W6 期末報告尚未開發。
 
 
 ## 8. W1–W6a 官方資料接入、Baseline、ML 模型、Domain Agent、Web Dashboard 與 Production Synthetic Demo（2026-12-09）
@@ -114,7 +122,7 @@ LLM 解析情境與呼叫白名單工具，**數值運算、模型推論、官�
   - W6a／W6b1 Vercel 部署與驗收準備：`api/__init__.py`＋`api/index.py`、`pyproject.toml` `[tool.vercel] entrypoint = "api.index:app"`、根目錄 `vercel.json`（Fluid Compute 相容，不設 `memory` 且不設衝突 `rewrites`）、延遲載入 W3 ML 套件、前端 fail-closed 503 與 64 KiB 串流保護、W6a 雲端煙霧腳本（`scripts/w6a_cloud_smoke.py` 支援 `w6a_no_key`／`synthetic_only` profile）、W6b 獨立 Live MOENV 驗收腳本（`scripts/w6b_live_moenv_smoke.py` 與手動 `.github/workflows/w6b-live-moenv-smoke.yml`）、`AQX_P_432` `pm2.5_avg` 補齊、`AQX_P_13` `accessible_range` 揭露與 Live GET 速率限制保護。
 - **自動化離線驗證已通過**：Python **91 項**單元／整合測試、前端 **Vitest 22 項**元件／組態／串流限制與非同步競態測試及 **Playwright 桌面／手機／競態 E2E 4 組**全數通過；`data/fixtures/` 與 `synthetic_demo` 內均為**合成測試資料，不是官方監測結果**。
 - **本機已完成真實 API 驗證、W2 Baseline、W3 Validation、W4 Track B 與 W5 本機煙霧檢查**：確認臺中市 6 座官方測站（豐原 `28`、沙鹿 `29`、大里 `30`、忠明 `31`、西屯 `32`、臺灣大道 `88`）。W3 Validation 5 折擴張重擬合全五模型共同交集於 6 站 × 1／3／6h（18/18 組）皆優於 Persistence（`Skill_MAE` `+3.35%`～`+14.79%`）；W4 Track B 30 題（A01–F05）於 Rule-only 與 Mock LLM 均達 30／30 通過（真實外部 LLM 未執行，標記 `not_run`）；W5 本機實測確認 `AQX_P_432`／`AQX_P_07`／`AQX_P_13` 端點串接正常，並實證 `AQX_P_13` 日批次延遲時 W3 推論依新鮮度門檻正確降級回傳 `HTTP 503`。W3 Test 維持密封未評分。
-- **未完成／待後續階段**：已完成 **W6a Synthetic Demo 雙專案公開部署與 12/12 Production 同源 API 驗收**（Live Demo：https://air-guard-ai-mu.vercel.app/ ，固定基準時間 `2026-12-01 14:00 TST`，絕不等同當下臺中真實監測或 Live 模型）；尚未驗證與待後續開發項目為 **雲端 Live MOENV（`live_moenv_verified=not_run`）、雲端 W3 Live 模型與即時滾動歷史緩衝（`ml_live_verified=not_run`）、真實外部 LLM 驗收（`external_llm_verified=not_run`）、P1 SHAP、經負責人授權之最終 Test 評分及 W6 期末報告**。
+- **未完成／待後續階段**：已完成 **W6a Synthetic Demo 雙專案公開部署與 12/12 Production 同源 API 驗收**（Live Demo：https://air-guard-ai-mu.vercel.app/ ，固定基準時間 `2026-12-01 14:00 TST`，絕不等同當下臺中真實監測或 Live 模型）；尚未驗證與待後續開發項目為 **雲端 W3 Live 模型與即時滾動歷史緩衝（`ml_live_verified=not_run`）、真實外部 LLM 驗收（`external_llm_verified=not_run`）、P1 SHAP、經負責人授權之最終 Test 評分及 W6 期末報告**。
 - 詳見 [W1 驗證報告](docs/w1-data-integration.md)、[W2 Baseline 實測報告](docs/w2-baseline-results.md)、[W3 ML 實測報告](docs/w3-ml-results.md)、[W4 Agent 驗收報告](docs/w4-agent-results.md)、[W5 Web 驗收報告](docs/w5-web-results.md)、[W6 Vercel 部署指南](docs/w6-vercel-deployment.md) 與 [W6a Production 正式驗收報告](docs/w6a-production-acceptance.md)；Python 3.10+、Node.js 20+。
 
 ### Windows PowerShell 設定與執行步驟（優先使用 `py`）
