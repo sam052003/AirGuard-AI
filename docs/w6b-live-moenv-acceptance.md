@@ -1,12 +1,30 @@
-# AirGuard AI｜W6b Live MOENV 雲端接入準備與驗收指南
+# AirGuard AI｜W6b Live MOENV 接入與正式驗收報告
 
-**對應 Issue**：`#25`（W6b1｜Live MOENV 雲端接入準備、獨立驗收與 Synthetic 模式隔離）  
+**對應 Issues**：`#25`（W6b1 接入準備）及 `#27`（W6b2 正式驗收）  
 **最後更新**：2026-12-09  
-**目前階段**：**W6b1 安全接入準備（僅離線 Mock／Fixture 驗證；雲端 Live MOENV 尚未啟用，`live_moenv_verified=not_run`）**
+**目前階段**：**W6b2 Production Live MOENV 6/6 及 W6a Synthetic-only 10/10 正式雲端驗收已完成（`live_moenv_verified=passed`）；W6c Live W3 模型尚未部署**
 
 > **誠實狀態聲明**：
 > - **W6a Production Synthetic Demo**：已正式結案（PR #24 合併 `55e1aed`，2026-12-09 GitHub Actions [Run #48252207893](https://github.com/sam052003/AirGuard-AI/actions/runs/48252207893) 實測 `https://air-guard-ai-mu.vercel.app` **12/12 passed, 0 failed, 0 blocked**）。
-> - **W6b 雲端 Live MOENV**：本 PR **不設定** Vercel Production `MOENV_API_KEY`，**不宣稱**雲端 Live 已通過；先前 `docs/w5-web-results.md` 之 2026-12-01 紀錄屬**本機**開發機煙霧測試，不可等同 2026-12-09 Vercel 雲端驗證。雲端 `live_moenv_verified`、`ml_live_verified`、`external_llm_verified` 均維持 **`not_run`**。
+> - **W6b2 Live MOENV 正式雲端驗收**：2026-12-09 已在既有後端 Production-only Sensitive Environment Variable 設定 `MOENV_API_KEY`，Redeploy 後以正式同源網域完成 [Live Run #48260623830](https://github.com/sam052003/AirGuard-AI/actions/runs/48260623830) **6/6 passed**，以及 [Synthetic-only Run #48261195869](https://github.com/sam052003/AirGuard-AI/actions/runs/48261195869) **10/10 passed**。`live_moenv_verified=passed`；`ml_live_verified=not_run`、`external_llm_verified=not_run`。先前 W5 的 2026-12-01 本機 Smoke 與此次 Production 驗收互相獨立。
+
+---
+
+## W6b2 正式雲端驗收紀錄（2026-12-09）
+
+| Case | HTTP | 真實執行結果 |
+|---|---:|---|
+| `LIVE_HEALTH` | 200 | Passed；MOENV Key 已配置，`model_bundle_ready=false`、Planner Rule-only |
+| `LIVE_STATIONS_TAICHUNG` | 200 | Passed；`AQX_P_07` 臺中 6 站、6 個座標有效 |
+| `LIVE_AQI_STATION` | 200 | Passed；`AQX_P_432` 西屯站 AQI 52、PM2.5 9.0 μg/m³、移動平均 12.7 μg/m³，2026-12-09 16:00 TST 發布 |
+| `LIVE_HISTORY_STATION` | 200 | Passed；`AQX_P_13` 24 筆有效、0 筆缺值，最新觀測 2026-12-08 23:00 TST（滯後 **17.42h**） |
+| `LIVE_FORECAST_GUARD` | 503 | Passed；正式模式無 W3 模型封包，預測安全降級，`forecasts=[]` |
+| `LIVE_ACTIVITY_NO_FAKE_FUTURE_GUARD` | 503 | Passed；`coverage_ratio=0.0`、`verified_future_coverage_ratio=0.0`、`exposure_index_ug_h_m3=null` |
+
+- 正式 Live 6/6 Passed（0 failed、0 blocked、0 degraded）：[GitHub Actions Run #48260623830](https://github.com/sam052003/AirGuard-AI/actions/runs/48260623830)；[JSON／Markdown Artifact #16263465151](https://github.com/sam052003/AirGuard-AI/actions/runs/48260623830/artifacts/16263465151)。
+- API Key 上線後的 Synthetic-only 回歸 10/10 Passed（0 failed、0 blocked）：[GitHub Actions Run #48261195869](https://github.com/sam052003/AirGuard-AI/actions/runs/48261195869)，`profile=synthetic_only`；[Artifact #16261923899](https://github.com/sam052003/AirGuard-AI/actions/runs/48261195869/artifacts/16261923899)。
+- 兩項 GitHub Actions 使用相同 `main` Merge SHA：`52e1cda61cdb12c7c0399d4c74c9a1c286a0f8a7`；正式同源網址：`https://air-guard-ai-mu.vercel.app`。以上 AQI/PM2.5 數值為 **2026-12-09 的一次性驗收快照**，不能當成持續的即時數值。歷史 `AQX_P_13` 為每日批次更新，不應與即時 AQI 混淆。
+- **驗收範圍**：`live_moenv_verified=passed`、`synthetic_only_regression=passed`，但 `ml_live_verified=not_run`、`external_llm_verified=not_run`。API Key **未被提交至 GitHub**，僅作為後端 Vercel Production Secret 保存。兩個 Artifacts 預計 2026-12-23 到期，請提前下載。
 
 ---
 
@@ -16,7 +34,8 @@
 |---|---|---|
 | `w6a_production_synthetic_demo` | **`passed`** | 2026-12-09 GitHub Actions [Run #48252207893](https://github.com/sam052003/AirGuard-AI/actions/runs/48252207893)：12/12 passed, 0 failed, 0 blocked（固定基準時間 2026-12-01 14:00 TST） |
 | `w6b1_offline_readiness_ci` | **`passed`** | Python 91 項（含 `tests/test_w6b_live_moenv.py` 11 項）、Vitest 22 項、Playwright 4 組、ESLint／TypeScript／Build 全數通過 |
-| `w6b2_cloud_live_moenv_verified`（Vercel 雲端） | **`not_run`** | 須本 PR 審查合併後，由負責人在後端 `air-guard-ai-pm7m` 設定 Production Secret `MOENV_API_KEY`、Redeploy 並手動執行 `W6b Live MOENV Smoke` 後始可更新 |
+| `w6b2_cloud_live_moenv_verified`（Vercel 雲端） | **`passed`** | [Live Run #48260623830](https://github.com/sam052003/AirGuard-AI/actions/runs/48260623830)：6/6 passed，三個官方來源 `verified=true`，兩個無 W3 模型的 HTTP 503 安全降級也通過；[Artifact #16263465151](https://github.com/sam052003/AirGuard-AI/actions/runs/48260623830/artifacts/16263465151) |
+| `w6a_synthetic_only_post_key_regression` | **`passed`** | [Run #48261195869](https://github.com/sam052003/AirGuard-AI/actions/runs/48261195869) 10/10 passed（`profile=synthetic_only`）；[Artifact #16261923899](https://github.com/sam052003/AirGuard-AI/actions/runs/48261195869/artifacts/16261923899) |
 | `ml_live_verified`（Vercel 雲端） | **`not_run`** | W6b 不部署 W3 模型封包；Live `/forecast` 與 `/activity/estimate` 維持安全降級 `503 unavailable`、`coverage_ratio=0` |
 | `external_llm_verified` | **`not_run`** | W6b 不啟用外部 LLM Key；維持確定性 `Rule-only` |
 
@@ -60,7 +79,9 @@
 
 ---
 
-## 4. 負責人手動啟用 Production `MOENV_API_KEY` 與 Redeploy 步驟（W6b2，PR 合併後執行）
+## 4. Production `MOENV_API_KEY` 設定與 Redeploy 流程（已於 W6b2 執行，以下保留為操作／回滾指南）
+
+> **已執行（2026-12-09）**：正式 Production-only Secret、Redeploy 與 Live 6/6、Synthetic-only 10/10 驗收均已完成。以下步驟為後續維運參考，不代表目前仍未執行。
 
 > **安全紅線**：`MOENV_API_KEY` **只能**設於既有後端專案 `air-guard-ai-pm7m` 的 Vercel Production Secret；**絕不可**加入前端 `air-guard-ai`、`NEXT_PUBLIC_*`、GitHub Actions Secrets、PR 內容或任何聊天對話。
 
@@ -81,7 +102,7 @@
      - 核對 `moenv_key_configured=true`、`official_sources_verified` 中 `AQX_P_07`／`AQX_P_432`／`AQX_P_13` 三項皆為 `verified=true`、`live_upstream_data_verified=true`，且 `failed=0`、`blocked=0`（若 `overall_outcome=degraded`，須誠實註記降級原因而不得宣稱全數通過）。
      - 核對 `LIVE_STATIONS_TAICHUNG`（`AQX_P_07`）、`LIVE_AQI_STATION`（`AQX_P_432`）、`LIVE_HISTORY_STATION`（`AQX_P_13` 含每日延遲小時數）、`LIVE_FORECAST_GUARD`（503）、`LIVE_ACTIVITY_NO_FAKE_FUTURE_GUARD`（503 / 0% 覆蓋），且報告無任何金鑰或授權 URL 洩漏。
    - 另觸發 **`W6a Cloud Smoke (Manual Production Synthetic Demo)`** 並選擇 `profile=synthetic_only`，確認 10/10 Synthetic Demo 零退化。
-5. **回填實測結果**：僅於 W6b2 實測通過後，再開立紀錄更新本文件與 `README.md` 的 `live_moenv_verified` 狀態。
+5. **回填實測結果（已完成）**：2026-12-09 兩項正式 Smoke 已執行並在本文件與 README 記錄 `live_moenv_verified=passed`、Synthetic-only 10/10，以及可核對的 Run／Artifact URL；後續新驗收應更新為新的時間與證據，不覆蓋歷史測試事實。
 
 ---
 
