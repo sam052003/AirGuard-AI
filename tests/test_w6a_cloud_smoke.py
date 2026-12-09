@@ -280,8 +280,12 @@ class W6aCloudSmokeOfflineTests(unittest.TestCase):
         # README 已發布 W6a Live Demo 網址，不得殘留矛盾的 deployment=not_run
         self.assertIn("https://air-guard-ai-mu.vercel.app/", readme)
         self.assertNotIn("deployment=not_run", readme)
-        # 同時必須維持 Live MOENV / Live ML 尚未驗證及 Synthetic Demo 非即時警語
-        self.assertIn("live_moenv_verified=not_run", readme)
+        # W6b2 上線後，Live MOENV 已具備真正 Production 6/6 驗收證據；
+        # 不可保留過期 not_run，也不可混淆仍未上線的 W3 Live 模型。
+        self.assertIn("live_moenv_verified=passed", readme)
+        self.assertNotIn("live_moenv_verified=not_run", readme)
+        self.assertIn("actions/runs/48260623830", readme)
+        self.assertIn("actions/runs/48261195869", readme)
         self.assertIn("ml_live_verified=not_run", readme)
         self.assertIn("2026-12-01 14:00 TST", readme)
 
