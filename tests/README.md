@@ -1,8 +1,8 @@
 # 測試
 
-本專案包含 **Python 後端 80 項離線單元／整合測試** 與 **Next.js 前端 Vitest 元件／組態／競態測試（22 項）＋ Playwright E2E 測試（4 組涵蓋桌面／手機、正常／失效與延遲競態防護）**，全部 CI 測試均使用合成資料與假金鑰，絕不讀取本機真實 `.env` 或 `data/raw/`。
+本專案包含 **Python 後端 88 項離線單元／整合測試** 與 **Next.js 前端 Vitest 元件／組態／競態測試（22 項）＋ Playwright E2E 測試（4 組涵蓋桌面／手機、正常／失效與延遲競態防護）**，全部 CI 測試均使用合成資料與假金鑰，絕不讀取本機真實 `.env` 或 `data/raw/`。
 
-## 1. Python 測試（`tests/`，共 80 項）
+## 1. Python 測試（`tests/`，共 88 項）
 
 - **W1**（`tests/test_moenv.py`，17 項）：`.env` 載入與系統環境變數優先序、`station_id`／`item_eng_name`／`filters` 白名單驗證、`AQX_P_07`／`AQX_P_432`／`AQX_P_488`／`AQX_P_13` 解析、缺值／異常值／有限正數 QC 啟發式門檻、分離完整性與官方來源證據、重複紀錄策略、`--raw-dir` 原始快照保存與完整品質報告重算、完整首尾日曆月語意。
 - **W2**（`tests/test_baselines.py`，11 項）：`1/3/6h` Persistence 與 Seasonal Naive、完整性與官方來源證據分離、真實 UTC timestamp 查表、未來洩漏防護、70/15/15 切分、Frozen Split Manifest 強制驗證與多來源 SHA256／站點集合鎖定、matched pairs 與零分母保護。
@@ -11,6 +11,7 @@
 - **W5 API**（`tests/test_api.py`，12 項）：`/api/v1/health`、`/stations`（含缺座標不捏造圖釘）、`/aqi`（一般／敏感／未指定與 stale／cached／503 降級）、`/history`（缺值不補 0、真時間區間分頁、單雙側 168h 上限、未來時間拒絕、`historical_range_not_supported`、`partial_temporal_coverage`、以及快速確定性逾時／worker 配額滿載／上游失效 503 降級＋恢復服務與真實缺陷 500 去敏分流）、`/forecast`（僅 1/3/6h 離散時點、拒絕客戶端偽造觀測、缺模型降級、Live UTC 整點對齊與防掩蓋過期檢核）、`/activity/estimate`（未來活動嚴禁以當下／歷史觀測替代未來預測、`missing_model` 0% 覆蓋、2h 離散覆蓋率 50% 不補 0、誤差內不強制選最佳時段）、`/agent/query`（完全符合 `report.schema.json`、`>6h` `out_of_horizon`、Live 模式 Server Time Policy）、CORS 白名單、串流 64 KiB 請求大小限制（413）、速率限制（429）、無密鑰／無本機路徑洩漏與 OpenAPI 一致性。
 - **W6 Vercel 部署適配**（`tests/test_vercel_deployment.py`，7 項）：`pyproject.toml` `[tool.vercel].entrypoint` 官方 `module:variable` 格式（`api.index:app`）獨立契約與可匯入驗證、全部 7 項 `/api/v1/*` 合成端點無密鑰洩漏、根目錄 `vercel.json` Fluid Compute 相容檢查（明確斷言不含 `memory`、資產裁剪 `excludeFiles` 與 `maxDuration`）、**原生 FastAPI 路由防回歸（Issue #21：斷言 `vercel.json` 不含將 `/api/v1/*` 改寫至 `/api/index.py` 之內部 `rewrites`，驗證 `/openapi.json`／`/docs`／`/api/v1/health` 回 200 且 `/api/index.py` 回 404）**、子行程驗證冷啟動不預載重型 ML 套件（`numpy`/`scipy`/`sklearn`/`xgboost`）、缺少 ML 套件時 Live 預測安全降級（`ml_runtime_not_installed`）而 Synthetic Demo 照常運作、以及 Vercel HTTPS CORS 白名單與 `*` 過濾。
 - **W6a 雲端煙霧腳本離線驗證**（`tests/test_w6a_cloud_smoke.py`，7 項）：驗證 `scripts/w6a_cloud_smoke.py` 之公開 HTTPS Base URL 白名單（拒絕 HTTP／localhost／私網 IP／帳密／query）、12 項 GET／POST／負向契約對本機離線 FastAPI 之完整執行與 Markdown 報告渲染、Vercel Deployment Protection（401／403／302 SSO／HTML 驗證頁）誠實分類為 `blocked`（退出碼 2）、**302 SSO Redirect `Location` 嚴格脫敏（剝除帳密／query／token／fragment，確認 stdout、JSON 與 Markdown artifact 零洩漏）**、契約違規與疑似密鑰洩漏失敗回退出碼 1、`README.md` W6a 部署狀態正反向一致性，以及 `.github/workflows/w6a-cloud-smoke.yml` 嚴格僅限手動 `workflow_dispatch` 且零 Secrets。
+- **W6b1 Live MOENV 雲端接入準備離線驗證**（`tests/test_w6b_live_moenv.py`，8 項）：驗證 `AQX_P_432` 分離解析 `official_aqi`／`observed_pm25_ug_m3`／`pm25_moving_avg_ug_m3`（缺值不補 0）、`AIRGUARD_DATA_MODE=synthetic_demo` 於有 Key 時仍維持預設示範模式、Live GET 上游速率限制（429）且不誤殺 Synthetic Demo、`scripts/w6b_live_moenv_smoke.py` 無 Key 必回 `blocked`（絕不 pass）、Mock Live 6 項通過並同步驗證 W6a `synthetic_only` profile 10/10、過期 AQI／缺值歷史／上游 503 分類為 `degraded`（退出碼 3）、`historical_range_not_supported` 與上游 HTTP 401/403/429/500 零金鑰洩漏、Synthetic 偽裝 Live 或密鑰洩漏回 `failed`、受控主機白名單＋302 SSO 脫敏，以及 `.github/workflows/w6b-live-moenv-smoke.yml` 嚴格僅限手動 `workflow_dispatch` 且零 Secrets。
 - **契約**（`tests/test_contracts.py`，4 項）：`query.schema.json`、`report.schema.json`、`w5-api.schema.json` JSON Schema Draft 2020-12 結構與 30 題規格完整性檢查。
 
 執行：`py -m unittest discover -s tests -v`（Linux / CI：`python -m unittest discover -s tests -v`）。

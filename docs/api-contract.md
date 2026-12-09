@@ -3,7 +3,7 @@
 **重要**：此處為 FastAPI 後端（`src/airguard/api/`）、Next.js 前端（`app/`）、W4 Agent 與自動化契約測試共用的正式 HTTP 與資料契約。若變更契約，必須於同一 PR 同步更新 `docs/schemas/`、後端 Pydantic 模型、前端 TypeScript 型別與測試。JSON Schema 參考 [query](schemas/query.schema.json)、[report](schemas/report.schema.json) 與 [w5-api](schemas/w5-api.schema.json)。
 
 ## 契約變更記錄
-- **v0.3（2026-12-01，W5＋首次 Review 強化）**：實作 7 項 FastAPI HTTP `/api/v1/*` 端點（`health`、`stations`、`aqi`、`history`、`forecast`、`activity/estimate`、`agent/query`），新增 `docs/schemas/w5-api.schema.json`，定義 `live`／`synthetic_demo` 明確分流、Server Time Policy（分離 `server_time_utc`、`origin_at_utc` UTC 整點時槽與 `latest_valid_observed_at_utc`，並防止整點對齊掩蓋資料過期）、未來活動嚴禁以當下／歷史觀測替代未來預測（`future_window_requires_verified_forecast` 與 `verified_future_coverage_ratio`）、歷史區間真分頁與 `historical_range_not_supported` 明確揭露、CORS 白名單、串流 64 KiB 請求上限、Rate Limiting、`Cache-Control: no-store` 與 HTTP 狀態對映。
+- **v0.3（2026-12-01，W5＋W6a／W6b1 強化）**：實作 7 項 FastAPI HTTP `/api/v1/*` 端點（`health`、`stations`、`aqi`、`history`、`forecast`、`activity/estimate`、`agent/query`），新增 `docs/schemas/w5-api.schema.json`，定義 `live`／`synthetic_demo` 明確分流（預設保留 `AIRGUARD_DATA_MODE=synthetic_demo`）、Server Time Policy（分離 `server_time_utc`、`origin_at_utc` UTC 整點時槽與 `latest_valid_observed_at_utc`，並防止整點對齊掩蓋資料過期）、`AQX_P_432` 分欄解析 `official_aqi`／`observed_pm25_ug_m3`／`pm25_moving_avg_ug_m3`、`AQX_P_13` 揭露 `accessible_range` 與日更新延遲、未來活動嚴禁以當下／歷史觀測替代未來預測（`future_window_requires_verified_forecast` 與 `verified_future_coverage_ratio`）、歷史區間真分頁與 `historical_range_not_supported` 明確揭露、CORS 白名單、串流 64 KiB 請求上限、POST 與 Live MOENV GET 速率限制（429）、`Cache-Control: no-store` 與 HTTP 狀態對映。
 - **v0.2（2026-12-01，W4）**：於 `report.schema.json` 擴充選填結構化欄位 `planner_mode`、`official_guidance`、`exposure_estimate`、`clarification_prompts`、`tool_trace`、`verification`，並確立 Agent 資料與時間信任邊界。
 - **v0.1（2026-11-24）**：初版規劃契約。
 
@@ -42,7 +42,7 @@
 - `400` / `422`：`status="needs_input"`（缺參數、未指定族群、站點／時間歧義，或輸入未通過 Pydantic／JSON Schema 驗證）。
 - `422`：`status="out_of_horizon"`（請求超出 1／3／6h 已驗證模型時距，禁止外插）。
 - `413`：請求主體超過伺服器大小上限（64 KiB）。
-- `429`：超過每 IP 速率限制（含安全 `trace_id`）。
+- `429`：超過每 IP 速率限制（涵蓋昂貴 POST 端點與 `mode=live` 上游 GET 端點 `/stations`、`/aqi`、`/history`，含安全 `trace_id`；`synthetic_demo` GET 與 `/health` 不受影響）。
 - `503`：`status="unavailable"`（官方 API 故障／逾時、缺少金鑰、模型封包缺失、過期／快取官方 AQI 無法作即時判斷或跨請求 worker 配額滿載）。
 - `500`：未預期伺服器錯誤，僅回傳安全錯誤訊息與去敏 `trace_id`，絕不曝露金鑰、實體路徑或堆疊資訊。
 

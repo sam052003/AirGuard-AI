@@ -24,6 +24,7 @@ DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
 DEFAULT_MAX_BODY_BYTES = 64 * 1024  # 64 KiB
 DEFAULT_RATE_LIMIT_PER_MINUTE = 60
 RATE_LIMITED_PATHS = frozenset({"/api/v1/agent/query", "/api/v1/forecast", "/api/v1/activity/estimate"})
+LIVE_GET_RATE_LIMITED_PATHS = frozenset({"/api/v1/stations", "/api/v1/aqi", "/api/v1/history"})
 
 
 class _SlidingWindowRateLimiter:
@@ -143,8 +144,14 @@ def create_app(
             # 僅針對已確認 <= max_body_bytes 的安全小主體回填供 FastAPI 路由解析
             request._body = b"".join(received_chunks)
 
-        # 2) 昂貴端點滑動視窗 Rate Limiting
-        if request.url.path in RATE_LIMITED_PATHS and request.method == "POST":
+        # 2) 昂貴 POST 端點與 Live MOENV 上游 GET 端點滑動視窗 Rate Limiting（防濫用與上游 API 配額耗盡）
+        is_rate_limited_post = request.url.path in RATE_LIMITED_PATHS and request.method == "POST"
+        is_rate_limited_live_get = (
+            request.url.path in LIVE_GET_RATE_LIMITED_PATHS
+            and request.method == "GET"
+            and (request.query_params.get("mode") or "").strip().lower() == "live"
+        )
+        if is_rate_limited_post or is_rate_limited_live_get:
             client_host = request.client.host if request.client else "unknown"
             allowed, retry_after = limiter.allow(f"{client_host}:{request.url.path}")
             if not allowed:

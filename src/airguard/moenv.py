@@ -376,6 +376,7 @@ def parse_aqi(
             continue
         aqi, status = _number(row.get("aqi"))
         pm25, pm_status = _number(row.get("pm2.5"), max_value=max_pm25)
+        pm25_avg, pm25_avg_status = _number(row.get("pm2.5_avg"), max_value=max_pm25)
         timestamp = row.get("publishtime")
         published_at = None
         if timestamp is not None and str(timestamp).strip():
@@ -386,6 +387,7 @@ def parse_aqi(
             "official_aqi": int(aqi) if aqi is not None and aqi.is_integer() else aqi,
             "aqi_status": status,
             "observed_pm25_ug_m3": pm25, "pm25_status": pm_status,
+            "pm25_moving_avg_ug_m3": pm25_avg, "pm25_moving_avg_status": pm25_avg_status,
             "published_at_utc": published_at,
             "retrieved_at_utc": fetched_at.astimezone(UTC).isoformat(),
         })
@@ -965,6 +967,11 @@ class MOENVClient:
                     data = json.load(response)
                     raw_bytes = json.dumps(data, ensure_ascii=False).encode("utf-8")
         except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
+            if isinstance(exc, HTTPError):
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             raise FetchError(
                 f"環境部 API 擷取失敗（資料集 {dataset}；請檢查網路、授權與資料格式）"
             ) from None

@@ -691,6 +691,13 @@ class AirGuardAPIService:
             }
 
         obs = list(res.get("observations") or [])
+        if accessible_range is None and obs:
+            obs_times = [str(r.get("observed_at_utc")) for r in obs if r.get("observed_at_utc")]
+            if obs_times:
+                accessible_range = {
+                    "min_observed_at_utc": min(obs_times),
+                    "max_observed_at_utc": max(obs_times),
+                }
         ok_cnt = sum(1 for r in obs if r.get("quality_flag") == "ok" and r.get("value_ug_m3") is not None)
         missing_cnt = sum(1 for r in obs if r.get("quality_flag") == "missing" or r.get("value_ug_m3") is None)
         invalid_cnt = sum(1 for r in obs if r.get("quality_flag") == "invalid")

@@ -9,6 +9,14 @@ on:
         required: false
         default: "https://air-guard-ai-mu.vercel.app"
         type: string
+      profile:
+        description: "驗收模式（w6a_no_key：W6a 12 案例；synthetic_only：10 項純 Synthetic Demo，供 W6b 啟用 Live Key 後使用）"
+        required: false
+        default: "w6a_no_key"
+        type: choice
+        options:
+          - w6a_no_key
+          - synthetic_only
       timeout_sec:
         description: "單次 HTTP 請求逾時秒數（上限 60）"
         required: false
@@ -53,6 +61,7 @@ jobs:
         continue-on-error: true
         env:
           SMOKE_BASE_URL: ${{ inputs.base_url }}
+          SMOKE_PROFILE: ${{ inputs.profile }}
           SMOKE_TIMEOUT: ${{ inputs.timeout_sec }}
           SMOKE_COMMIT_SHA: ${{ inputs.commit_sha }}
           SMOKE_DEPLOYMENT_ID: ${{ inputs.deployment_id }}
@@ -60,6 +69,7 @@ jobs:
           mkdir -p smoke-artifacts
           ARGS=(
             --base-url "$SMOKE_BASE_URL"
+            --profile "${SMOKE_PROFILE:-w6a_no_key}"
             --timeout "$SMOKE_TIMEOUT"
             --json-out smoke-artifacts/w6a-cloud-smoke.json
             --md-out smoke-artifacts/w6a-cloud-smoke.md
