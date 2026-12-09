@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 DEFAULT_BASE_URL = "https://air-guard-ai-mu.vercel.app"
+DEFAULT_PROFILE = "w6a_no_key"
+ALLOWED_PROFILES = ("w6a_no_key", "synthetic_only")
 DEFAULT_TIMEOUT_SEC = 25.0
 MAX_TIMEOUT_SEC = 60.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB 安全上限
@@ -437,16 +439,25 @@ def run_w6a_cloud_smoke(
     *,
     base_url: str = DEFAULT_BASE_URL,
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    profile: str = DEFAULT_PROFILE,
     requester: Callable[[str, str, Mapping[str, Any] | None, float], HttpResponseData] | None = None,
     commit_sha: str | None = None,
     deployment_id: str | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """執行完整 W6a Production Synthetic Demo GET + POST + 負向契約雲端煙霧驗收。"""
+    """執行 W6a Production Synthetic Demo 雲端煙霧驗收。
+
+    profile:
+    - `w6a_no_key`（預設，12 案例）：驗證 10 項 synthetic_demo + 2 項 Live 無金鑰安全降級（W6a 原始契約）。
+    - `synthetic_only`（10 案例）：僅驗證 10 項 synthetic_demo 案例（供 W6b 啟用 Live MOENV 後持續檢核 Synthetic Demo 不退化）。
+    """
+    if profile not in ALLOWED_PROFILES:
+        raise ValueError(f"不支援的 profile：{profile!r}（允許：{ALLOWED_PROFILES}）")
     normalized_url = validate_base_url(base_url)
     eff_timeout = validate_timeout(timeout_sec)
     executed_dt = (now_utc or datetime.now(UTC)).astimezone(UTC)
     active_requester = requester if requester is not None else default_http_requester
+    include_no_key_live_checks = profile == "w6a_no_key"
 
     cases: list[SmokeCaseResult] = []
 
@@ -502,20 +513,21 @@ def run_w6a_cloud_smoke(
             "planner_mode": readiness.get("planner_mode"),
         }
 
-    cases.append(
-        _evaluate_case(
-            case_id="GET_HEALTH_LIVE_DEGRADED",
-            method="GET",
-            path="/api/v1/health?mode=live",
-            payload=None,
-            expected_http=200,
-            expected_mode="live",
-            base_url=normalized_url,
-            timeout_sec=eff_timeout,
-            requester=active_requester,
-            validator=_val_health_live,
+    if include_no_key_live_checks:
+        cases.append(
+            _evaluate_case(
+                case_id="GET_HEALTH_LIVE_DEGRADED",
+                method="GET",
+                path="/api/v1/health?mode=live",
+                payload=None,
+                expected_http=200,
+                expected_mode="live",
+                base_url=normalized_url,
+                timeout_sec=eff_timeout,
+                requester=active_requester,
+                validator=_val_health_live,
+            )
         )
-    )
 
     # 3. GET /api/v1/stations?county=臺中市&mode=synthetic_demo
     def _val_stations(body: Mapping[str, Any], _r: HttpResponseData, diag: list[str]) -> dict[str, Any]:
@@ -903,20 +915,21 @@ def run_w6a_cloud_smoke(
             "official_aqi": body.get("official_aqi"),
         }
 
-    cases.append(
-        _evaluate_case(
-            case_id="NEG_LIVE_AQI_DEGRADED",
-            method="GET",
-            path="/api/v1/aqi?station_id=32&population_group=general&mode=live",
-            payload=None,
-            expected_http=503,
-            expected_mode="live",
-            base_url=normalized_url,
-            timeout_sec=eff_timeout,
-            requester=active_requester,
-            validator=_val_neg_live_aqi,
+    if include_no_key_live_checks:
+        cases.append(
+            _evaluate_case(
+                case_id="NEG_LIVE_AQI_DEGRADED",
+                method="GET",
+                path="/api/v1/aqi?station_id=32&population_group=general&mode=live",
+                payload=None,
+                expected_http=503,
+                expected_mode="live",
+                base_url=normalized_url,
+                timeout_sec=eff_timeout,
+                requester=active_requester,
+                validator=_val_neg_live_aqi,
+            )
         )
-    )
 
     passed_count = sum(1 for c in cases if c.outcome == "passed")
     blocked_count = sum(1 for c in cases if c.outcome == "blocked")
@@ -930,12 +943,17 @@ def run_w6a_cloud_smoke(
 
     return {
         "schema_version": "w6a.cloud_smoke.v1",
+        "profile": profile,
         "executed_at_utc": executed_dt.isoformat(),
         "executed_at_tst": executed_dt.astimezone(TST).isoformat(),
         "base_url": normalized_url,
         "commit_sha": commit_sha or None,
         "deployment_id": deployment_id or None,
-        "data_mode_tested": "synthetic_demo (+ live safe-degradation check)",
+        "data_mode_tested": (
+            "synthetic_demo (+ live safe-degradation check)"
+            if include_no_key_live_checks
+            else "synthetic_demo (synthetic_only profile)"
+        ),
         "overall_outcome": overall,
         "summary": {
             "total": len(cases),
@@ -980,6 +998,12 @@ def main(argv: list[str] | None = None) -> int:
         description="AirGuard AI W6a Production Synthetic Demo 雲端 API 煙霧驗收腳本（無金鑰）"
     )
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help=f"正式前端 HTTPS 網址（預設 {DEFAULT_BASE_URL}）")
+    parser.add_argument(
+        "--profile",
+        choices=ALLOWED_PROFILES,
+        default=DEFAULT_PROFILE,
+        help="驗收模式：w6a_no_key（預設 12 案例）或 synthetic_only（10 項純 Synthetic Demo，供 W6b 啟用 Live Key 後使用）",
+    )
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC, help="單次請求逾時秒數（預設 25.0）")
     parser.add_argument("--commit-sha", default=None, help="選填：標記受測部署的 Commit SHA（僅填已確認值）")
     parser.add_argument("--deployment-id", default=None, help="選填：標記受測 Vercel Deployment ID")
@@ -992,6 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
         report = run_w6a_cloud_smoke(
             base_url=args.base_url,
             timeout_sec=args.timeout,
+            profile=args.profile,
             commit_sha=args.commit_sha,
             deployment_id=args.deployment_id,
         )

@@ -1,6 +1,6 @@
 # AirGuard AI｜W6 Vercel 部署架構與操作指南（Synthetic Demo First）
 
-**對應 Issue**：`#19`（W6 P0｜Vercel 部署適配）、`#21`（W6a Hotfix｜移除衝突 `vercel.json` 內部 rewrite）、`#23`（W6a Production Synthetic Demo GET／POST 正式驗收）  
+**對應 Issue**：`#19`（W6 P0｜Vercel 部署適配）、`#21`（W6a Hotfix｜移除衝突 `vercel.json` 內部 rewrite）、`#23`（W6a Production Synthetic Demo 正式驗收）、`#25`（W6b1｜Live MOENV 雲端接入準備與驗收分流）  
 **最後更新**：2026-12-09  
 **部署策略**：採**雙 Vercel 專案隔離部署**與**兩階段上線（W6a Synthetic Demo → W6b Live MOENV）**，嚴格遵守本機開發相容、Production fail-closed、零密鑰外洩與誠實揭露驗證狀態原則。
 
@@ -8,18 +8,18 @@
 
 ## 1. 目前驗證狀態總覽（誠實揭露）
 
-> 本文件嚴格區分 `passed` / `failed` / `not_run`：**W6a Production Synthetic Demo 已完成前後端同源串接與 12/12 GET／POST／負向契約實測**（詳見 [docs/w6a-production-acceptance.md](w6a-production-acceptance.md)）；但所有示範數值皆固定於 **2026-12-01 14:00 TST**，非臺中市當下即時監測。雲端 Live MOENV、雲端 Live ML 模型與外部 LLM 皆仍為 **`not_run`**。
+> 本文件嚴格區分 `passed` / `degraded` / `failed` / `blocked` / `not_run`：**W6a Production Synthetic Demo 已正式結案**（PR #24 合併 `55e1aed`，2026-12-09 GitHub Actions [Run #48252207893](https://github.com/sam052003/AirGuard-AI/actions/runs/48252207893) 實測 12/12 passed, 0 failed, 0 blocked；詳見 [docs/w6a-production-acceptance.md](w6a-production-acceptance.md)）。**W6b1（Issue #25）已完成離線 Live MOENV 接入準備與獨立煙霧工具**（詳見 [docs/w6b-live-moenv-acceptance.md](w6b-live-moenv-acceptance.md)），但**尚未**在 Vercel 設定 `MOENV_API_KEY`，雲端 Live MOENV、雲端 Live ML 模型與外部 LLM 皆仍為 **`not_run`**。
 
 | 驗證項目 | 狀態 | 說明 |
 |---|---|---|
-| `synthetic_ci`（Python + Web + Playwright E2E） | **`passed`（本機與 GitHub Actions 通過）** | Python 80 項（含 W6 Vercel 部署 7 項 ＋ `test_w6a_cloud_smoke.py` 7 項）、Vitest 22 項（含 `backendConfig`、`/api/v1/[...path]` fail-closed 與 64 KiB 有界串流限制 11 項）、Playwright E2E 4 組 |
+| `synthetic_ci`（Python + Web + Playwright E2E） | **`passed`（本機與 GitHub Actions 通過）** | Python 91 項（含 W6 Vercel 部署 7 項 ＋ `test_w6a_cloud_smoke.py` 7 項 ＋ `test_w6b_live_moenv.py` 11 項）、Vitest 22 項、Playwright E2E 4 組 |
 | `vercel_backend_build`（`air-guard-ai-pm7m`） | **`passed`（Production READY）** | Python 3.12 / `uv` / `pyproject.toml` 建置成功（自動依賴最佳化完成，無須手動設定 `VERCEL_SUPPORT_LARGE_FUNCTIONS`），`GET /openapi.json` 與 `/docs` 皆 HTTP 200 |
 | `vercel_production_get_verified`（`https://air-guard-ai-mu.vercel.app`） | **`passed`（2026-12-09 實測 5/5）** | 透過正式前端同源網域實測 `GET /health`（demo＋live degraded）、`/stations`（臺中 6 站）、`/aqi`、`/history`（24 筆含 1 缺值 `partial`）全數通過 |
 | `vercel_production_post_verified`（`https://air-guard-ai-mu.vercel.app`） | **`passed`（2026-12-09 實測 4 POST ＋ 3 負向契約）** | 透過 `scripts/w6a_cloud_smoke.py` 實測 `POST /forecast`（1/3/6h）、`POST /activity/estimate`（1h 100% ＋ 2h 50% 不插值）、`POST /agent/query`（Rule-only + `verify_output=true` + 7 tools）及 422/503 負向契約全數通過 |
 | `vercel_production_ui_screenshots` | **`passed`（2026-12-09 實機擷取 4 張）** | 存於 `docs/screenshots/w6a/`，含六站地圖、AQI/預測、24h 缺值圖表、2h 活動估算與展開之去敏 Tool Trace（明標 Synthetic Demo） |
-| `github_actions_workflow_dispatch_cloud_run` | **`not_run`** | 手動工作流 `.github/workflows/w6a-cloud-smoke.yml` 須於 PR 合併至 `main` 後由負責人手動觸發 |
-| `live_moenv_verified`（Vercel 雲端） | **`not_run`** | W6a 不注入 `MOENV_API_KEY`；僅於 W6b 由負責人在 `air-guard-ai-pm7m` 獨立驗證（W5 本機煙霧實測另詳 `docs/w5-web-results.md`） |
-| `ml_live_verified`（Vercel 雲端） | **`not_run`** | W6a 排除 `models/**`；雲端 Live 預測維持安全降級 `503 unavailable` |
+| `github_actions_w6a_cloud_smoke`（Run #48252207893） | **`passed`（2026-12-09 12/12）** | 手動工作流 `.github/workflows/w6a-cloud-smoke.yml` 於預設分支實測 12/12 passed, 0 failed, 0 blocked；已新增 `profile=synthetic_only` 供 W6b 上線後使用 |
+| `live_moenv_verified`（Vercel 雲端 W6b2） | **`not_run`** | W6b1 僅完成離線準備與 `scripts/w6b_live_moenv_smoke.py`／`w6b-live-moenv-smoke.yml`；待合併後由負責人於 `air-guard-ai-pm7m` 設定 Production Secret `MOENV_API_KEY`、Redeploy 並手動驗證（詳見 [docs/w6b-live-moenv-acceptance.md](w6b-live-moenv-acceptance.md)） |
+| `ml_live_verified`（Vercel 雲端） | **`not_run`** | W6a／W6b 均排除 `models/**`；雲端 Live `/forecast` 與 `/activity/estimate` 維持安全降級 `503 unavailable` |
 
 ---
 
@@ -162,9 +162,10 @@ flowchart LR
    - 切換至「正式模式（Live）」，確認誠實降級為 `unavailable`（未設定金鑰），絕不顯示合成數值冒充即時。
 6. **紀錄證據**：完成後將實測結果回填至本文件第 1 節驗證狀態表（更新 `vercel_backend_api_v1_verified`、`vercel_preview_verified`、`vercel_production_verified`）。
 
-### 7.2 W6b Live MOENV（僅於 W6a 驗收完成後）
+### 7.2 W6b Live MOENV（Production Secret 設定、Redeploy 與獨立驗收）
 
-- 僅在 `air-guard-ai-pm7m` 加入 `MOENV_API_KEY`，驗證 Live 模式下 `/stations`、`/aqi`、`/history` 能回傳真實環境部資料且時間戳／來源正確，而無本機模型封包時 `/forecast` 與未來活動估算仍誠實降級為 `503 unavailable`。
+- 僅於既有後端專案 `air-guard-ai-pm7m`（`prj_h2b6ASOYVkoZ9nC20t5w9WwJgi95`）維持 `AIRGUARD_DATA_MODE=synthetic_demo` 不變，新增 Production-only Sensitive/Secret 環境變數 **`MOENV_API_KEY`**（**絕不**設定於前端 `air-guard-ai`、`NEXT_PUBLIC_*` 或 GitHub Actions Secrets），並執行後端 **Redeploy**。
+- Redeploy 完成後，手動觸發 GitHub Actions **`W6b Live MOENV Smoke`**（`.github/workflows/w6b-live-moenv-smoke.yml`）驗證 `AQX_P_07`/`432`/`13` 與無模型 `/forecast`／`/activity/estimate` 503 安全降級，並觸發 **`W6a Cloud Smoke`（`profile=synthetic_only`）** 確認 Synthetic Demo 10/10 零退化。完整操作與回滾步驟詳見 [docs/w6b-live-moenv-acceptance.md](w6b-live-moenv-acceptance.md)。
 
 ### 7.3 回滾方式
 

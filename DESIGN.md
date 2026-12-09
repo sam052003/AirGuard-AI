@@ -1,7 +1,7 @@
 # AirGuard AI｜系統設計文件（可實作版 v3）
 
 **課程**：物聯網數據分析與應用（AIoT-DA）｜**第二組（三人團體）｜組長：林宏陽 7115056179；組員：蔡明憲 7115056013、許鈵昆 8114056002**｜**版本**：2026-11-24 v3  
-**定位**：依現存官方公開資料可合理實作並進行驗收的系統設計。**目前已完成 W1 資料工程、W2 Baseline（Persistence／Seasonal Naive）回測、W3 ML 模型（Ridge／Random Forest／XGBoost）Validation 五折前向實測與推論介面（W3 Test 維持密封）、W4 Domain Agent／環境部官方 AQI 規則（`moenv-aqi-rules-2025.1`）／Track B 30 題合成驗收（Rule-only 與 Mock LLM 各 30/30，真實外部 LLM 標記 `not_run`）、W5 FastAPI 後端與 Next.js 響應式 Web Dashboard，以及 W6a Vercel 雙專案正式部署與 Production Synthetic Demo 12/12 GET／POST 驗收（https://air-guard-ai-mu.vercel.app/ ；Python 80 項、Vitest 22 項、Playwright E2E 4 組通過，雲端 Live MOENV 與雲端 Live ML 標記 `not_run`）；P1 SHAP 與 W6 期末整合報告尚未實作。**
+**定位**：依現存官方公開資料可合理實作並進行驗收的系統設計。**目前已完成 W1 資料工程、W2 Baseline（Persistence／Seasonal Naive）回測、W3 ML 模型（Ridge／Random Forest／XGBoost）Validation 五折前向實測與推論介面（W3 Test 維持密封）、W4 Domain Agent／環境部官方 AQI 規則（`moenv-aqi-rules-2025.1`）／Track B 30 題合成驗收（Rule-only 與 Mock LLM 各 30/30，真實外部 LLM 標記 `not_run`）、W5 FastAPI 後端與 Next.js 響應式 Web Dashboard，以及 W6a Vercel 雙專案正式部署與 Production Synthetic Demo 12/12 GET／POST 驗收（https://air-guard-ai-mu.vercel.app/ ）與 W6b1 Live MOENV 接入準備（Python 91 項、Vitest 22 項、Playwright E2E 4 組通過，雲端 Live MOENV 與雲端 Live ML 標記 `not_run`）；P1 SHAP 與 W6 期末整合報告尚未實作。**
 
 ## 1. 研究問題與範圍
 
@@ -145,7 +145,7 @@ flowchart TD
 
 **失效例**：站點歧義、空值、資料延遲、API 失敗、沒有足夠歷史、LLM／模型不可用、請求超出 6h、誤把 PM2.5 當 AQI。若 LLM 不可用仍能用固定工具與官方規則提供**非 Agent**降級版，必須明確標示服務模式。
 
-## 8. 實作對應與 API 介面（W5–W6a 已完成本機原型與 Vercel 適配；雲端部署 `not_run`）
+## 8. 實作對應與 API 介面（W6a Synthetic Demo 已雲端驗收；W6b 雲端 Live `not_run`）
 
 | 層 | 技術與用途 | 已實作介面／路徑 |
 |---|---|---|
@@ -154,9 +154,9 @@ flowchart TD
 | ML | scikit-learn／XGBoost／版本化模型封包（`PM25ForecastService`，延遲載入以降低冷啟動負擔） | `POST /api/v1/forecast`（僅支援 `1/3/6h` 離散時點） |
 | Agent | 8 項白名單工具、`RuleOnlyPlanner`／可替換 LLM Tool Calling、`verify_output` | `POST /api/v1/agent/query`（完全符合 `report.schema.json`） |
 | Activity | FR-06 保守時段比較 ＋ FR-08 測站尺度濃度×時間估算（`μg·h/m³`） | `POST /api/v1/activity/estimate` |
-| QA | `unittest`（80 項）、Vitest（22 項）、Playwright E2E（4 組）、W6a 雲端煙霧腳本（`scripts/w6a_cloud_smoke.py`）、GitHub Actions Python & Web CI ＋ 手動 `workflow_dispatch` | `tests/`、`app/e2e/`、`scripts/`、`.github/workflows/` |
+| QA | `unittest`（91 項）、Vitest（22 項）、Playwright E2E（4 組）、W6a／W6b 雲端煙霧腳本（`scripts/`）、GitHub Actions Python & Web CI ＋ 手動 `workflow_dispatch` | `tests/`、`app/e2e/`、`scripts/`、`.github/workflows/` |
 
-目前已完成本機開發原型與 Vercel 雙專案（前端 `air-guard-ai` https://air-guard-ai-mu.vercel.app + 後端 `air-guard-ai-pm7m` https://air-guard-ai-pm7m.vercel.app ）之 **W6a Production Synthetic Demo 正式驗收**（詳見 [W6a 正式驗收報告](docs/w6a-production-acceptance.md) 與 [W6 Vercel 部署指南](docs/w6-vercel-deployment.md)），**雲端 Live MOENV 與雲端 Live ML 尚未啟用（`not_run`）**。API Key 只在 Server 端使用；前端與瀏覽器回應絕不暴露環境部金鑰或本機路徑。
+目前已完成本機開發原型、Vercel 雙專案（前端 `air-guard-ai` https://air-guard-ai-mu.vercel.app + 後端 `air-guard-ai-pm7m` https://air-guard-ai-pm7m.vercel.app ）之 **W6a Production Synthetic Demo 正式驗收（Run #48252207893 12/12）** 及 **W6b1 Live MOENV 雲端接入準備**（詳見 [W6a 正式驗收報告](docs/w6a-production-acceptance.md)、[W6b Live 準備指南](docs/w6b-live-moenv-acceptance.md) 與 [W6 Vercel 部署指南](docs/w6-vercel-deployment.md)），**雲端 Live MOENV 與雲端 Live ML 尚未啟用（`not_run`）**。API Key 只在 Server 端使用；前端與瀏覽器回應絕不暴露環境部金鑰或本機路徑。
 
 ## 9. 驗收設計、風險及範圍決策
 

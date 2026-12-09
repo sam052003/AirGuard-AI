@@ -1,0 +1,104 @@
+name: W6b Live MOENV Smoke (Manual Production Verification)
+
+# 僅允許手動觸發（workflow_dispatch）：嚴禁於 Push / PR / 排程自動對 Production 與環境部 API 發送請求。
+# 不使用任何 GitHub Secrets；MOENV_API_KEY 僅存放於後端 Vercel Project (air-guard-ai-pm7m) Production Secrets。
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "受控正式前端 HTTPS 網址（預設 https://air-guard-ai-mu.vercel.app）"
+        required: false
+        default: "https://air-guard-ai-mu.vercel.app"
+        type: string
+      station_id:
+        description: "受測臺中官方測站 ID（預設 32 西屯）"
+        required: false
+        default: "32"
+        type: string
+      timeout_sec:
+        description: "單次 HTTP 請求逾時秒數（上限 60）"
+        required: false
+        default: "20"
+        type: string
+      commit_sha:
+        description: "選填：已確認之部署 Commit SHA（僅供報告標記）"
+        required: false
+        default: ""
+        type: string
+      deployment_id:
+        description: "選填：已確認之 Vercel Deployment ID（僅供報告標記）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: w6b-live-moenv-smoke-manual
+  cancel-in-progress: false
+
+jobs:
+  live-moenv-smoke:
+    name: w6b-production-live-moenv-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Run zero-key W6b Live MOENV smoke test
+        id: smoke
+        continue-on-error: true
+        env:
+          SMOKE_BASE_URL: ${{ inputs.base_url }}
+          SMOKE_STATION_ID: ${{ inputs.station_id }}
+          SMOKE_TIMEOUT: ${{ inputs.timeout_sec }}
+          SMOKE_COMMIT_SHA: ${{ inputs.commit_sha }}
+          SMOKE_DEPLOYMENT_ID: ${{ inputs.deployment_id }}
+        run: |
+          mkdir -p smoke-artifacts
+          ARGS=(
+            --base-url "$SMOKE_BASE_URL"
+            --station-id "$SMOKE_STATION_ID"
+            --timeout "$SMOKE_TIMEOUT"
+            --json-out smoke-artifacts/w6b-live-moenv-smoke.json
+            --md-out smoke-artifacts/w6b-live-moenv-smoke.md
+            --format markdown
+          )
+          if [ -n "$SMOKE_COMMIT_SHA" ]; then
+            ARGS+=(--commit-sha "$SMOKE_COMMIT_SHA")
+          fi
+          if [ -n "$SMOKE_DEPLOYMENT_ID" ]; then
+            ARGS+=(--deployment-id "$SMOKE_DEPLOYMENT_ID")
+          fi
+          set +e
+          python scripts/w6b_live_moenv_smoke.py "${ARGS[@]}"
+          EXIT_CODE=$?
+          set -e
+          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+          if [ -f smoke-artifacts/w6b-live-moenv-smoke.md ]; then
+            cat smoke-artifacts/w6b-live-moenv-smoke.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$EXIT_CODE"
+
+      - name: Upload W6b Live smoke report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: w6b-live-moenv-smoke-report
+          path: smoke-artifacts/
+          retention-days: 14
+
+      - name: Enforce smoke result
+        if: steps.smoke.outputs.exit_code != '0'
+        run: |
+          echo "W6b Live MOENV smoke exited with code ${{ steps.smoke.outputs.exit_code }} (3=degraded upstream/stale/partial, 2=blocked by missing key or SSO protection, 1=contract failed)."
+          exit "${{ steps.smoke.outputs.exit_code }}"
