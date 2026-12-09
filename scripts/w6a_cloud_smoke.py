@@ -210,12 +210,50 @@ def _contains_secret_leak(text: str) -> bool:
     return any(pat.search(text) for pat in SECRET_LEAK_PATTERNS)
 
 
+def sanitize_redirect_location(location: str | None) -> str:
+    """嚴格脫敏 HTTP Redirect Location：完全剝除帳密（userinfo）、query、token 與 fragment，絕不將敏感參數寫入報告或 Artifact。"""
+    if not location or not isinstance(location, str):
+        return "redirect_suppressed"
+    raw = location.strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n")):
+        return "redirect_suppressed"
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return "redirect_suppressed"
+
+    # 僅保留不含 params/query/fragment 的乾淨 path（並過濾可能嵌在 path 的密鑰模式）
+    clean_path = parsed.path.split(";", 1)[0]
+    if _contains_secret_leak(clean_path):
+        return "redirect_suppressed"
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme in {"http", "https"}:
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return "redirect_suppressed"
+        try:
+            port = parsed.port
+        except ValueError:
+            return "redirect_suppressed"
+        host_port = f"{host}:{port}" if port is not None else host
+        sanitized = f"{scheme}://{host_port}{clean_path}"
+    elif not scheme and not parsed.netloc and clean_path.startswith("/"):
+        sanitized = clean_path
+    else:
+        return "redirect_suppressed"
+
+    if _contains_secret_leak(sanitized):
+        return "redirect_suppressed"
+    return sanitized[:120]
+
+
 def _detect_deployment_block(resp: HttpResponseData) -> str | None:
     if resp.status_code in {401, 403}:
         return f"HTTP {resp.status_code}（疑似 Vercel Deployment Protection / SSO 權限阻擋）"
     if resp.status_code in {301, 302, 303, 307, 308}:
-        location = resp.headers.get("location", "")
-        return f"HTTP {resp.status_code} 非預期重導向（location={location[:120]!r}，疑似登入／保護閘道）"
+        safe_loc = sanitize_redirect_location(resp.headers.get("location"))
+        return f"HTTP {resp.status_code} 非預期重導向（redirect_target={safe_loc}，已剝除 query/fragment/帳密，疑似登入／保護閘道）"
     ctype = resp.headers.get("content-type", "").lower()
     lower_body = resp.body_text[:2000].lower()
     if "text/html" in ctype and any(marker in lower_body for marker in SSO_HTML_MARKERS):
@@ -311,6 +349,11 @@ def _evaluate_case(
 
     blocked_reason = _detect_deployment_block(resp)
     if blocked_reason is not None:
+        safe_redirect = (
+            sanitize_redirect_location(resp.headers.get("location"))
+            if resp.headers.get("location")
+            else None
+        )
         return SmokeCaseResult(
             case_id=case_id,
             method=method,
@@ -323,7 +366,7 @@ def _evaluate_case(
             is_synthetic=None,
             trace_id=resp.headers.get("x-airguard-trace-id"),
             cache_control=resp.headers.get("cache-control"),
-            excerpt={"location": resp.headers.get("location")} if resp.headers.get("location") else {},
+            excerpt={"redirect_target": safe_redirect} if safe_redirect else {},
             diagnostics=[blocked_reason],
         )
 

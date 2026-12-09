@@ -214,6 +214,77 @@ class W6aCloudSmokeOfflineTests(unittest.TestCase):
             self.assertIn("疑似密鑰", joined_diag)
             self.assertTrue(md_out.is_file())
 
+    def test_302_sso_redirect_sanitizes_location_tokens_credentials_query_and_fragment(self):
+        smoke = self.smoke
+        sensitive_location = (
+            "https://sso_user:SUPER_SECRET_PASS_999@vercel.com/login"
+            "?token=SECRET_TEST_TOKEN_987654&next=%2Fapi%2Fv1%2Fhealth#frag_secret_123"
+        )
+        self.assertEqual(smoke.sanitize_redirect_location(sensitive_location), "https://vercel.com/login")
+        self.assertEqual(
+            smoke.sanitize_redirect_location("/sso/callback?code=SECRET_CODE_123#hash"),
+            "/sso/callback",
+        )
+        self.assertEqual(
+            smoke.sanitize_redirect_location("https://vercel.com/auth/sk-secretleaktoken123456"),
+            "redirect_suppressed",
+        )
+        self.assertEqual(smoke.sanitize_redirect_location("javascript:alert(1)"), "redirect_suppressed")
+        self.assertEqual(smoke.sanitize_redirect_location(""), "redirect_suppressed")
+
+        fake_302 = smoke.HttpResponseData(
+            status_code=302,
+            headers={"location": sensitive_location, "cache-control": "no-store"},
+            body_text="",
+            elapsed_ms=8.0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            json_out = Path(tmp) / "blocked.json"
+            md_out = Path(tmp) / "blocked.md"
+            with patch.object(smoke, "default_http_requester", return_value=fake_302):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = smoke.main(
+                        [
+                            "--base-url",
+                            "https://air-guard-ai-mu.vercel.app",
+                            "--json-out",
+                            str(json_out),
+                            "--md-out",
+                            str(md_out),
+                            "--format",
+                            "markdown",
+                        ]
+                    )
+            self.assertEqual(rc, 2)
+            stdout_text = buf.getvalue()
+            json_text = json_out.read_text(encoding="utf-8")
+            md_text = md_out.read_text(encoding="utf-8")
+            parsed = json.loads(json_text)
+            self.assertEqual(parsed["overall_outcome"], "blocked")
+            self.assertEqual(parsed["summary"]["blocked"], 12)
+
+            for artifact_name, content in (("stdout", stdout_text), ("json", json_text), ("markdown", md_text)):
+                for forbidden in (
+                    "SECRET_TEST_TOKEN_987654",
+                    "SUPER_SECRET_PASS_999",
+                    "sso_user",
+                    "next=",
+                    "frag_secret_123",
+                ):
+                    self.assertNotIn(forbidden, content, msg=f"{artifact_name} 不可洩漏重導向敏感字樣：{forbidden}")
+                self.assertIn("https://vercel.com/login", content)
+
+    def test_readme_w6a_deployment_status_consistency(self):
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        # README 已發布 W6a Live Demo 網址，不得殘留矛盾的 deployment=not_run
+        self.assertIn("https://air-guard-ai-mu.vercel.app/", readme)
+        self.assertNotIn("deployment=not_run", readme)
+        # 同時必須維持 Live MOENV / Live ML 尚未驗證及 Synthetic Demo 非即時警語
+        self.assertIn("live_moenv_verified=not_run", readme)
+        self.assertIn("ml_live_verified=not_run", readme)
+        self.assertIn("2026-12-01 14:00 TST", readme)
+
     def test_manual_workflow_is_workflow_dispatch_only_and_uses_no_secrets(self):
         self.assertTrue(WORKFLOW_PATH.is_file(), "缺少 .github/workflows/w6a-cloud-smoke.yml")
         text = WORKFLOW_PATH.read_text(encoding="utf-8")

@@ -79,6 +79,7 @@ py scripts/w6a_cloud_smoke.py --base-url https://air-guard-ai-mu.vercel.app --co
 - 觸發方式：**僅限手動 `workflow_dispatch`**（絕不在 `push`、`pull_request` 或排程自動打 Production，以控制流量與速率限制）。
 - 安全設計：不使用任何 GitHub Secrets / API Key，自動輸出 Markdown Step Summary 與上傳 JSON／Markdown Artifacts；若未來啟用 Vercel Deployment Protection 導致 401／403／302 導向 SSO，腳本將以退出碼 `2` 明確回報 `blocked`（絕不偽報 `passed`）。
 - **執行備註**：本 workflow 須於本 PR 合併至 `main` 後，方可由負責人在 GitHub Actions 介面從預設分支手動觸發。
+- **W6b 切換注意事項**：本腳本與手動工作流係針對 **W6a 未注入 `MOENV_API_KEY` 之固定 Synthetic Demo 環境**設計（例如 `GET_HEALTH_LIVE_DEGRADED` 預期 `status=degraded`／`moenv_ready=false`、`NEG_LIVE_AQI_DEGRADED` 預期 HTTP 503）。未來進入 **W6b** 啟用雲端 Live MOENV 後，該兩項 W6a 降級斷言將因真實 Live 正常運作而不再符合，**不可誤判為 Production regression**，屆時須切換或另建 W6b Live 專用驗收設定。
 
 ---
 
@@ -86,7 +87,7 @@ py scripts/w6a_cloud_smoke.py --base-url https://air-guard-ai-mu.vercel.app --co
 
 | 項目 | 狀態 | 備註 |
 |---|---|---|
-| `synthetic_ci`（Python 78 項 + Vitest 22 項 + Playwright 4 組 + Lint/Typecheck/Build） | **`passed`** | 全離線合成 CI；含新增 `tests/test_w6a_cloud_smoke.py` 5 項 |
+| `synthetic_ci`（Python 80 項 + Vitest 22 項 + Playwright 4 組 + Lint/Typecheck/Build） | **`passed`** | 全離線合成 CI；含新增 `tests/test_w6a_cloud_smoke.py` 7 項 |
 | `vercel_production_get_verified`（`https://air-guard-ai-mu.vercel.app`） | **`passed`** | 2026-12-09 實測 5/5 GET 通過（含 Live health 安全降級） |
 | `vercel_production_post_verified`（`https://air-guard-ai-mu.vercel.app`） | **`passed`** | 2026-12-09 實測 4/4 POST ＋ 3/3 負向契約通過 |
 | `vercel_production_ui_screenshots` | **`passed`** | 2026-12-09 實機擷取 4 張圖存於 `docs/screenshots/w6a/` |
