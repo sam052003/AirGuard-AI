@@ -1,0 +1,96 @@
+name: W6a Cloud Smoke (Manual Production Synthetic Demo)
+
+# 僅允許手動觸發（workflow_dispatch）：避免每次 Push / PR / 排程自動對 Production 產生流量與速率限制負擔。
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "正式前端 HTTPS 網址（同源 Proxy 驗證，預設 https://air-guard-ai-mu.vercel.app）"
+        required: false
+        default: "https://air-guard-ai-mu.vercel.app"
+        type: string
+      timeout_sec:
+        description: "單次 HTTP 請求逾時秒數（上限 60）"
+        required: false
+        default: "25"
+        type: string
+      commit_sha:
+        description: "選填：已確認之部署 Commit SHA（僅供報告標記）"
+        required: false
+        default: ""
+        type: string
+      deployment_id:
+        description: "選填：已確認之 Vercel Deployment ID（僅供報告標記）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: w6a-cloud-smoke-manual
+  cancel-in-progress: false
+
+jobs:
+  cloud-smoke:
+    name: w6a-production-synthetic-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Run zero-key W6a Production Synthetic Demo smoke test
+        id: smoke
+        continue-on-error: true
+        env:
+          SMOKE_BASE_URL: ${{ inputs.base_url }}
+          SMOKE_TIMEOUT: ${{ inputs.timeout_sec }}
+          SMOKE_COMMIT_SHA: ${{ inputs.commit_sha }}
+          SMOKE_DEPLOYMENT_ID: ${{ inputs.deployment_id }}
+        run: |
+          mkdir -p smoke-artifacts
+          ARGS=(
+            --base-url "$SMOKE_BASE_URL"
+            --timeout "$SMOKE_TIMEOUT"
+            --json-out smoke-artifacts/w6a-cloud-smoke.json
+            --md-out smoke-artifacts/w6a-cloud-smoke.md
+            --format markdown
+          )
+          if [ -n "$SMOKE_COMMIT_SHA" ]; then
+            ARGS+=(--commit-sha "$SMOKE_COMMIT_SHA")
+          fi
+          if [ -n "$SMOKE_DEPLOYMENT_ID" ]; then
+            ARGS+=(--deployment-id "$SMOKE_DEPLOYMENT_ID")
+          fi
+          set +e
+          python scripts/w6a_cloud_smoke.py "${ARGS[@]}"
+          EXIT_CODE=$?
+          set -e
+          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+          if [ -f smoke-artifacts/w6a-cloud-smoke.md ]; then
+            cat smoke-artifacts/w6a-cloud-smoke.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$EXIT_CODE"
+
+      - name: Upload W6a smoke report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: w6a-cloud-smoke-report
+          path: smoke-artifacts/
+          retention-days: 14
+
+      - name: Enforce smoke result
+        if: steps.smoke.outputs.exit_code != '0'
+        run: |
+          echo "W6a cloud smoke exited with code ${{ steps.smoke.outputs.exit_code }} (2=blocked by deployment protection, 1=contract failed)."
+          exit "${{ steps.smoke.outputs.exit_code }}"
