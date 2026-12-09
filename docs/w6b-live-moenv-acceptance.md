@@ -102,7 +102,7 @@
      - 核對 `moenv_key_configured=true`、`official_sources_verified` 中 `AQX_P_07`／`AQX_P_432`／`AQX_P_13` 三項皆為 `verified=true`、`live_upstream_data_verified=true`，且 `failed=0`、`blocked=0`（若 `overall_outcome=degraded`，須誠實註記降級原因而不得宣稱全數通過）。
      - 核對 `LIVE_STATIONS_TAICHUNG`（`AQX_P_07`）、`LIVE_AQI_STATION`（`AQX_P_432`）、`LIVE_HISTORY_STATION`（`AQX_P_13` 含每日延遲小時數）、`LIVE_FORECAST_GUARD`（503）、`LIVE_ACTIVITY_NO_FAKE_FUTURE_GUARD`（503 / 0% 覆蓋），且報告無任何金鑰或授權 URL 洩漏。
    - 另觸發 **`W6a Cloud Smoke (Manual Production Synthetic Demo)`** 並選擇 `profile=synthetic_only`，確認 10/10 Synthetic Demo 零退化。
-5. **回填實測結果**：僅於 W6b2 實測通過後，再開立紀錄更新本文件與 `README.md` 的 `live_moenv_verified` 狀態。
+5. **回填實測結果（已完成）**：2026-12-09 兩項正式 Smoke 已執行並在本文件與 README 記錄 `live_moenv_verified=passed`、Synthetic-only 10/10，以及可核對的 Run／Artifact URL；後續新驗收應更新為新的時間與證據，不覆蓋歷史測試事實。
 
 ---
 
