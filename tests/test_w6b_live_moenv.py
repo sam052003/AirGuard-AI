@@ -301,6 +301,9 @@ class W6bLiveMoenvReadinessTests(unittest.TestCase):
         self.assertEqual(report["overall_outcome"], "passed", msg=json.dumps(report, ensure_ascii=False))
         self.assertTrue(report["moenv_key_configured"])
         self.assertTrue(report["live_upstream_data_verified"])
+        for ds in ("AQX_P_07", "AQX_P_432", "AQX_P_13"):
+            self.assertTrue(report["official_sources_verified"][ds]["verified"])
+            self.assertEqual(report["official_sources_verified"][ds]["outcome"], "passed")
         self.assertEqual(report["summary"], {"total": 6, "passed": 6, "degraded": 0, "failed": 0, "blocked": 0, "not_run": 0})
 
         # 驗證不硬編碼 6 站（本 mock 僅 3 站且含 1 站缺座標），仍正確識別座標狀態
@@ -356,6 +359,10 @@ class W6bLiveMoenvReadinessTests(unittest.TestCase):
             self.assertEqual(rc, 3)
             parsed = json.loads(buf.getvalue())
             self.assertEqual(parsed["overall_outcome"], "degraded")
+            self.assertFalse(parsed["live_upstream_data_verified"])
+            self.assertTrue(parsed["official_sources_verified"]["AQX_P_07"]["verified"])
+            self.assertFalse(parsed["official_sources_verified"]["AQX_P_432"]["verified"])
+            self.assertTrue(parsed["official_sources_verified"]["AQX_P_13"]["verified"])
             aqi_case = next(c for c in parsed["cases"] if c["case_id"] == "LIVE_AQI_STATION")
             hist_case = next(c for c in parsed["cases"] if c["case_id"] == "LIVE_HISTORY_STATION")
             self.assertEqual(aqi_case["outcome"], "degraded")
@@ -510,6 +517,283 @@ class W6bLiveMoenvReadinessTests(unittest.TestCase):
         joined = "\n".join(rep["cases"][0]["diagnostics"])
         self.assertIn("is_synthetic", joined)
         self.assertIn("疑似金鑰", joined)
+
+    def test_w6b_smoke_requires_all_three_official_sources_before_live_upstream_verified(self):
+        stations, aqi, history = _make_mock_live_records(aqi_pub_tst="2026/12/09 15:00:00", include_history_gap=False)
+        # 情境 A：僅 AQX_P_07 回傳 200，AQX_P_432 與 AQX_P_13 皆上游 503 → 絕不可誤判 live_upstream_data_verified=True
+        partial_fault_provider = LiveW1W3ToolProvider(
+            client=_FakeMOENVClient(
+                stations_records=stations,
+                faults={
+                    "AQX_P_432": FetchError("環境部 API 擷取失敗（資料集 AQX_P_432）"),
+                    "AQX_P_13": FetchError("環境部 API 擷取失敗（資料集 AQX_P_13）"),
+                },
+            ),
+            forecast_service=None,
+        )
+        with patch.dict("os.environ", {"MOENV_API_KEY": "MOCK_KEY_PARTIAL_UPSTREAM", "AIRGUARD_LLM_API_KEY": ""}, clear=False):
+            svc = AirGuardAPIService(
+                default_mode="synthetic_demo",
+                live_provider=partial_fault_provider,
+                env_file=Path("nonexistent_test.env"),
+                now_fn=lambda: FIXED_NOW_UTC,
+            )
+            svc._model_bundle_dir = None
+            svc._bundle_checked = True
+            svc._forecast_service = None
+            api = create_app(service=svc, rate_limit_per_min=100)
+            rep = self.w6b.run_w6b_live_moenv_smoke(
+                base_url="https://air-guard-ai-mu.vercel.app",
+                requester=self._build_requester_for_app(api),
+                now_utc=FIXED_NOW_UTC,
+            )
+        self.assertTrue(rep["moenv_key_configured"])
+        self.assertEqual(rep["overall_outcome"], "degraded")
+        self.assertFalse(rep["live_upstream_data_verified"])
+        self.assertTrue(rep["official_sources_verified"]["AQX_P_07"]["verified"])
+        self.assertFalse(rep["official_sources_verified"]["AQX_P_432"]["verified"])
+        self.assertFalse(rep["official_sources_verified"]["AQX_P_13"]["verified"])
+        md = self.w6b.render_markdown_report(rep)
+        self.assertIn("`AQX_P_07`", md)
+        self.assertIn("`AQX_P_432`", md)
+        self.assertIn("`AQX_P_13`", md)
+        self.assertIn("Degraded Notice", md)
+
+        # 情境 B：AQX_P_07=200 ok + AQX_P_432=200 fresh ok + AQX_P_13=200 partial（含 1 筆官方缺值 null）
+        # 三個官方資料集均有實質驗證證據，但 overall_outcome 維持 degraded（不得宣稱全數 passed）
+        _, _, hist_with_gap = _make_mock_live_records(aqi_pub_tst="2026/12/09 15:00:00", include_history_gap=True)
+        gap_provider = LiveW1W3ToolProvider(
+            client=_FakeMOENVClient(stations_records=stations, aqi_records=aqi, history_records=hist_with_gap),
+            forecast_service=None,
+        )
+        with patch.dict("os.environ", {"MOENV_API_KEY": "MOCK_KEY_GAP_OK", "AIRGUARD_LLM_API_KEY": ""}, clear=False):
+            svc2 = AirGuardAPIService(
+                default_mode="synthetic_demo",
+                live_provider=gap_provider,
+                env_file=Path("nonexistent_test.env"),
+                now_fn=lambda: FIXED_NOW_UTC,
+            )
+            svc2._model_bundle_dir = None
+            svc2._bundle_checked = True
+            svc2._forecast_service = None
+            api2 = create_app(service=svc2, rate_limit_per_min=100)
+            rep2 = self.w6b.run_w6b_live_moenv_smoke(
+                base_url="https://air-guard-ai-mu.vercel.app",
+                requester=self._build_requester_for_app(api2),
+                now_utc=FIXED_NOW_UTC,
+            )
+        self.assertEqual(rep2["overall_outcome"], "degraded")
+        self.assertTrue(rep2["official_sources_verified"]["AQX_P_07"]["verified"])
+        self.assertTrue(rep2["official_sources_verified"]["AQX_P_432"]["verified"])
+        self.assertTrue(rep2["official_sources_verified"]["AQX_P_13"]["verified"])
+        self.assertEqual(rep2["official_sources_verified"]["AQX_P_13"]["outcome"], "degraded")
+        self.assertTrue(rep2["live_upstream_data_verified"])
+
+    def test_w6b_smoke_aqx_p13_negative_contract_checks_never_pass(self):
+        stations, aqi, history = _make_mock_live_records(aqi_pub_tst="2026/12/09 15:00:00", include_history_gap=False)
+        fake_provider = LiveW1W3ToolProvider(
+            client=_FakeMOENVClient(stations_records=stations, aqi_records=aqi, history_records=history),
+            forecast_service=None,
+        )
+        with patch.dict("os.environ", {"MOENV_API_KEY": "MOCK_KEY_P13_NEG", "AIRGUARD_LLM_API_KEY": ""}, clear=False):
+            svc = AirGuardAPIService(
+                default_mode="synthetic_demo",
+                live_provider=fake_provider,
+                env_file=Path("nonexistent_test.env"),
+                now_fn=lambda: FIXED_NOW_UTC,
+            )
+            svc._model_bundle_dir = None
+            svc._bundle_checked = True
+            svc._forecast_service = None
+            api = create_app(service=svc, rate_limit_per_min=200)
+            base_requester = self._build_requester_for_app(api)
+
+            def _valid_history_payload() -> dict[str, Any]:
+                return {
+                    "status": "ok",
+                    "reason": None,
+                    "data_mode": "live",
+                    "is_synthetic": False,
+                    "station_id": "32",
+                    "as_of_utc": FIXED_NOW_UTC.isoformat(),
+                    "requested_range": None,
+                    "accessible_range": {
+                        "min_observed_at_utc": "2026-12-06T00:00:00+00:00",
+                        "max_observed_at_utc": "2026-12-08T15:00:00+00:00",
+                    },
+                    "averaging_window": "hourly",
+                    "unit": "μg/m³",
+                    "observations": [
+                        {
+                            "source_id": "AQX_P_13",
+                            "station_id": "32",
+                            "observed_at_utc": "2026-12-08T14:00:00+00:00",
+                            "value_ug_m3": 16.5,
+                            "quality_flag": "ok",
+                        },
+                        {
+                            "source_id": "AQX_P_13",
+                            "station_id": "32",
+                            "observed_at_utc": "2026-12-08T15:00:00+00:00",
+                            "value_ug_m3": 18.2,
+                            "quality_flag": "ok",
+                        },
+                    ],
+                    "quality": {"slots": 2, "ok": 2, "missing": 0, "invalid": 0, "valid_ratio": 1.0},
+                    "sources": [
+                        {
+                            "source_id": "AQX_P_13",
+                            "source_url": "https://data.moenv.gov.tw/dataset/detail/AQX_P_13",
+                            "retrieved_at_utc": FIXED_NOW_UTC.isoformat(),
+                        }
+                    ],
+                    "limitations": [],
+                    "trace_id": "hist-test-valid",
+                }
+
+            def _run_with_history_override(hist_payload: dict[str, Any]):
+                def custom_requester(method: str, url: str, payload: Mapping[str, Any] | None, timeout: float):
+                    if "/api/v1/history" in url:
+                        return self.w6b.HttpResponseData(
+                            status_code=200,
+                            headers={
+                                "cache-control": "no-store",
+                                "x-airguard-data-mode": "live",
+                                "x-airguard-trace-id": str(hist_payload.get("trace_id") or "hist-override"),
+                            },
+                            body_text=json.dumps(hist_payload, ensure_ascii=False),
+                            elapsed_ms=4.0,
+                        )
+                    return base_requester(method, url, payload, timeout)
+
+                return self.w6b.run_w6b_live_moenv_smoke(
+                    base_url="https://air-guard-ai-mu.vercel.app",
+                    requester=custom_requester,
+                    now_utc=FIXED_NOW_UTC,
+                )
+
+            # 正向對照：accessible_range 比回傳的 2 筆區間更寬（上游保留多日歷史）仍應通過
+            rep_ok = _run_with_history_override(_valid_history_payload())
+            self.assertEqual(rep_ok["overall_outcome"], "passed", msg=json.dumps(rep_ok, ensure_ascii=False))
+            self.assertTrue(rep_ok["live_upstream_data_verified"])
+
+            # 負向契約矩陣：每一項錯誤都必須回傳 failed 且 live_upstream_data_verified=False（絕不可為 passed）
+            negative_mutations: list[tuple[str, Any]] = [
+                ("missing_aqx_p13_source", lambda p: p.update({"sources": [{"source_id": "AQX_P_488", "retrieved_at_utc": FIXED_NOW_UTC.isoformat()}]})),
+                ("wrong_top_station_id", lambda p: p.update({"station_id": "30"})),
+                ("wrong_row_station_id", lambda p: p["observations"][0].update({"station_id": "30"})),
+                ("naive_observed_at_utc", lambda p: p["observations"][0].update({"observed_at_utc": "2026-12-08T14:00:00"})),
+                ("missing_observed_at_utc", lambda p: p["observations"][0].update({"observed_at_utc": None})),
+                (
+                    "status_ok_with_empty_observations_and_fake_quality",
+                    lambda p: p.update({"observations": [], "quality": {"slots": 1, "ok": 1, "missing": 0, "invalid": 0, "valid_ratio": 1.0}}),
+                ),
+                ("negative_pm25_value", lambda p: p["observations"][0].update({"value_ug_m3": -3.2})),
+                (
+                    "zero_filled_missing_value",
+                    lambda p: (
+                        p.update({"status": "partial", "quality": {"slots": 2, "ok": 1, "missing": 1, "invalid": 0, "valid_ratio": 0.5}}),
+                        p["observations"][1].update({"quality_flag": "missing", "value_ug_m3": 0.0}),
+                    ),
+                ),
+                ("inconsistent_quality_counts", lambda p: p.update({"quality": {"slots": 2, "ok": 1, "missing": 1, "invalid": 0, "valid_ratio": 0.5}})),
+                (
+                    "accessible_range_narrower_than_observations",
+                    lambda p: p.update(
+                        {
+                            "accessible_range": {
+                                "min_observed_at_utc": "2026-12-08T14:30:00+00:00",
+                                "max_observed_at_utc": "2026-12-08T14:45:00+00:00",
+                            }
+                        }
+                    ),
+                ),
+                ("missing_accessible_range_on_200", lambda p: p.update({"accessible_range": None})),
+            ]
+            for label, mutator in negative_mutations:
+                with self.subTest(case=label):
+                    bad_payload = _valid_history_payload()
+                    mutator(bad_payload)
+                    rep_bad = _run_with_history_override(bad_payload)
+                    hist_case = next(c for c in rep_bad["cases"] if c["case_id"] == "LIVE_HISTORY_STATION")
+                    self.assertEqual(hist_case["outcome"], "failed", msg=f"{label}: {hist_case}")
+                    self.assertEqual(rep_bad["overall_outcome"], "failed", msg=label)
+                    self.assertFalse(rep_bad["official_sources_verified"]["AQX_P_13"]["verified"], msg=label)
+                    self.assertFalse(rep_bad["live_upstream_data_verified"], msg=label)
+
+    def test_w6b_smoke_mixed_failed_and_blocked_prioritizes_failed_exit_1(self):
+        stations, aqi, history = _make_mock_live_records(aqi_pub_tst="2026/12/09 15:00:00", include_history_gap=False)
+        fake_provider = LiveW1W3ToolProvider(
+            client=_FakeMOENVClient(stations_records=stations, aqi_records=aqi, history_records=history),
+            forecast_service=None,
+        )
+        with patch.dict("os.environ", {"MOENV_API_KEY": "MOCK_KEY_MIXED", "AIRGUARD_LLM_API_KEY": ""}, clear=False):
+            svc = AirGuardAPIService(
+                default_mode="synthetic_demo",
+                live_provider=fake_provider,
+                env_file=Path("nonexistent_test.env"),
+                now_fn=lambda: FIXED_NOW_UTC,
+            )
+            svc._model_bundle_dir = None
+            svc._bundle_checked = True
+            svc._forecast_service = None
+            api = create_app(service=svc, rate_limit_per_min=100)
+            base_requester = self._build_requester_for_app(api)
+
+            def mixed_requester(method: str, url: str, payload: Mapping[str, Any] | None, timeout: float):
+                # LIVE_STATIONS_TAICHUNG 發生合成資料汙染契約錯誤 (failed)
+                if "/api/v1/stations" in url:
+                    return self.w6b.HttpResponseData(
+                        status_code=200,
+                        headers={"cache-control": "no-store", "x-airguard-data-mode": "live"},
+                        body_text=json.dumps(
+                            {
+                                "status": "ok",
+                                "data_mode": "live",
+                                "is_synthetic": True,
+                                "stations": [],
+                                "sources": [{"source_id": "AQX_P_07"}],
+                                "trace_id": "stn-leaked-synthetic",
+                            }
+                        ),
+                        elapsed_ms=3.0,
+                    )
+                # LIVE_AQI_STATION 同時遇到 403 Deployment Protection 阻擋 (blocked)
+                if "/api/v1/aqi" in url:
+                    return self.w6b.HttpResponseData(
+                        status_code=403,
+                        headers={},
+                        body_text="Forbidden",
+                        elapsed_ms=3.0,
+                    )
+                return base_requester(method, url, payload, timeout)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                jout = Path(tmp) / "mixed.json"
+                mout = Path(tmp) / "mixed.md"
+                with patch.object(self.w6b, "default_http_requester", side_effect=mixed_requester):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = self.w6b.main(
+                            [
+                                "--base-url",
+                                "https://air-guard-ai-mu.vercel.app",
+                                "--json-out",
+                                str(jout),
+                                "--md-out",
+                                str(mout),
+                            ]
+                        )
+                self.assertEqual(rc, 1)
+                parsed = json.loads(jout.read_text(encoding="utf-8"))
+                md_text = mout.read_text(encoding="utf-8")
+            self.assertEqual(parsed["overall_outcome"], "failed")
+            self.assertGreaterEqual(parsed["summary"]["failed"], 1)
+            self.assertGreaterEqual(parsed["summary"]["blocked"], 1)
+            self.assertFalse(parsed["live_upstream_data_verified"])
+            self.assertFalse(parsed["official_sources_verified"]["AQX_P_07"]["verified"])
+            self.assertEqual(parsed["official_sources_verified"]["AQX_P_432"]["outcome"], "blocked")
+            self.assertIn("Priority Notice", md_text)
 
 
 if __name__ == "__main__":

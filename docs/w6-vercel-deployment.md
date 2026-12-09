@@ -12,7 +12,7 @@
 
 | 驗證項目 | 狀態 | 說明 |
 |---|---|---|
-| `synthetic_ci`（Python + Web + Playwright E2E） | **`passed`（本機與 GitHub Actions 通過）** | Python 88 項（含 W6 Vercel 部署 7 項 ＋ `test_w6a_cloud_smoke.py` 7 項 ＋ `test_w6b_live_moenv.py` 8 項）、Vitest 22 項、Playwright E2E 4 組 |
+| `synthetic_ci`（Python + Web + Playwright E2E） | **`passed`（本機與 GitHub Actions 通過）** | Python 91 項（含 W6 Vercel 部署 7 項 ＋ `test_w6a_cloud_smoke.py` 7 項 ＋ `test_w6b_live_moenv.py` 11 項）、Vitest 22 項、Playwright E2E 4 組 |
 | `vercel_backend_build`（`air-guard-ai-pm7m`） | **`passed`（Production READY）** | Python 3.12 / `uv` / `pyproject.toml` 建置成功（自動依賴最佳化完成，無須手動設定 `VERCEL_SUPPORT_LARGE_FUNCTIONS`），`GET /openapi.json` 與 `/docs` 皆 HTTP 200 |
 | `vercel_production_get_verified`（`https://air-guard-ai-mu.vercel.app`） | **`passed`（2026-12-09 實測 5/5）** | 透過正式前端同源網域實測 `GET /health`（demo＋live degraded）、`/stations`（臺中 6 站）、`/aqi`、`/history`（24 筆含 1 缺值 `partial`）全數通過 |
 | `vercel_production_post_verified`（`https://air-guard-ai-mu.vercel.app`） | **`passed`（2026-12-09 實測 4 POST ＋ 3 負向契約）** | 透過 `scripts/w6a_cloud_smoke.py` 實測 `POST /forecast`（1/3/6h）、`POST /activity/estimate`（1h 100% ＋ 2h 50% 不插值）、`POST /agent/query`（Rule-only + `verify_output=true` + 7 tools）及 422/503 負向契約全數通過 |

@@ -35,6 +35,7 @@ from typing import Any, Callable, Mapping
 
 DEFAULT_BASE_URL = "https://air-guard-ai-mu.vercel.app"
 CONTROLLED_ALLOWED_HOSTS = frozenset({"air-guard-ai-mu.vercel.app"})
+REQUIRED_OFFICIAL_SOURCES = ("AQX_P_07", "AQX_P_432", "AQX_P_13")
 DEFAULT_STATION_ID = "32"
 DEFAULT_TIMEOUT_SEC = 20.0
 MAX_TIMEOUT_SEC = 60.0
@@ -465,7 +466,29 @@ def run_w6b_live_moenv_smoke(
 
     cases: list[LiveCaseResult] = []
     moenv_key_configured = False
-    upstream_verified_count = 0
+    official_sources_verified: dict[str, dict[str, Any]] = {
+        "AQX_P_07": {
+            "dataset_name": "官方測站基本資料",
+            "case_id": "LIVE_STATIONS_TAICHUNG",
+            "verified": False,
+            "outcome": "not_run",
+            "reason": "not_run",
+        },
+        "AQX_P_432": {
+            "dataset_name": "官方即時空氣品質指標 AQI",
+            "case_id": "LIVE_AQI_STATION",
+            "verified": False,
+            "outcome": "not_run",
+            "reason": "not_run",
+        },
+        "AQX_P_13": {
+            "dataset_name": "官方逐時 PM2.5 歷史資料（日更）",
+            "case_id": "LIVE_HISTORY_STATION",
+            "verified": False,
+            "outcome": "not_run",
+            "reason": "not_run",
+        },
+    }
 
     # 1. GET /api/v1/health?mode=live
     health_path = "/api/v1/health?mode=live"
@@ -557,13 +580,21 @@ def run_w6b_live_moenv_smoke(
             )
             if e_st is not None:
                 cases.append(e_st)
+                official_sources_verified["AQX_P_07"].update(
+                    {
+                        "verified": False,
+                        "outcome": e_st.outcome,
+                        "reason": e_st.diagnostics[0] if e_st.diagnostics else e_st.outcome,
+                    }
+                )
             else:
                 assert b_st is not None
                 d_st: list[str] = []
                 mode, is_syn, trace_id, cache_ctrl = _check_live_envelope(r_st, b_st, d_st)
                 sources = b_st.get("sources") if isinstance(b_st.get("sources"), list) else []
-                src_ids = [str(s.get("source_id")) for s in sources if isinstance(s, Mapping)]
-                if "AQX_P_07" not in src_ids:
+                src_ids = [str(s.get("source_id")) for s in sources if isinstance(s, Mapping) and s.get("source_id")]
+                has_p07_source = "AQX_P_07" in src_ids
+                if not has_p07_source:
                     d_st.append(f"sources 缺少 AQX_P_07（實測：{src_ids}）")
                 stations = b_st.get("stations") if isinstance(b_st.get("stations"), list) else []
                 with_coords = 0
@@ -589,16 +620,28 @@ def run_w6b_live_moenv_smoke(
                 st_status = b_st.get("status")
                 if d_st:
                     st_outcome = "failed"
+                    official_sources_verified["AQX_P_07"].update(
+                        {"verified": False, "outcome": "failed", "reason": "contract_violation"}
+                    )
                 elif r_st.status_code == 200 and st_status == "ok" and len(stations) >= 1:
                     st_outcome = "passed"
-                    upstream_verified_count += 1
+                    official_sources_verified["AQX_P_07"].update(
+                        {"verified": True, "outcome": "passed", "reason": "verified_live_stations"}
+                    )
                 elif r_st.status_code == 503 and st_status == "unavailable":
                     st_outcome = "degraded"
                     d_st.append("上游 AQX_P_07 暫時不可用（HTTP 503 安全降級，非合成冒充）")
+                    official_sources_verified["AQX_P_07"].update(
+                        {"verified": False, "outcome": "degraded", "reason": "upstream_503_unavailable"}
+                    )
                 else:
                     st_outcome = "failed"
                     d_st.append(f"非預期測站回應：HTTP {r_st.status_code} / status={st_status!r} / count={len(stations)}")
+                    official_sources_verified["AQX_P_07"].update(
+                        {"verified": False, "outcome": "failed", "reason": "unexpected_stations_response"}
+                    )
 
+                verified_st_source = "AQX_P_07" if has_p07_source else (src_ids[0] if src_ids else None)
                 cases.append(
                     LiveCaseResult(
                         case_id="LIVE_STATIONS_TAICHUNG",
@@ -609,7 +652,7 @@ def run_w6b_live_moenv_smoke(
                         elapsed_ms=r_st.elapsed_ms,
                         data_mode=mode,
                         is_synthetic=is_syn,
-                        source_id="AQX_P_07",
+                        source_id=verified_st_source,
                         freshness_or_lag=f"stations={len(stations)}, coords_ok={with_coords}, missing_coords={missing_coords}",
                         trace_id=trace_id,
                         cache_control=cache_ctrl,
@@ -637,13 +680,21 @@ def run_w6b_live_moenv_smoke(
             )
             if e_aqi is not None:
                 cases.append(e_aqi)
+                official_sources_verified["AQX_P_432"].update(
+                    {
+                        "verified": False,
+                        "outcome": e_aqi.outcome,
+                        "reason": e_aqi.diagnostics[0] if e_aqi.diagnostics else e_aqi.outcome,
+                    }
+                )
             else:
                 assert b_aqi is not None
                 d_aqi: list[str] = []
                 mode, is_syn, trace_id, cache_ctrl = _check_live_envelope(r_aqi, b_aqi, d_aqi)
                 sources = b_aqi.get("sources") if isinstance(b_aqi.get("sources"), list) else []
-                src_ids = [str(s.get("source_id")) for s in sources if isinstance(s, Mapping)]
-                if "AQX_P_432" not in src_ids:
+                src_ids = [str(s.get("source_id")) for s in sources if isinstance(s, Mapping) and s.get("source_id")]
+                has_p432_source = "AQX_P_432" in src_ids
+                if not has_p432_source:
                     d_aqi.append(f"sources 缺少 AQX_P_432（實測：{src_ids}）")
                 aqi_obj = b_aqi.get("official_aqi") if isinstance(b_aqi.get("official_aqi"), Mapping) else None
                 guid_obj = b_aqi.get("official_guidance") if isinstance(b_aqi.get("official_guidance"), Mapping) else None
@@ -653,19 +704,32 @@ def run_w6b_live_moenv_smoke(
                 if aqi_obj is not None:
                     if aqi_obj.get("source_id") != "AQX_P_432":
                         d_aqi.append(f"official_aqi.source_id 預期 AQX_P_432，實測 {aqi_obj.get('source_id')!r}")
-                    if aqi_obj.get("retrieved_at_utc") is None:
-                        d_aqi.append("official_aqi 缺少 retrieved_at_utc")
+                    if str(aqi_obj.get("station_id") or "").strip() != sid:
+                        d_aqi.append(f"official_aqi.station_id 預期 {sid!r}，實測 {aqi_obj.get('station_id')!r}")
+                    if _parse_iso_utc(aqi_obj.get("retrieved_at_utc")) is None:
+                        d_aqi.append("official_aqi 缺少有效含時區 retrieved_at_utc")
                 if guid_obj is not None:
                     if guid_obj.get("rule_version") != "moenv-aqi-rules-2025.1":
                         d_aqi.append(f"rule_version 預期 moenv-aqi-rules-2025.1，實測 {guid_obj.get('rule_version')!r}")
                     if guid_obj.get("is_medical_diagnosis") is not False:
                         d_aqi.append("is_medical_diagnosis 必須為 false")
 
+                if r_aqi.status_code == 200 and aqi_status == "ok":
+                    if aqi_obj is None:
+                        d_aqi.append("status=ok 但缺少 official_aqi 物件")
+                    elif _parse_iso_utc(aqi_obj.get("published_at_utc")) is None:
+                        d_aqi.append("status=ok 但缺少有效含時區 published_at_utc")
+
                 if d_aqi:
                     aqi_outcome = "failed"
+                    official_sources_verified["AQX_P_432"].update(
+                        {"verified": False, "outcome": "failed", "reason": "contract_violation"}
+                    )
                 elif r_aqi.status_code == 200 and aqi_status == "ok" and freshness in {"current", "fresh"}:
                     aqi_outcome = "passed"
-                    upstream_verified_count += 1
+                    official_sources_verified["AQX_P_432"].update(
+                        {"verified": True, "outcome": "passed", "reason": "verified_live_aqi_fresh"}
+                    )
                 elif (r_aqi.status_code == 200 and aqi_status == "partial") or (
                     r_aqi.status_code == 503 and aqi_status == "unavailable"
                 ):
@@ -673,10 +737,21 @@ def run_w6b_live_moenv_smoke(
                     d_aqi.append(
                         f"官方 AQX_P_432 資料過期、缺值或上游暫時不可用（HTTP {r_aqi.status_code}, status={aqi_status!r}, freshness={freshness!r}；誠實標記 degraded 而非 pass）"
                     )
+                    official_sources_verified["AQX_P_432"].update(
+                        {
+                            "verified": False,
+                            "outcome": "degraded",
+                            "reason": "upstream_503_unavailable" if r_aqi.status_code == 503 else f"stale_or_partial_{freshness or 'unknown'}",
+                        }
+                    )
                 else:
                     aqi_outcome = "failed"
                     d_aqi.append(f"非預期 AQI 回應：HTTP {r_aqi.status_code} / status={aqi_status!r}")
+                    official_sources_verified["AQX_P_432"].update(
+                        {"verified": False, "outcome": "failed", "reason": "unexpected_aqi_response"}
+                    )
 
+                verified_aqi_source = "AQX_P_432" if has_p432_source else (src_ids[0] if src_ids else None)
                 cases.append(
                     LiveCaseResult(
                         case_id="LIVE_AQI_STATION",
@@ -687,7 +762,7 @@ def run_w6b_live_moenv_smoke(
                         elapsed_ms=r_aqi.elapsed_ms,
                         data_mode=mode,
                         is_synthetic=is_syn,
-                        source_id="AQX_P_432",
+                        source_id=verified_aqi_source,
                         freshness_or_lag=str(freshness or "unavailable"),
                         trace_id=trace_id,
                         cache_control=cache_ctrl,
@@ -716,54 +791,254 @@ def run_w6b_live_moenv_smoke(
             )
             if e_hist is not None:
                 cases.append(e_hist)
+                official_sources_verified["AQX_P_13"].update(
+                    {
+                        "verified": False,
+                        "outcome": e_hist.outcome,
+                        "reason": e_hist.diagnostics[0] if e_hist.diagnostics else e_hist.outcome,
+                    }
+                )
             else:
                 assert b_hist is not None
                 d_hist: list[str] = []
                 mode, is_syn, trace_id, cache_ctrl = _check_live_envelope(r_hist, b_hist, d_hist)
+
+                # 4a. 來源 provenance 與測站契約檢查
+                hist_sources = b_hist.get("sources") if isinstance(b_hist.get("sources"), list) else []
+                hist_src_ids = [
+                    str(s.get("source_id"))
+                    for s in hist_sources
+                    if isinstance(s, Mapping) and s.get("source_id")
+                ]
+                p13_entries = [
+                    s for s in hist_sources if isinstance(s, Mapping) and str(s.get("source_id")) == "AQX_P_13"
+                ]
+                has_p13_source = len(p13_entries) >= 1
+                if not has_p13_source:
+                    d_hist.append(f"sources 缺少 AQX_P_13（實測：{hist_src_ids}）")
+                elif all(_parse_iso_utc(s.get("retrieved_at_utc")) is None for s in p13_entries):
+                    d_hist.append("sources 中 AQX_P_13 缺少有效含時區 retrieved_at_utc")
+
+                resp_station_id = str(b_hist.get("station_id") or "").strip()
+                if resp_station_id != sid:
+                    d_hist.append(f"history 回應 station_id 預期 {sid!r}，實測 {b_hist.get('station_id')!r}")
+
                 if b_hist.get("averaging_window") != "hourly":
                     d_hist.append(f"averaging_window 預期 hourly，實測 {b_hist.get('averaging_window')!r}")
                 if b_hist.get("unit") != "μg/m³":
                     d_hist.append(f"unit 預期 μg/m³，實測 {b_hist.get('unit')!r}")
-                obs = b_hist.get("observations") if isinstance(b_hist.get("observations"), list) else []
-                qual = b_hist.get("quality") if isinstance(b_hist.get("quality"), Mapping) else {}
-                for row in obs:
-                    if isinstance(row, Mapping) and row.get("quality_flag") == "missing" and row.get("value_ug_m3") is not None:
-                        d_hist.append("缺值觀測紀錄未維持 value_ug_m3=null（不得補 0）")
+
+                # 4b. observations 逐筆時間戳、測站、數值與品質旗標驗證
+                raw_obs = b_hist.get("observations")
+                if not isinstance(raw_obs, list):
+                    d_hist.append("observations 必須為陣列")
+                    obs: list[Any] = []
+                else:
+                    obs = raw_obs
+
+                actual_ok = 0
+                actual_missing = 0
+                actual_invalid = 0
+                earliest_dt: datetime | None = None
+                latest_dt: datetime | None = None
+                latest_ok_dt: datetime | None = None
+
+                obs_rows_valid = isinstance(raw_obs, list)
+                for idx, row in enumerate(obs):
+                    if not isinstance(row, Mapping):
+                        d_hist.append(f"observations[{idx}] 非物件")
+                        obs_rows_valid = False
+                        continue
+                    if "station_id" in row and str(row.get("station_id") or "").strip() != sid:
+                        d_hist.append(
+                            f"observations[{idx}].station_id 預期 {sid!r}，實測 {row.get('station_id')!r}"
+                        )
+                        obs_rows_valid = False
+                        break
+                    if "source_id" in row and str(row.get("source_id") or "").strip() != "AQX_P_13":
+                        d_hist.append(
+                            f"observations[{idx}].source_id 預期 'AQX_P_13'，實測 {row.get('source_id')!r}"
+                        )
+                        obs_rows_valid = False
+                        break
+                    dt = _parse_iso_utc(row.get("observed_at_utc"))
+                    if dt is None:
+                        d_hist.append(f"observations[{idx}] 缺少有效含時區 observed_at_utc")
+                        obs_rows_valid = False
+                        break
+                    if earliest_dt is None or dt < earliest_dt:
+                        earliest_dt = dt
+                    if latest_dt is None or dt > latest_dt:
+                        latest_dt = dt
+
+                    qflag = row.get("quality_flag")
+                    val = row.get("value_ug_m3")
+                    if qflag == "ok":
+                        if (
+                            isinstance(val, bool)
+                            or not isinstance(val, (int, float))
+                            or not math.isfinite(float(val))
+                            or float(val) < 0.0
+                        ):
+                            d_hist.append(
+                                f"observations[{idx}] quality_flag=ok 但 value_ug_m3 非合法非負數值（{val!r}）"
+                            )
+                            obs_rows_valid = False
+                            break
+                        actual_ok += 1
+                        if latest_ok_dt is None or dt > latest_ok_dt:
+                            latest_ok_dt = dt
+                    elif qflag == "missing":
+                        if val is not None:
+                            d_hist.append("缺值觀測紀錄未維持 value_ug_m3=null（不得補 0）")
+                            obs_rows_valid = False
+                            break
+                        actual_missing += 1
+                    elif qflag == "invalid":
+                        if val is not None:
+                            d_hist.append(f"observations[{idx}] quality_flag=invalid 時 value_ug_m3 必須為 null（實測 {val!r}）")
+                            obs_rows_valid = False
+                            break
+                        actual_invalid += 1
+                    else:
+                        d_hist.append(f"observations[{idx}] 含不合法 quality_flag：{qflag!r}")
+                        obs_rows_valid = False
                         break
 
-                latest_dt: datetime | None = None
-                for row in obs:
-                    if isinstance(row, Mapping):
-                        dt = _parse_iso_utc(row.get("observed_at_utc"))
-                        if dt is not None and (latest_dt is None or dt > latest_dt):
-                            latest_dt = dt
+                # 4c. quality 統計一致性檢查
+                raw_qual = b_hist.get("quality")
+                if not isinstance(raw_qual, Mapping):
+                    d_hist.append("history 回應缺少 quality 統計物件")
+                    qual: Mapping[str, Any] = {}
+                else:
+                    qual = raw_qual
+                    q_slots = qual.get("slots")
+                    q_ok = qual.get("ok")
+                    q_missing = qual.get("missing")
+                    q_invalid = qual.get("invalid")
+                    quality_types_ok = True
+                    for field_name, field_val in (
+                        ("slots", q_slots),
+                        ("ok", q_ok),
+                        ("missing", q_missing),
+                        ("invalid", q_invalid),
+                    ):
+                        if isinstance(field_val, bool) or not isinstance(field_val, int) or field_val < 0:
+                            d_hist.append(f"quality.{field_name} 必須為非負整數（實測 {field_val!r}）")
+                            quality_types_ok = False
+                    if quality_types_ok and obs_rows_valid:
+                        if q_slots != len(obs):
+                            d_hist.append(f"quality.slots={q_slots} 與 observations 筆數 {len(obs)} 不一致")
+                        if q_ok != actual_ok:
+                            d_hist.append(f"quality.ok={q_ok} 與實測有效觀測數 {actual_ok} 不一致")
+                        if q_missing != actual_missing:
+                            d_hist.append(f"quality.missing={q_missing} 與實測缺值數 {actual_missing} 不一致")
+                        if q_invalid != actual_invalid:
+                            d_hist.append(f"quality.invalid={q_invalid} 與實測無效數 {actual_invalid} 不一致")
+                        if "valid_ratio" in qual:
+                            vr = qual.get("valid_ratio")
+                            if len(obs) == 0:
+                                if vr is not None:
+                                    d_hist.append(f"observations 為空時 quality.valid_ratio 必須為 null（實測 {vr!r}）")
+                            else:
+                                expected_ratio = actual_ok / len(obs)
+                                if (
+                                    isinstance(vr, bool)
+                                    or not isinstance(vr, (int, float))
+                                    or not math.isfinite(float(vr))
+                                    or abs(float(vr) - expected_ratio) > 1e-3
+                                ):
+                                    d_hist.append(
+                                        f"quality.valid_ratio={vr!r} 與實測比例 {round(expected_ratio, 4)} 不一致"
+                                    )
+
+                # 4d. accessible_range 一致性檢查（允許上游涵蓋範圍寬於單次 24h 回傳，但必須包覆全部回傳觀測）
+                acc_range = b_hist.get("accessible_range")
+                if r_hist.status_code == 200 and len(obs) > 0:
+                    if not isinstance(acc_range, Mapping):
+                        d_hist.append("HTTP 200 有觀測紀錄時缺少 accessible_range 物件")
+                    else:
+                        acc_min = _parse_iso_utc(acc_range.get("min_observed_at_utc"))
+                        acc_max = _parse_iso_utc(acc_range.get("max_observed_at_utc"))
+                        if acc_min is None or acc_max is None:
+                            d_hist.append("accessible_range 缺少有效含時區 min_observed_at_utc 或 max_observed_at_utc")
+                        elif acc_min > acc_max:
+                            d_hist.append("accessible_range.min_observed_at_utc 不可晚於 max_observed_at_utc")
+                        elif earliest_dt is not None and latest_dt is not None:
+                            if acc_min > earliest_dt or acc_max < latest_dt:
+                                d_hist.append(
+                                    f"accessible_range ({acc_min.isoformat()} ~ {acc_max.isoformat()}) "
+                                    f"未包覆回傳觀測時間 ({earliest_dt.isoformat()} ~ {latest_dt.isoformat()})"
+                                )
+                elif acc_range is not None:
+                    if not isinstance(acc_range, Mapping):
+                        d_hist.append("accessible_range 必須為物件或 null")
+                    else:
+                        acc_min = _parse_iso_utc(acc_range.get("min_observed_at_utc"))
+                        acc_max = _parse_iso_utc(acc_range.get("max_observed_at_utc"))
+                        if acc_min is None or acc_max is None or acc_min > acc_max:
+                            d_hist.append("accessible_range 時間界線格式無效或 min > max")
+
                 lag_hours = (
                     round((executed_dt - latest_dt).total_seconds() / 3600.0, 2)
                     if latest_dt is not None
                     else None
                 )
                 hist_status = b_hist.get("status")
-                ok_cnt = int(qual.get("ok") or 0)
-                missing_cnt = int(qual.get("missing") or 0)
 
                 if d_hist:
                     hist_outcome = "failed"
-                elif r_hist.status_code == 200 and hist_status == "ok" and ok_cnt >= 1:
-                    hist_outcome = "passed"
-                    upstream_verified_count += 1
-                elif r_hist.status_code == 200 and hist_status == "partial" and ok_cnt >= 1:
-                    hist_outcome = "degraded"
-                    upstream_verified_count += 1
-                    d_hist.append(
-                        f"AQX_P_13 逐時歷史含 {missing_cnt} 筆官方缺值（保留 null 不補 0；最新觀測延遲 {lag_hours}h，屬每日批次更新特性）"
+                    official_sources_verified["AQX_P_13"].update(
+                        {"verified": False, "outcome": "failed", "reason": "contract_violation"}
                     )
+                elif r_hist.status_code == 200 and hist_status == "ok":
+                    if actual_ok >= 1 and actual_missing == 0 and actual_invalid == 0 and latest_ok_dt is not None:
+                        hist_outcome = "passed"
+                        official_sources_verified["AQX_P_13"].update(
+                            {"verified": True, "outcome": "passed", "reason": "verified_live_history_ok"}
+                        )
+                    else:
+                        hist_outcome = "failed"
+                        d_hist.append(
+                            f"status=ok 但未包含有效逐時觀測或夾帶缺值／無效值（ok={actual_ok}, missing={actual_missing}, invalid={actual_invalid}）"
+                        )
+                        official_sources_verified["AQX_P_13"].update(
+                            {"verified": False, "outcome": "failed", "reason": "status_ok_without_valid_observations"}
+                        )
+                elif r_hist.status_code == 200 and hist_status == "partial":
+                    if actual_ok >= 1 and latest_ok_dt is not None:
+                        hist_outcome = "degraded"
+                        d_hist.append(
+                            f"AQX_P_13 逐時歷史含 {actual_missing} 筆官方缺值與 {actual_invalid} 筆無效值"
+                            f"（保留 null 不補 0；最新觀測延遲 {lag_hours}h，屬每日批次更新特性）"
+                        )
+                        official_sources_verified["AQX_P_13"].update(
+                            {
+                                "verified": True,
+                                "outcome": "degraded",
+                                "reason": "verified_live_history_partial_with_official_gaps",
+                            }
+                        )
+                    else:
+                        hist_outcome = "failed"
+                        d_hist.append("status=partial 但未包含任何具合法時間戳之有效觀測值")
+                        official_sources_verified["AQX_P_13"].update(
+                            {"verified": False, "outcome": "failed", "reason": "status_partial_without_valid_observations"}
+                        )
                 elif r_hist.status_code == 503 and hist_status == "unavailable":
                     hist_outcome = "degraded"
                     d_hist.append(f"AQX_P_13 上游暫時不可用或範圍不支援（HTTP 503, reason={b_hist.get('reason')!r}）")
+                    official_sources_verified["AQX_P_13"].update(
+                        {"verified": False, "outcome": "degraded", "reason": "upstream_503_unavailable"}
+                    )
                 else:
                     hist_outcome = "failed"
                     d_hist.append(f"非預期歷史回應：HTTP {r_hist.status_code} / status={hist_status!r}")
+                    official_sources_verified["AQX_P_13"].update(
+                        {"verified": False, "outcome": "failed", "reason": "unexpected_history_response"}
+                    )
 
+                verified_hist_source = "AQX_P_13" if has_p13_source else (hist_src_ids[0] if hist_src_ids else None)
                 cases.append(
                     LiveCaseResult(
                         case_id="LIVE_HISTORY_STATION",
@@ -774,19 +1049,21 @@ def run_w6b_live_moenv_smoke(
                         elapsed_ms=r_hist.elapsed_ms,
                         data_mode=mode,
                         is_synthetic=is_syn,
-                        source_id="AQX_P_13",
+                        source_id=verified_hist_source,
                         freshness_or_lag=f"daily_batch_lag_h={lag_hours}" if lag_hours is not None else "no_observations",
                         trace_id=trace_id,
                         cache_control=cache_ctrl,
                         excerpt={
                             "status": hist_status,
                             "reason": b_hist.get("reason"),
+                            "station_id": resp_station_id or None,
                             "slots": qual.get("slots"),
-                            "ok": ok_cnt,
-                            "missing": missing_cnt,
+                            "ok": actual_ok,
+                            "missing": actual_missing,
+                            "invalid": actual_invalid,
                             "latest_observed_at_utc": latest_dt.isoformat() if latest_dt else None,
                             "lag_hours_from_run": lag_hours,
-                            "accessible_range": b_hist.get("accessible_range"),
+                            "accessible_range": acc_range,
                         },
                         diagnostics=d_hist,
                     )
@@ -904,16 +1181,27 @@ def run_w6b_live_moenv_smoke(
     blocked_n = sum(1 for c in cases if c.outcome == "blocked")
     not_run_n = sum(1 for c in cases if c.outcome == "not_run")
 
-    if blocked_n > 0:
-        overall = "blocked"
-    elif failed_n > 0:
+    # 安全性與契約錯誤（failed）優先於阻擋（blocked），避免同時出現時遮蔽嚴重失敗
+    if failed_n > 0:
         overall = "failed"
+    elif blocked_n > 0:
+        overall = "blocked"
     elif degraded_n > 0:
         overall = "degraded"
     elif passed_n == len(cases):
         overall = "passed"
     else:
         overall = "not_run"
+
+    all_official_sources_verified = all(
+        bool(official_sources_verified[ds]["verified"]) for ds in REQUIRED_OFFICIAL_SOURCES
+    )
+    live_upstream_data_verified = (
+        moenv_key_configured
+        and all_official_sources_verified
+        and failed_n == 0
+        and blocked_n == 0
+    )
 
     return {
         "schema_version": "w6b.live_moenv_smoke.v1",
@@ -925,7 +1213,8 @@ def run_w6b_live_moenv_smoke(
         "deployment_id": deployment_id or None,
         "data_mode_tested": "live (MOENV AQX_P_07/432/13 + no-model W3 forecast/activity guard)",
         "moenv_key_configured": moenv_key_configured,
-        "live_upstream_data_verified": upstream_verified_count > 0 and failed_n == 0 and blocked_n == 0,
+        "official_sources_verified": official_sources_verified,
+        "live_upstream_data_verified": live_upstream_data_verified,
         "overall_outcome": overall,
         "summary": {
             "total": len(cases),
@@ -941,6 +1230,7 @@ def run_w6b_live_moenv_smoke(
 
 def render_markdown_report(report: Mapping[str, Any]) -> str:
     s = report["summary"]
+    sources_map = report.get("official_sources_verified") or {}
     lines = [
         "# W6b Production Live MOENV Smoke Report",
         "",
@@ -951,12 +1241,44 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         f"- **Commit SHA**: `{report.get('commit_sha') or 'unspecified'}`",
         f"- **Deployment ID**: `{report.get('deployment_id') or 'unspecified'}`",
         f"- **MOENV Key Configured (`moenv_ready`)**: `{report['moenv_key_configured']}`（僅表示後端已設定金鑰，不等同官方資料已驗證成功）",
-        f"- **Live Upstream Data Verified**: `{report['live_upstream_data_verified']}`",
+        f"- **Live Upstream Data Verified (All 3 Official Sources)**: `{report['live_upstream_data_verified']}`（僅在 `AQX_P_07`、`AQX_P_432`、`AQX_P_13` 三者皆具實質驗證證據且零 `failed`/`blocked` 時為 `true`）",
         f"- **Overall Outcome**: **`{report['overall_outcome']}`**（{s['passed']} passed, {s['degraded']} degraded, {s['failed']} failed, {s['blocked']} blocked, {s['not_run']} not_run / {s['total']} total）",
-        "",
-        "| Case ID | Method & Path | HTTP | Outcome | Source | Freshness / Lag | `is_synthetic` | Trace ID | Excerpt / Diagnostics |",
-        "|---|---|---:|---|---|---|---|---|---|",
     ]
+    if s.get("failed", 0) > 0 and s.get("blocked", 0) > 0:
+        lines.append(
+            "- **Priority Notice**: 本次同時出現 `failed` 與 `blocked`，依安全優先原則以 **`failed`（exit 1）** 呈現，避免契約或安全錯誤遭阻擋狀態遮蔽。"
+        )
+    if report["overall_outcome"] == "degraded":
+        lines.append(
+            "- **Degraded Notice**: 整體結果為 **`degraded`（exit 3）**，不可描述為所有 Live 驗收項目全數通過；請逐項核對各官方資料集狀態與缺值／過期細節。"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Official Sources Verification (`AQX_P_07` / `AQX_P_432` / `AQX_P_13`)",
+            "",
+            "| Official Source | Dataset | Case ID | Verified | Outcome | Reason |",
+            "|---|---|---|---|---|---|",
+        ]
+    )
+    for ds in REQUIRED_OFFICIAL_SOURCES:
+        entry = sources_map.get(ds) if isinstance(sources_map, Mapping) else None
+        if isinstance(entry, Mapping):
+            lines.append(
+                f"| `{ds}` | {entry.get('dataset_name', '-')} | `{entry.get('case_id', '-')}` | "
+                f"`{entry.get('verified', False)}` | **`{entry.get('outcome', 'not_run')}`** | `{entry.get('reason', '-')}` |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## Endpoint Case Results",
+            "",
+            "| Case ID | Method & Path | HTTP | Outcome | Source | Freshness / Lag | `is_synthetic` | Trace ID | Excerpt / Diagnostics |",
+            "|---|---|---:|---|---|---|---|---|---|",
+        ]
+    )
     for c in report["cases"]:
         http_s = str(c["actual_http"]) if c["actual_http"] is not None else "-"
         detail = "; ".join(c["diagnostics"]) if c["diagnostics"] else json.dumps(c["excerpt"], ensure_ascii=False)

@@ -699,8 +699,13 @@ class AirGuardAPIService:
                     "max_observed_at_utc": max(obs_times),
                 }
         ok_cnt = sum(1 for r in obs if r.get("quality_flag") == "ok" and r.get("value_ug_m3") is not None)
-        missing_cnt = sum(1 for r in obs if r.get("quality_flag") == "missing" or r.get("value_ug_m3") is None)
         invalid_cnt = sum(1 for r in obs if r.get("quality_flag") == "invalid")
+        missing_cnt = sum(
+            1
+            for r in obs
+            if r.get("quality_flag") == "missing"
+            or (r.get("quality_flag") != "invalid" and r.get("value_ug_m3") is None)
+        )
         slots = len(obs)
         qual = {
             "slots": slots,
