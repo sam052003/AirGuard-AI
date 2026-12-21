@@ -1,0 +1,90 @@
+# ==============================================================================
+# AirGuard AI W6c2b2a｜每小時 AQX_P_432 收集工作流程「停用模板」（NOT ACTIVE）
+# ==============================================================================
+# 嚴格聲明：
+# - 本檔案刻意存放於 docs/templates/（非 .github/workflows/），不會被 GitHub Actions 自動載入。
+# - 僅供專案負責人於 W6c2b2b 完成全部 7 項簽核並核准外部 PostgreSQL 與排程後，
+#   再視需要複製至 .github/workflows/ 並解除 schedule 註解啟用。
+# - 預設僅支援手動 workflow_dispatch，並強制帶入有界留存參數：
+#   --prune-retention-hours 168 --prune-audit-retention-days 30
+# ==============================================================================
+
+name: W6c2b2 Hourly AQX_P_432 Collector (Template - Disabled by Default)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run_note:
+        description: "人工執行備註（正式排程未經負責人核准前保持停用）"
+        required: false
+        default: "manual_verification"
+  # --- 經負責人於 W6c2b2b 書面核准前，禁止解除以下 schedule 註解 ---
+  # schedule:
+  #   # 每小時 :20 UTC 觸發（約 720 次/月；環境部通常 :05-:15 發布，含 15m jitter 仍在 <=2.0h 新鮮度內）
+  #   - cron: "20 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airguard-w6c2b2-hourly-collector
+  cancel-in-progress: false
+
+jobs:
+  collect-hourly-pm25:
+    name: collect-hourly-pm25 (single-shot)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Lite + Postgres constraints (no ML or CUDA needed for collector)
+        run: python -m pip install -c requirements.lock.txt -e ".[postgres]"
+
+      - name: Collect official AQX_P_432 hourly PM2.5 for Taichung 6 stations with bounded retention
+        env:
+          MOENV_API_KEY: ${{ secrets.MOENV_API_KEY }}
+          # 必須使用最小權限 airguard_collector 角色（無 DDL 權限、強制 sslmode=require）
+          AIRGUARD_COLLECTOR_DATABASE_URL: ${{ secrets.AIRGUARD_COLLECTOR_DATABASE_URL }}
+          AIRGUARD_POSTGRES_AUTO_MIGRATE: "false"
+        run: |
+          mkdir -p collector-artifacts
+          python scripts/w6c2b_hourly_collector.py \
+            --mode collect-once \
+            --live \
+            --postgres-dsn-env AIRGUARD_COLLECTOR_DATABASE_URL \
+            --stations 28,29,30,31,32,88 \
+            --max-snapshot-age-hours 2.0 \
+            --prune-retention-hours 168 \
+            --prune-audit-retention-days 30 \
+            --json-out collector-artifacts/hourly-collector-summary.json
+
+      - name: Verify per-station freshness SLI (24h >= 6 valid & lag <= 2.0h)
+        run: |
+          python -c "
+          import json, sys
+          data = json.loads(open('collector-artifacts/hourly-collector-summary.json', encoding='utf-8').read())
+          print('accepted_for_upsert=', data['accepted_for_upsert'], 'rejected=', data['rejected_pre_store_count'])
+          print('stations_ml_eligible_count=', data['stations_ml_eligible_count'], '/ 6')
+          for sid, sli in data['per_station_freshness_sli'].items():
+              print(f'  station={sid} valid24h={sli[\"valid_count\"]} lag_h={sli[\"freshness_lag_hours\"]} eligible={sli[\"eligible_for_w3_ml\"]}')
+          if data['accepted_for_upsert'] == 0:
+              print('ALERT: 0 official records accepted in this cycle; API /forecast will safely degrade to 503 if lag > 2h.', file=sys.stderr)
+              sys.exit(1)
+          "
+
+      - name: Upload sanitized collector summary (no secrets)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: w6c2b2-hourly-collector-summary
+          path: collector-artifacts/hourly-collector-summary.json
+          retention-days: 7

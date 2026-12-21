@@ -68,12 +68,15 @@ jobs:
           /tmp/airguard-ml-cpu-venv/bin/python scripts/w6c2_cpu_ml_probe.py \
             --require-no-nvidia-on-linux \
             --json-out probe-artifacts/w6c2-linux-py312-cpu-ml-probe.json
-      - name: Install optional [postgres] extra and run W6c2b1 preview bundle capacity & Lite boot check
+      - name: Install optional [postgres] extra and run W6c2b1/W6c2b2a preview bundle & Canary build manifest check
         run: |
           /tmp/airguard-ml-cpu-venv/bin/python -m pip install -c requirements.lock.txt --no-cache-dir -e ".[ml-cpu,postgres]"
           /tmp/airguard-ml-cpu-venv/bin/python scripts/w6c2b_preview_ml_bundle_check.py \
             --require-no-nvidia-on-linux \
             --json-out probe-artifacts/w6c2b-linux-py312-preview-ml-bundle-check.json
+          /tmp/airguard-ml-cpu-venv/bin/python scripts/w6c2b2a_canary_build_manifest.py \
+            --require-no-nvidia-on-linux \
+            --json-out probe-artifacts/w6c2b2a-linux-py312-canary-build-manifest.json
       - name: Upload Linux Python 3.12 CPU-only ML probe artifact
         if: always()
         uses: actions/upload-artifact@v4

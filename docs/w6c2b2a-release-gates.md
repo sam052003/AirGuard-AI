@@ -1,0 +1,139 @@
+# AirGuard AI｜W6c2b2a 真實 W3 模型相容性解阻與隔離 ML Canary Release Gates
+
+**對應 Issue**：`#36`（W6c2b2a｜真實 W3 模型 Linux Python 3.12 Parity 解阻與隔離 ML Canary Release Gate）  
+**最後更新**：2026-12-22  
+**目前階段**：**W6c2b2a 技術預檢與授權就緒 Gate（本機唯讀探測、一鍵脫敏 Parity 包裝、Canary Dry-Run Build Manifest、PostgreSQL 三角色最小權限 CI 實測與停用收集器模板均已完成；真實 18 檔 Linux ABI 因本機無 Docker／WSL2 維持 `blocked`；實際 Vercel ML Function 體積維持 `not_run`；`ml_live_verified=not_run`；W3 Test 持續密封）**
+
+> **嚴格授權與誠實邊界**：
+> - 本階段**未執行**任何需管理員權限之 OS 變更（未執行 `wsl --install`、未安裝 Docker／Podman）、**未上傳**任何 `.joblib`／原始資料／金鑰至 GitHub 或雲端、**未建立**任何雲端資料庫或付費服務、**未修改**任何 Vercel Production／Preview 設定或 Secrets、**未啟用**任何 Cron／Schedule、**未重訓**模型且**未解封** W3 Test。
+> - **離線合成與契約測試 PASS 絕不代表真實 W3 Linux ABI 通過，隔離 venv 302.95 MiB 亦絕不代表 Vercel 實際 500 MB 部署體積已通過**。正式上線須於另立之 **W6c2b2b** 階段取得專案負責人逐項書面授權後執行。
+
+---
+
+## 1. W6c2b2b 正式上線前七項 Owner Approval Gate 總表
+
+| Gate 編號 | Gate 名稱 | 目前狀態 | 證據來源與實測摘要 | 風險與解阻條件 |
+|---|---|---|---|---|
+| **Gate 1** | **真實 W3 18 檔 Linux x86_64 Python 3.12 ABI Parity** | **`blocked`** | 本機唯讀偵測（`scripts/w6c2b2a_real_w3_local_parity.py --probe-only`）：`docker=None`、`podman=None`、`wsl --list --verbose` 回傳「未安裝 Windows 子系統 Linux 版」（exit 1）；本機 Git-ignored `models/w3_taichung6/` 54/54 與精選 18 檔（SHA `15fd40702bb1ef62b6d68026b8bcd314ad0abd9db8b759c37f4fcfd8c913e9fa`、`w3-v1-f25afb32-ffca6a0b`）存在且完整 | 本機 Python `3.14.3` 序列化之 `.joblib` 與目標 Linux `3.12` 存在次版本 ABI 風險；須由負責人自行啟用 WSL2／Docker 後執行 §2.2 指令驗證 `abs_tol/rel_tol <= 1e-4` |
+| **Gate 2** | **私有模型資產交付方案與 Owner SHA 鎖定** | **`not_run`（待授權）** | 程式強制信任根 `resolve_trusted_forecast_service()`（64 位 `AIRGUARD_MODEL_MANIFEST_SHA256`＋`AIRGUARD_MODEL_VERSION`）已通過自動化測試；尚未選定並上傳私有 Artifact Store（Private GitHub Release Asset 或 Private Vercel Blob） | 嚴禁公開 URL 或提交進 Git；須負責人核准私有存放位置、唯讀存取權杖與 SHA 鎖定值 |
+| **Gate 3** | **隔離 ML Canary 實際 Function 打包體積、冷啟動與 RAM** | **`not_run`** | 隔離 Linux Py3.12 CI（`scripts/w6c2b2a_canary_build_manifest.py`）：`[ml-cpu,postgres]` ＋ 程式碼 ＝ **`302.95 MiB`**（`nvidia-* = 0.00 MiB`）、合併真實 18 檔估算解壓 **`343.95 MiB`（`360.66 MB`）**；Lite `pyproject.toml` 預設依賴受保護且 Lite 啟動隔離 PASS；`vercel_deployed_canary_evidence.status = "not_run"` | 302.95 MiB venv 與 360.66 MB 推估**不等於** Vercel 實際 500 MB bundle 實測；須負責人授權建立隔離 Preview Canary 實測並填入 `deployment_id` 與 Build Log 體積 |
+| **Gate 4** | **雲端 PostgreSQL 選型、最小權限角色、TLS 與連線池** | **`not_run`（CI 契約 `passed`）** | `docs/sql/w6c2b_postgres_least_privilege.sql` 與 GitHub Actions 暫時性 PostgreSQL 16 `[ml-cpu,postgres]` 5/5 實測通過：驗證 `airguard_migrator`（DDL）／`airguard_collector`（寫入＋`pg_advisory_xact_lock`＋清理，拒 DDL）／`airguard_api_reader`（純 SELECT，拒寫入／刪改／稽核表）三角色隔離、畸形 DSN fail-closed 503 與 SQLite 100% 一致；尚未建立雲端正式資料庫 | 須負責人核准建立免費層資料庫（建議 Neon Free）、依 SQL 草稿拆設三組角色、設定 `AIRGUARD_POSTGRES_AUTO_MIGRATE=false` 與強制 `sslmode=require`，並實測託管連線池對 transaction-scoped advisory lock 之相容性 |
+| **Gate 5** | **每小時 `AQX_P_432` 收集排程與有界 Retention** | **`not_run`（離線契約 `passed`）** | `docs/templates/w6c2b2-hourly-collector.workflow.yml.example`（停用模板，非 `.github/workflows/`）與 `scripts/w6c2b_hourly_collector.py` 已通過離線驗證：回應完成後採樣 `retrieved_at_utc`、僅收當小時 `observed_pm25_ug_m3`、`--prune-retention-hours 168 --prune-audit-retention-days 30`、零自動排程防呆 PASS | 未啟用排程前無連續 6–24h 逐時歷史；須負責人核准排程方式（建議 GitHub Actions Schedule ~720 次／月），並累計達標每站 24h `>=6` 筆且牆鐘延遲 `<=2.0h` |
+| **Gate 6** | **雲端 7-Case Live ML Smoke ＋ W6a／W6b 回歸** | **`not_run`** | 既有手動工作流 `w6c-live-ml-smoke.yml`（鎖定模型版本、測站 `canonical_series_sha256` 與有限非負離線 Validation MAE）、`w6b-live-moenv-smoke.yml`（`moenv_only`）與 `w6a-cloud-smoke.yml`（`synthetic_only`）已就緒 | 僅於隔離 Canary 與正式環境依序通過三套手動雲端 Smoke 後，始可將 `ml_live_verified` 更新為 `passed` |
+| **Gate 7** | **Production 切流與可實測 RTO 回滾演練（兼 W3 Test 密封）** | **`not_run`（Test `sealed_not_evaluated`）** | 回滾程序與實際 RTO 拆解見 §5（預估 **5–15 分鐘**，不假設 60 秒瞬間完成）；W3 Test 全程未觸碰、未解封 | 須負責人核准切流視窗與異常判定門檻，保留 W3 Test 密封至最終期末報告獨立評分 |
+
+---
+
+## 2. 真實 W3 18 模型本機 Linux Python 3.12 Parity 探測結果與解阻步驟（Task 1）
+
+### 2.1 本機環境唯讀探測結果（2026-12-22）
+
+於本機 Windows 11（Python `3.14.3`）執行唯讀偵測，結果如下（無修改系統設定、無提權）：
+- `docker`：**未安裝**（`binary_not_found`）
+- `podman`：**未安裝**（`binary_not_found`）
+- `wsl --list --verbose`（UTF-16LE）：回傳退出碼 `1`（「未安裝 Windows 子系統 Linux 版」，`no_wsl_distro_installed`）
+- 本機模型資產核對：`models/w3_taichung6/bundle_manifest.json` 存在且完整（原始 54 檔 SHA `c27baa8035daef0a770164596887211658200e2b498c1ff81d8f3dde696e5ced`、精選 18 檔 SHA `15fd40702bb1ef62b6d68026b8bcd314ad0abd9db8b759c37f4fcfd8c913e9fa`、`w3-v1-f25afb32-ffca6a0b`、`w3.features.v1` 42 維特徵、Frozen Split SHA `ffca6a0b446d7ea68298eef9f64c5fca0546f568ab92e47b5fdb368bb96c6b92`、`test_excluded=true`）。
+- **結論**：`real_w3_linux_py312_abi_parity` 誠實維持 **`blocked`**。
+
+### 2.2 供專案負責人自行執行的 WSL2／Docker 解阻指令
+
+本 PR 新增可重現且自動過濾絕對路徑與密鑰之一鍵包裝工具 [`scripts/w6c2b2a_real_w3_local_parity.py`](../scripts/w6c2b2a_real_w3_local_parity.py)、[`scripts/w6c2b2a_real_w3_local_parity.ps1`](../scripts/w6c2b2a_real_w3_local_parity.ps1) 與 [`scripts/w6c2b2a_real_w3_local_parity.sh`](../scripts/w6c2b2a_real_w3_local_parity.sh)：
+
+```powershell
+# 【步驟 0 — 須由負責人以系統管理員身分自行擇一安裝，代理程式絕不自動執行】
+# 選項 A（Microsoft 官方 WSL2）：wsl --install -d Ubuntu-24.04（安裝後重新開機並設定 Linux 帳號）
+# 選項 B（Docker Desktop）：安裝並啟動 Docker Desktop（Linux containers 模式）
+
+# 【步驟 1 — 執行本機一鍵 Parity 包裝（使用外部鎖定 SHA，唯讀掛載，絕不上傳 .joblib）】
+.\scripts\w6c2b2a_real_w3_local_parity.ps1
+
+# 或於已安裝之 WSL2 Ubuntu 內直接驗證（先確保步驟 1 已於本機產出 Git-ignored 精選 18 檔與基線 JSON）：
+# bash scripts/w6c2b2a_real_w3_local_parity.sh \
+#   models/w3_taichung6_selected18 \
+#   experiments/outputs/w6c2b2a_win_baseline_local_only.json \
+#   15fd40702bb1ef62b6d68026b8bcd314ad0abd9db8b759c37f4fcfd8c913e9fa \
+#   w3-v1-f25afb32-ffca6a0b
+```
+
+- 驗證規則：臺中 6 站（`28, 29, 30, 31, 32, 88`）× `1/3/6h` ＝ 18 組、`abs_tol <= 1e-4 μg/m³`、`rel_tol <= 1e-4`、Linux 端 `nvidia-* == 0.00 MiB`（`xgboost-cpu==3.2.0`）。
+- 失敗處理：若跨次版本（3.14 → 3.12）反序列化或數值誤差超限，**禁止直接視為等價或擅自重訓**；須記錄失敗證據後由負責人獨立核准以既有 Frozen Split Manifest（`ffca6a0b...`）與固定種子 `42` 在 Linux Python 3.12 重產並重新簽署 SHA256（嚴格維持 Test 密封）。
+
+---
+
+## 3. CPU-only ML Build Manifest 與隔離 Canary 託管比較（Task 2）
+
+### 3.1 Reproducible Build Manifest（預設 `dry_run_no_deploy`）
+
+[`scripts/w6c2b2a_canary_build_manifest.py`](../scripts/w6c2b2a_canary_build_manifest.py) 已整合進 GitHub Actions `cpu-ml-packaging-probe (linux-py3.12)`，於每次 CI 輸出不可偽造之三層證據：
+1. **`lite_production_protection`**：解析根目錄 `pyproject.toml`，強制確認預設 `[project].dependencies` 不含 `numpy`/`scipy`/`scikit-learn`/`joblib`/`xgboost`/`psycopg`/`nvidia-*`，避免合併後破壞既有 Lite Production。
+2. **`requirements_lock_audit`**：計算 `requirements.lock.txt` SHA256 並逐套件比對已安裝版本與鎖檔一致，同時記錄每個套件之 `RECORD` 雜湊前綴。
+3. **三組體積嚴格分離**：
+   - **`measured_isolated_venv`（Linux x86_64 Python 3.12 實測）**：`[ml-cpu,postgres]` ＋ `src/airguard + api/` ＝ **`302.95 MiB`**（`nvidia_cuda_mib = 0.00`）；合成 18 模型冷載 `~41–57 ms`、單站平均推論 `~13–15 ms`、Peak RSS `~156 MiB`；遮蔽 `xgboost` 與 `psycopg` 後 Lite 啟動檢查 HTTP 200 PASS。
+   - **`estimated_projection`（保守推估）**：加上已知真實 W3 精選 18 檔（磁碟 `12.73 MiB = 13.35 MB`／估算解壓 `41.00 MiB = 42.99 MB`）＝ **`315.68 MiB`（磁碟）／`343.95 MiB`（`360.66 MB` 解壓估算）**，距 Vercel Standard `500 MB` 上限規劃餘裕 **`139.34 MB`**。
+   - **`vercel_deployed_canary_evidence`（實際 Vercel 部署實測）**：維持 **`status = "not_run"`**、`is_vercel_deployed_bundle_measurement = false`、`deployment_id = null`、`build_log_uncompressed_mb = null`。
+
+### 3.2 三種 ML 推論託管架構比較（不預設啟用 Beta 或付費資源）
+
+| 評估維度 | 方案 A：既有架構隔離 Vercel Canary（Standard Python 500 MB） | 方案 B：Vercel Large Functions（5 GB Public Beta，須負責人另行核准） | 方案 C：獨立 Linux Python 3.12 推論容器（Cloud Run / Fly.io） |
+|---|---|---|---|
+| **容量上限** | **500 MB uncompressed**（2026-12 官方標準上限；`[ml-cpu,postgres]` 保守推估 `360.66 MB`，仍須實際建置驗證） | **5 GB**（屬 Public Beta，**不預設開啟**，須確認方案資格與 Beta SLA 風險） | **無 500 MB Serverless 限制**，可直接固定 Linux x86_64 Python 3.12 映像 |
+| **月費與超額風險** | **`$0 / 月`**（Hobby 免費額度內，受限於請求次數與 Fluid Compute 執行時數） | 依 Vercel 帳號方案與 Beta 計費條款，可能需 Pro 方案（`$20 / 月` 起） | 免費額度外按 vCPU-s／RAM／流量計費，**須綁定信用卡帳單** |
+| **冷啟動與記憶體** | Hobby 預設 2 GB RAM；須於隔離 Canary 實測由私有儲存載入 18 檔（Windows RSS `~356 MiB`）至 `/tmp` 唯讀快取之冷啟動延遲 | 同左，但大型映像冷啟動風險較高 | 可固定 1 GiB RAM 與預熱配置，冷啟動最可控 |
+| **金鑰與資料保護** | 同 Vercel 團隊 Secrets 管理，僅後端讀取；模型僅自私有 Asset 拉取並驗 SHA256 | 同左 | 須額外管理跨平台服務驗證 Token／mTLS 與第二套 Secrets |
+| **建議順序** | **首選 W6c2b2b Canary 實測方案**：無需綁卡或開 Beta；若實際打包超 500 MB 或冷啟動不達標，立即 fail-closed 退回方案 C | 僅在負責人明確同意 Beta 條款與費用時考慮 | **備援方案**：當方案 A 實測超過 500 MB 或冷啟動超標時啟用 |
+
+### 3.3 隔離 Canary 實測必收證據欄位（W6c2b2b 授權後方可執行）
+
+在獲得負責人獨立書面授權（新 Issue／PR）前，禁止建立新 Vercel 專案或修改既有 `air-guard-ai-pm7m` 設定。核准後建立隔離 Canary Preview 時，必須回收並記錄以下欄位，任一超標即 fail-closed：
+- `canary_project_name` 與 `deployment_id`（不得覆蓋既有 `air-guard-ai-pm7m` Production）
+- `build_log_uncompressed_mb`（必須 `< 500.0 MB`，且 Build Logs 確認無 `nvidia-nccl-cu12`）
+- `measured_cold_start_ms`（目標 `< 10,000 ms`）、`measured_peak_rss_mib`（目標 `< 1,500 MiB`）、`measured_timeout_margin_sec`（對照 `maxDuration=30s` 留足餘裕）
+- `health.readiness` 驗證：`manifest_pinned=true`、`model_trust_status="verified_pinned"`、`hourly_store_backend="postgres"`，且零路徑／零密鑰洩漏。
+
+---
+
+## 4. 雲端 PostgreSQL 最小權限與停用收集排程模板（Task 3）
+
+### 4.1 最小權限角色分離（已於 CI 真實 PostgreSQL 16 實測 5/5）
+
+SQL 授權草稿位於 [`docs/sql/w6c2b_postgres_least_privilege.sql`](../docs/sql/w6c2b_postgres_least_privilege.sql)，並已於 GitHub Actions `postgres-store-tests (linux-py3.12)`（目標 `[ml-cpu,postgres]` 環境，真實 PostgreSQL 16 容器）透過 `test_least_privilege_three_role_separation_on_real_postgres` 實測驗證：
+
+| 資料庫角色 | 執行時機與用途 | 允許權限 | 明確禁止與實測結果 |
+|---|---|---|---|
+| **`airguard_migrator`** | 僅受控部署／維護期手動執行 `ensure_schema()` | `USAGE, CREATE ON SCHEMA public`（建表／索引／寫入 `hourly_store_schema_migrations`） | 不掛載於線上 Vercel API 或每小時排程 |
+| **`airguard_collector`** | 每小時單次 `AQX_P_432` 收集器（`AIRGUARD_POSTGRES_AUTO_MIGRATE=false`） | `SELECT, INSERT, DELETE` on `hourly_pm25_observations` & `hourly_ingest_audit`；`SELECT` on migrations；`USAGE, SELECT` on sequences；`pg_advisory_xact_lock` | **實測拒絕 `CREATE TABLE` DDL**（觸發安全 `HourlyStoreUnavailableError` 且零密碼洩漏） |
+| **`airguard_api_reader`** | Vercel FastAPI 後端唯讀查詢（`AIRGUARD_POSTGRES_AUTO_MIGRATE=false`） | 僅 `SELECT` on `hourly_pm25_observations` & `hourly_store_schema_migrations` | **實測拒絕 `INSERT`、`DELETE`、讀取 `hourly_ingest_audit` 與任何 DDL**（零密碼洩漏） |
+
+- **連線與留存政策**：
+  - 非本機一律強制 `sslmode=require`、`connect_timeout=5s`、`statement_timeout=5000ms`、有界重試（預設 2 次）。
+  - 雙表有界留存（防止無界成長）：`--prune-retention-hours 168`（觀測下限 168h）＋ `--prune-audit-retention-days 30`（稽核下限 7 天，建議 30 天），穩態體積 `< 10 MB`（對照 Neon Free 1 GB／100 CU-hrs/mo，`$0/月`）。
+  - **連線池相容檢核（W6c2b2b 上線前必測）**：`upsert_observations()` 全程在單一 `with conn.transaction():` 內取得並於提交時自動釋放 `pg_advisory_xact_lock`，相容 Transaction Pooling，但 W6c2b2b 接上真實 Neon／Supabase 後仍須以兩筆並行異值測試驗證實際 Pooler 行為（或由 Collector 使用 Direct TLS 連線、API Reader 使用 Pooled TLS 連線）。
+
+### 4.2 停用收集排程模板（未啟用）
+
+模板位於 [`docs/templates/w6c2b2-hourly-collector.workflow.yml.example`](../docs/templates/w6c2b2-hourly-collector.workflow.yml.example)（刻意不放入 `.github/workflows/`，自動化測試確保倉庫內零啟用中 `schedule:` 與零 `vercel.json` `crons`/`schedules`）：
+- 每小時 `:20 UTC` 執行單次 `collect-once --live`（約 `720 次／月`），在環境部 `:05–:15` 發布＋15 分鐘排程抖動下，牆鐘延遲為 `0.58h–1.58h <= 2.0h`。
+- 內建每站 SLI 檢查（`valid_count >= 6`、`freshness_lag_hours <= 2.0h`）；若該輪接收 0 筆即觸發工作流失敗告警，而線上 API `/forecast` 在延遲超過 `2.0h` 時自動 fail-closed 回傳 `HTTP 503 stale_observations`。
+
+---
+
+## 5. W6c2b2b 階段性上線程序與真實 RTO 回滾計畫
+
+### 5.1 嚴格順序（不得跳步）
+
+1. **階段 1 — 負責人完成 Gate 1–2 授權**：本機通過真實 18 檔 Linux Python 3.12 Parity（`abs_tol/rel_tol <= 1e-4`），並核准私有模型資產位置與 SHA256 鎖定值。
+2. **階段 2 — 隔離 ML Canary 實測（Gate 3）**：在獨立 Canary Preview 部署 `[ml-cpu,postgres]` ＋ 私有 18 檔，實測並記錄未壓縮 Function 體積 `< 500 MB`、冷啟動與 Peak RSS；既有 Lite Production 零改動。
+3. **階段 3 — 導入最小權限雲端 PostgreSQL 與歷史累積（Gate 4–5）**：由 `airguard_migrator` 建表、套用最小權限角色、啟用每小時 `airguard_collector`（含 `168h`／`30d` 清理），累計 `>= 6–24 小時` 確認臺中 6 站 `eligible_for_w3_ml=true`。
+4. **階段 4 — 人工執行三套雲端 Smoke（Gate 6）**：對隔離 Canary 手動執行 `w6c-live-ml-smoke.yml`（7-case 鎖定模型版號、測站 `canonical_series_sha256` 與有限非負 Validation MAE），再執行 `w6b-live-moenv-smoke.yml`（`moenv_only`）與 `w6a-cloud-smoke.yml`（`synthetic_only`）確認零回歸。
+5. **階段 5 — 負責人書面核准 Production 切流（Gate 7）**：確認全部證據與異常監控就緒後，始核准切換既有 Production 並更新 `ml_live_verified=passed`。
+
+### 5.2 誠實回滾步驟與實際 RTO 估算（預估 5–15 分鐘，不假設 60 秒完成）
+
+若 W6c2b2b 上線後出現模型異常、Function OOM／超時、資料庫連線異常或配額風險，依序執行：
+
+| 回滾步驟 | 具體操作 | 預估耗時（RTO 拆解） |
+|---|---|---:|
+| **1. 停用每小時收集排程** | 於 GitHub Actions 停用（Disable）Collector workflow，停止對雲端資料庫寫入 | 1–2 分鐘 |
+| **2. 切斷模型與 DB 變數並回復 Lite Deployment** | 於 `air-guard-ai-pm7m` 移除 `AIRGUARD_MODEL_BUNDLE_DIR`、`AIRGUARD_MODEL_MANIFEST_SHA256`、`AIRGUARD_DATABASE_URL`，並對已驗證之 W6b2 Lite Deployment 執行 Vercel Instant Rollback（或觸發 Lite Redeploy） | 2–5 分鐘（含環境變數生效／邊緣快取收斂） |
+| **3. 執行回滾後雲端 Smoke 確認** | 手動觸發 `w6a-cloud-smoke.yml`（`synthetic_only` 10/10）與 `w6b-live-moenv-smoke.yml`（`moenv_only` 6/6），確認 Synthetic Demo 與 Live MOENV 恢復正常且 Live `/forecast` 誠實回傳 `HTTP 503` | 3–6 分鐘 |
+| **4. 總計實際端到端 RTO** | 視人員響應、Vercel 部署佇列與 GitHub Actions Runner 排隊時間而定 | **約 6–15 分鐘（不含告警發現時間）** |

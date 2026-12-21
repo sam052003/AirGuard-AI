@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import math
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -421,6 +422,7 @@ def make_store_from_cli_args(
     sqlite_path: str | None = None,
     postgres_dsn: str | None = None,
     allow_insecure_local_postgres: bool = False,
+    auto_migrate: bool | None = None,
 ) -> HourlyObservationStore:
     """依 CLI 參數建立離線 SQLite 或 PostgreSQL 儲存實例（兩者互斥）。"""
     from .hourly_store import SQLiteHourlyObservationStore
@@ -431,10 +433,16 @@ def make_store_from_cli_args(
     if sqlite_path:
         return SQLiteHourlyObservationStore(sqlite_path)
     assert postgres_dsn is not None
+    if auto_migrate is None:
+        raw_am = str(os.environ.get("AIRGUARD_POSTGRES_AUTO_MIGRATE") or "").strip().lower()
+        eff_auto_migrate = raw_am not in {"0", "false", "no"}
+    else:
+        eff_auto_migrate = bool(auto_migrate)
     return PostgresHourlyObservationStore(
         postgres_dsn,
         allow_insecure_local=allow_insecure_local_postgres,
         lazy_init=False,
+        auto_migrate=eff_auto_migrate,
     )
 
 
