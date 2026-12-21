@@ -12,6 +12,8 @@ py -m pip install -c requirements.lock.txt -e ".[ml]"
 ```bash
 # Linux / GitHub Actions CI（完整 W1-W6 含 ML 測試）
 python -m pip install -c requirements.lock.txt -e ".[ml]"
+# Linux CPU-only ML 執行期（使用官方 xgboost-cpu==3.2.0 輪子，移除 Linux nvidia-nccl-cu12）
+python -m pip install -c requirements.lock.txt -e ".[ml-cpu]"
 # 僅安裝輕量 API / MOENV 核心（Vercel Serverless Lite 建置）
 python -m pip install -c requirements.lock.txt -e .
 ```
@@ -25,7 +27,8 @@ python -m pip install -c requirements.lock.txt -e .
 | `scipy` | 直接依賴 | `>=1.15.0,<2.0.0` | `1.15.3`（`<3.11`）／`1.17.1`（`>=3.11`） | BSD-3-Clause | `scikit-learn` 與 `xgboost` 底層稀疏矩陣／線性代數依賴 |
 | `scikit-learn` | 直接依賴 | `>=1.7.0,<2.0.0` | `1.7.2` | BSD-3-Clause | `Pipeline`、`SimpleImputer`、`StandardScaler`、`Ridge`、`RandomForestRegressor` |
 | `joblib` | 直接依賴 | `>=1.5.0,<2.0.0` | `1.5.3` | BSD-3-Clause | 模型封包序列化（限內部受信任產物並強制 SHA256 核對）與樹模型平行執行 |
-| `xgboost` | 直接依賴 | `>=3.1.0,<4.0.0` | `3.2.0` | Apache-2.0 | `XGBRegressor`（`tree_method="hist"`）；支援 Python 3.10–3.14 |
+| `xgboost` | 選配依賴（`[ml]`） | `>=3.1.0,<4.0.0` | `3.2.0` | Apache-2.0 | `XGBRegressor`（`tree_method="hist"`）；支援 Python 3.10–3.14 |
+| `xgboost-cpu` | 選配依賴（`[ml-cpu]` Linux） | `>=3.1.0,<4.0.0; platform_system == 'Linux'` | `3.2.0; platform_system == "Linux"` | Apache-2.0 | Linux CPU-only 官方輪子（`5.34 MB`），提供相同 `xgboost` 命名空間且不依賴 `nvidia-nccl-cu12` |
 | `fastapi` | 直接依賴（W5） | `>=0.115.0,<1.0.0` | `0.142.2` | MIT | W5 REST API 路由、OpenAPI 規格、CORS 與依賴注入 |
 | `uvicorn` | 直接依賴（W5） | `>=0.32.0,<1.0.0` | `0.54.0` | BSD-3-Clause | W5 ASGI 伺服器（`py -m airguard.api`） |
 | `httpx` | 直接依賴（W5） | `>=0.27.0,<1.0.0` | `0.28.1` | BSD-3-Clause | FastAPI `TestClient` 離線 API 整合測試支援 |

@@ -1,8 +1,10 @@
 """W5｜AirGuard FastAPI 核心服務層（重用 W1–W4 既有資料、模型、規則與 Agent，絕不自寫第二套衝突規則）。"""
 from __future__ import annotations
 
+import json
 import math
 import os
+import re
 import threading
 import uuid
 from datetime import datetime, timedelta
@@ -46,6 +48,7 @@ if TYPE_CHECKING:
 API_CONTRACT_VERSION = "0.3"
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[3]
 MAX_LIVE_AS_OF_SKEW_SECONDS = 300.0  # live 模式僅允許 ±5 分鐘內時鐘誤差，防止以舊時間冒充即時
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def app_status_to_http_code(app_status: str) -> int:
@@ -98,6 +101,10 @@ class AirGuardAPIService:
         default_mode: DataMode | None = None,
         live_provider: DataToolProvider | None = None,
         model_bundle_dir: Path | str | None = None,
+        expected_manifest_sha256: str | None = None,
+        expected_model_version: str | None = None,
+        allow_synthetic_model_bundle: bool = False,
+        hourly_store: Any = None,
         env_file: Path | str | None = None,
         tool_executor: BoundedTimeoutExecutor | None = None,
         planner_executor: BoundedTimeoutExecutor | None = None,
@@ -121,6 +128,14 @@ class AirGuardAPIService:
         self._bundle_lock = threading.Lock()
         self._bundle_checked = False
         self._ml_runtime_missing = False
+        self._model_bundle_present = False
+        self._manifest_pinned = False
+        self._model_is_synthetic_test = False
+        self._model_rejection_reason: str | None = None
+        self._expected_manifest_sha256 = expected_manifest_sha256
+        self._expected_model_version = expected_model_version
+        self._allow_synthetic_model_bundle = bool(allow_synthetic_model_bundle)
+        self._hourly_store = hourly_store
         self._forecast_service: PM25ForecastService | None = None
         self._model_bundle_dir = self._discover_model_bundle(model_bundle_dir)
         self._live_provider_override = live_provider
@@ -162,28 +177,109 @@ class AirGuardAPIService:
         return bool(key) and flag in {"1", "true", "yes"}
 
     def _get_trusted_forecast_service(self) -> PM25ForecastService | None:
+        """載入可信任之 W3 模型封包（W6c2a 強制信任根：Live 非合成封包必須核對外部鎖定之 AIRGUARD_MODEL_MANIFEST_SHA256）。
+
+        安全原則：
+        - 嚴禁讓未鎖定之 `bundle_manifest.json` 自述自身可信；缺少 SHA、SHA 格式錯誤、SHA 不符、竄改模型檔、
+          特徵規格不符或版本不符一律 fail-closed，絕不回傳預測，亦不洩露本機絕對路徑或環境變數值。
+        - 合成測試封包於 Live 模式預設拒絕，僅允許離線測試明確傳入 `allow_synthetic_model_bundle=True`。
+        """
         if self._bundle_checked:
             return self._forecast_service
         with self._bundle_lock:
             if self._bundle_checked:
                 return self._forecast_service
-            if self._model_bundle_dir is not None:
-                try:
-                    from ..ml import ModelCompatibilityError, PM25ForecastService
-                except ImportError:
-                    self._ml_runtime_missing = True
-                    self._forecast_service = None
-                else:
-                    try:
-                        pinned_sha = os.environ.get("AIRGUARD_MODEL_MANIFEST_SHA256", "").strip() or None
-                        load_mode = os.environ.get("AIRGUARD_MODEL_LOAD_MODE", "").strip().lower()
-                        self._forecast_service = PM25ForecastService.load(
-                            self._model_bundle_dir,
-                            selected_only=(load_mode == "selected_only"),
-                            expected_manifest_sha256=pinned_sha,
-                        )
-                    except (ModelCompatibilityError, OSError, ValueError):
-                        self._forecast_service = None
+
+            self._forecast_service = None
+            self._ml_runtime_missing = False
+            self._model_bundle_present = False
+            self._manifest_pinned = False
+            self._model_is_synthetic_test = False
+            self._model_rejection_reason = None
+
+            if self._model_bundle_dir is None:
+                self._model_rejection_reason = "model_bundle_missing"
+                self._bundle_checked = True
+                return None
+
+            manifest_path = self._model_bundle_dir / "bundle_manifest.json"
+            if not manifest_path.is_file():
+                self._model_rejection_reason = "model_bundle_missing"
+                self._bundle_checked = True
+                return None
+
+            self._model_bundle_present = True
+            try:
+                from ..ml import ModelCompatibilityError, PM25ForecastService
+            except ImportError:
+                self._ml_runtime_missing = True
+                self._model_rejection_reason = "ml_runtime_not_installed"
+                self._bundle_checked = True
+                return None
+
+            try:
+                raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                self._model_rejection_reason = "model_bundle_untrusted"
+                self._bundle_checked = True
+                return None
+            if not isinstance(raw_manifest, Mapping):
+                self._model_rejection_reason = "model_bundle_untrusted"
+                self._bundle_checked = True
+                return None
+
+            raw_origin = str(raw_manifest.get("data_origin") or "").strip().lower()
+            raw_mv = str(raw_manifest.get("model_version") or "").strip()
+            is_synth_bundle = (raw_origin in {"synthetic", "synthetic_fixture"}) or ("syntheti" in raw_mv.lower())
+
+            raw_pinned_sha = (
+                self._expected_manifest_sha256
+                if self._expected_manifest_sha256 is not None
+                else os.environ.get("AIRGUARD_MODEL_MANIFEST_SHA256", "")
+            )
+            pinned_sha = raw_pinned_sha.strip().lower() or None
+            if pinned_sha is not None and not SHA256_HEX_RE.fullmatch(pinned_sha):
+                self._model_rejection_reason = "model_manifest_sha256_invalid_format"
+                self._bundle_checked = True
+                return None
+
+            if is_synth_bundle:
+                if not self._allow_synthetic_model_bundle:
+                    self._model_rejection_reason = "model_bundle_untrusted"
+                    self._bundle_checked = True
+                    return None
+            else:
+                if pinned_sha is None:
+                    self._model_rejection_reason = "model_manifest_sha256_required"
+                    self._bundle_checked = True
+                    return None
+
+            expected_mv = (
+                self._expected_model_version
+                if self._expected_model_version is not None
+                else os.environ.get("AIRGUARD_MODEL_VERSION", "")
+            ).strip() or None
+
+            try:
+                load_mode = os.environ.get("AIRGUARD_MODEL_LOAD_MODE", "").strip().lower()
+                svc = PM25ForecastService.load(
+                    self._model_bundle_dir,
+                    selected_only=(load_mode == "selected_only"),
+                    expected_manifest_sha256=pinned_sha,
+                )
+                if expected_mv is not None and str(svc.manifest.get("model_version") or "").strip() != expected_mv:
+                    self._model_rejection_reason = "model_bundle_untrusted"
+                    self._bundle_checked = True
+                    return None
+                self._forecast_service = svc
+                self._manifest_pinned = pinned_sha is not None
+                self._model_is_synthetic_test = is_synth_bundle
+                self._model_rejection_reason = None
+            except (ModelCompatibilityError, OSError, ValueError):
+                self._forecast_service = None
+                self._manifest_pinned = False
+                self._model_rejection_reason = "model_bundle_untrusted"
+
             self._bundle_checked = True
             return self._forecast_service
 
@@ -215,7 +311,9 @@ class AirGuardAPIService:
             forecast_svc = self._get_trusted_forecast_service()
             self._live_provider_instance = LiveW1W3ToolProvider(
                 forecast_service=forecast_svc,
-                model_bundle_dir=self._model_bundle_dir if self._ml_runtime_missing else None,
+                model_bundle_dir=None,
+                model_unavailable_reason=self._model_rejection_reason,
+                hourly_store=self._hourly_store,
                 env_file=self._env_file,
             )
         return self._live_provider_instance, server_now, fc_origin, False
@@ -238,9 +336,28 @@ class AirGuardAPIService:
         resolved_mode = self._resolve_mode(mode)
         is_synthetic = resolved_mode == "synthetic_demo"
         moenv_ready = True if is_synthetic else (self._live_provider_override is not None or self._has_moenv_api_key())
-        model_ready = True if is_synthetic else (self._get_trusted_forecast_service() is not None)
+        trusted_svc = None if is_synthetic else self._get_trusted_forecast_service()
+        model_ready = True if is_synthetic else (trusted_svc is not None)
         llm_ready = self._is_live_llm_enabled()
         planner_mode = "llm_tool_calling" if llm_ready else "rule_only"
+
+        if is_synthetic:
+            model_bundle_present = True
+            manifest_pinned = False
+            model_trust_status = "synthetic_demo"
+            model_rejection_reason: str | None = None
+        else:
+            model_bundle_present = self._model_bundle_present
+            manifest_pinned = self._manifest_pinned
+            model_rejection_reason = self._model_rejection_reason
+            if trusted_svc is not None:
+                model_trust_status = "verified_synthetic_test" if self._model_is_synthetic_test else "verified_pinned"
+            elif self._ml_runtime_missing:
+                model_trust_status = "ml_runtime_not_installed"
+            elif not self._model_bundle_present:
+                model_trust_status = "missing"
+            else:
+                model_trust_status = "untrusted"
 
         notes: list[str] = []
         if is_synthetic:
@@ -251,6 +368,12 @@ class AirGuardAPIService:
             if not model_ready:
                 if self._ml_runtime_missing:
                     notes.append("目前執行環境未安裝 W3 ML 推論套件，正式模式預測端點將安全降級為 unavailable。")
+                elif self._model_rejection_reason == "model_manifest_sha256_required":
+                    notes.append("正式模式載入非合成模型封包必須設定負責人核准之 AIRGUARD_MODEL_MANIFEST_SHA256，未鎖定前已安全降級為 unavailable。")
+                elif self._model_rejection_reason == "model_manifest_sha256_invalid_format":
+                    notes.append("AIRGUARD_MODEL_MANIFEST_SHA256 格式不合法（須為 64 位十六進位），已安全降級為 unavailable。")
+                elif self._model_rejection_reason == "model_bundle_untrusted":
+                    notes.append("模型封包未通過 Manifest SHA256、檔案完整性或信任政策驗證，已安全降級為 unavailable。")
                 else:
                     notes.append("伺服器尚未載入可信任之 W3 本機模型封包，正式模式預測端點將安全降級為 unavailable。")
         if not llm_ready:
@@ -265,6 +388,13 @@ class AirGuardAPIService:
             "readiness": {
                 "moenv_ready": moenv_ready,
                 "model_bundle_ready": model_ready,
+                "model_bundle_present": model_bundle_present,
+                "manifest_pinned": manifest_pinned,
+                "model_trust_status": model_trust_status,
+                "model_rejection_reason": model_rejection_reason,
+                "linux_abi_verified": False,
+                "hourly_history_fresh_verified": False,
+                "ml_live_verified": False,
                 "llm_ready": llm_ready,
                 "planner_mode": planner_mode,
                 "rule_version": RULE_VERSION,

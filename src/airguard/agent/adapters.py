@@ -381,6 +381,8 @@ class LiveW1W3ToolProvider:
         client: MOENVClient | None = None,
         forecast_service: PM25ForecastService | None = None,
         model_bundle_dir: Path | str | None = None,
+        model_unavailable_reason: str | None = None,
+        hourly_store: Any = None,
         env_file: Path | str | None = None,
         timeout: float = DEFAULT_PROVIDER_TIMEOUT_SEC,
     ) -> None:
@@ -392,6 +394,8 @@ class LiveW1W3ToolProvider:
         self._timeout = float(timeout)
         self._forecast_service = forecast_service
         self._model_bundle_dir = Path(model_bundle_dir) if model_bundle_dir is not None else None
+        self._model_unavailable_reason = model_unavailable_reason
+        self._hourly_store = hourly_store
 
     @property
     def timeout(self) -> float:
@@ -477,6 +481,26 @@ class LiveW1W3ToolProvider:
         now_iso = datetime.now(UTC).isoformat()
         try:
             sid = validate_station_id(station_id)
+            if self._hourly_store is not None:
+                ref_dt = _require_aware_utc(as_of_utc, name="as_of_utc") if as_of_utc is not None else datetime.now(UTC)
+                origin_dt = ref_dt.replace(minute=0, second=0, microsecond=0)
+                fused = self._hourly_store.get_fused_history(
+                    station_id=sid,
+                    origin_at_utc=origin_dt,
+                    as_of_utc=ref_dt,
+                    hours=max(1, int(hours)),
+                )
+                rows = list(fused.get("observations") or [])
+                return {
+                    "status": "ok" if rows else "unavailable",
+                    "reason": None if rows else str(fused.get("reason") or "pm25_history_unavailable"),
+                    "observations": rows,
+                    "quality": fused.get("quality") or quality_summary(rows),
+                    "source_id": "AQX_P_13",
+                    "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
+                    "retrieved_at_utc": now_iso,
+                    "fusion_audit": fused.get("audit"),
+                }
             eff_timeout = self._resolve_effective_timeout(timeout_sec)
             client = self._get_client()
             payload = self._call_client_method(
@@ -526,6 +550,26 @@ class LiveW1W3ToolProvider:
         now_iso = datetime.now(UTC).isoformat()
         try:
             sid = validate_station_id(station_id)
+            if self._hourly_store is not None:
+                ref_dt = _require_aware_utc(as_of_utc, name="as_of_utc") if as_of_utc is not None else datetime.now(UTC)
+                origin_dt = ref_dt.replace(minute=0, second=0, microsecond=0)
+                fused = self._hourly_store.get_fused_history(
+                    station_id=sid,
+                    origin_at_utc=origin_dt,
+                    as_of_utc=ref_dt,
+                    hours=max(1, int(hours)),
+                )
+                rows = list(fused.get("observations") or [])
+                return {
+                    "status": "ok" if rows else "unavailable",
+                    "reason": None if rows else str(fused.get("reason") or "pm25_history_unavailable"),
+                    "observations": rows,
+                    "quality": fused.get("quality") or quality_summary(rows),
+                    "source_id": "AQX_P_13",
+                    "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
+                    "retrieved_at_utc": now_iso,
+                    "fusion_audit": fused.get("audit"),
+                }
             eff_timeout = self._resolve_effective_timeout(timeout_sec)
             client = self._get_client()
             fetched = self._call_client_method(
@@ -671,13 +715,21 @@ class LiveW1W3ToolProvider:
         try:
             svc = self._get_forecast_service()
             if svc is None:
+                reason_code = self._model_unavailable_reason or "model_bundle_not_configured"
+                lim_map = {
+                    "ml_runtime_not_installed": "目前執行環境未安裝 W3 ML 推論套件，預測功能已安全降級為不可用。",
+                    "model_manifest_sha256_required": "正式模式未設定負責人核准之 AIRGUARD_MODEL_MANIFEST_SHA256，已拒絕載入未鎖定模型封包。",
+                    "model_manifest_sha256_invalid_format": "AIRGUARD_MODEL_MANIFEST_SHA256 格式不合法（須為 64 位十六進位），已拒絕載入模型封包。",
+                    "model_bundle_untrusted": "模型封包未通過 Manifest SHA256、檔案完整性或信任邊界驗證，已拒絕輸出預測。",
+                    "model_bundle_missing": "伺服器尚未載入可信任之 W3 本機模型封包。",
+                }
                 return {
                     "status": "unavailable",
-                    "reason": "model_bundle_not_configured",
+                    "reason": reason_code,
                     "station_id": str(station_id),
                     "origin_at_utc": _require_aware_utc(origin_at_utc, name="origin_at_utc").isoformat(),
                     "forecasts": [],
-                    "limitations": ["尚未載入可信任之 W3 本機模型封包。"],
+                    "limitations": [lim_map.get(reason_code, "尚未載入可信任之 W3 本機模型封包。")],
                 }
             try:
                 max_age_hours, min_valid_24h, model_compat_cls, _ = _load_ml_inference_symbols()

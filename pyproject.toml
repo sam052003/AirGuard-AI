@@ -23,6 +23,14 @@ ml = [
     "joblib>=1.5.0,<2.0.0",
     "xgboost>=3.1.0,<4.0.0",
 ]
+ml-cpu = [
+    "numpy>=2.2.0,<3.0.0",
+    "scipy>=1.15.0,<2.0.0",
+    "scikit-learn>=1.7.0,<2.0.0",
+    "joblib>=1.5.0,<2.0.0",
+    "xgboost-cpu>=3.1.0,<4.0.0; platform_system == 'Linux'",
+    "xgboost>=3.1.0,<4.0.0; platform_system != 'Linux'",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -456,6 +456,7 @@ class W6cModelReadinessTests(unittest.TestCase):
                 default_mode="synthetic_demo",
                 live_provider=provider_stale,
                 model_bundle_dir=self.synth_bundle_dir,
+                allow_synthetic_model_bundle=True,
                 env_file=Path("nonexistent.env"),
                 now_fn=lambda: FIXED_NOW_UTC,
             )
@@ -501,6 +502,7 @@ class W6cModelReadinessTests(unittest.TestCase):
                 default_mode="synthetic_demo",
                 live_provider=provider_sparse,
                 model_bundle_dir=self.synth_bundle_dir,
+                allow_synthetic_model_bundle=True,
                 env_file=Path("nonexistent.env"),
                 now_fn=lambda: FIXED_NOW_UTC,
             )
@@ -541,6 +543,7 @@ class W6cModelReadinessTests(unittest.TestCase):
                 default_mode="synthetic_demo",
                 live_provider=provider,
                 model_bundle_dir=self.synth_bundle_dir,
+                allow_synthetic_model_bundle=True,
                 env_file=Path("nonexistent.env"),
                 now_fn=lambda: FIXED_NOW_UTC,
             )
@@ -642,6 +645,7 @@ class W6cModelReadinessTests(unittest.TestCase):
                 default_mode="synthetic_demo",
                 live_provider=p13_only_provider,
                 model_bundle_dir=self.synth_bundle_dir,
+                allow_synthetic_model_bundle=True,
                 env_file=Path("nonexistent.env"),
                 now_fn=lambda: FIXED_NOW_UTC,
             )
@@ -782,6 +786,7 @@ class W6cModelReadinessTests(unittest.TestCase):
                 default_mode="synthetic_demo",
                 live_provider=provider_stale,
                 model_bundle_dir=self.synth_bundle_dir,
+                allow_synthetic_model_bundle=True,
                 env_file=Path("nonexistent.env"),
                 now_fn=lambda: FIXED_NOW_UTC,
             )
@@ -1094,6 +1099,7 @@ class W6cModelReadinessTests(unittest.TestCase):
                 default_mode="synthetic_demo",
                 live_provider=provider,
                 model_bundle_dir=self.synth_bundle_dir,
+                allow_synthetic_model_bundle=True,
                 env_file=Path("nonexistent.env"),
                 now_fn=lambda: FIXED_NOW_UTC,
             )
@@ -1217,6 +1223,7 @@ class W6cModelReadinessTests(unittest.TestCase):
             default_mode="synthetic_demo",
             live_provider=provider,
             model_bundle_dir=self.synth_bundle_dir,
+            allow_synthetic_model_bundle=True,
             env_file=Path("nonexistent.env"),
             now_fn=lambda: FIXED_NOW_UTC,
         )

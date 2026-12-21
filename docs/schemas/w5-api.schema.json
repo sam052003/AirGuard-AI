@@ -33,6 +33,15 @@
           "properties": {
             "moenv_ready": { "type": "boolean" },
             "model_bundle_ready": { "type": "boolean" },
+            "model_bundle_present": { "type": "boolean" },
+            "manifest_pinned": { "type": "boolean" },
+            "model_trust_status": {
+              "enum": ["verified_pinned", "verified_synthetic_test", "untrusted", "missing", "ml_runtime_not_installed", "synthetic_demo"]
+            },
+            "model_rejection_reason": { "type": ["string", "null"] },
+            "linux_abi_verified": { "type": "boolean" },
+            "hourly_history_fresh_verified": { "type": "boolean" },
+            "ml_live_verified": { "type": "boolean" },
             "llm_ready": { "type": "boolean" },
             "planner_mode": { "enum": ["rule_only", "llm_tool_calling"] },
             "rule_version": { "type": "string" },

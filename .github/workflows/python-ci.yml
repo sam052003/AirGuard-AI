@@ -43,3 +43,35 @@ jobs:
         run: python -m airguard.ml --input data/fixtures/aqx_p_13_ml_synthetic.json --rolling-folds 2 --fast-grid --source-kind synthetic
       - name: Run W4 Agent Track B 30-case synthetic acceptance benchmark
         run: python -m airguard.agent --eval-track-b
+
+  cpu-ml-packaging-probe:
+    name: cpu-ml-packaging-probe (linux-py3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install AirGuard [ml-cpu] in clean isolated venv (xgboost-cpu==3.2.0, zero NVIDIA CUDA wheels)
+        run: |
+          python -m venv /tmp/airguard-ml-cpu-venv
+          /tmp/airguard-ml-cpu-venv/bin/python -m pip install --upgrade pip
+          /tmp/airguard-ml-cpu-venv/bin/python -m pip install -c requirements.lock.txt --no-cache-dir -e ".[ml-cpu]"
+      - name: Measure Linux x86_64 Python 3.12 CPU-only unpacked site-packages size and synthetic 18-model load
+        run: |
+          mkdir -p probe-artifacts
+          /tmp/airguard-ml-cpu-venv/bin/python scripts/w6c2_cpu_ml_probe.py \
+            --require-no-nvidia-on-linux \
+            --json-out probe-artifacts/w6c2-linux-py312-cpu-ml-probe.json
+      - name: Upload Linux Python 3.12 CPU-only ML probe artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: w6c2-linux-py312-cpu-ml-probe
+          path: probe-artifacts/
+          retention-days: 14
