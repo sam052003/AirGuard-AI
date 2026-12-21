@@ -110,9 +110,25 @@ docker run --rm -v "${PWD}:/work:ro" -w /work python:3.12-slim bash -c '
 
 ### 3.2 Linux x86_64 Python 3.12 隔離實測數據（GitHub Actions `cpu-ml-packaging-probe`）
 
-> 本表將於 PR CI `cpu-ml-packaging-probe (linux-py3.12)` 完成後以實際跑出之 JSON 數值更新，**絕不以估算值冒充實測值**。
-> - **實測範圍**：`ubuntu-latest` Python `3.12` 乾淨 venv 安裝 `pip install -c requirements.lock.txt --no-cache-dir -e ".[ml-cpu]"` 並執行 `scripts/w6c2_cpu_ml_probe.py --require-no-nvidia-on-linux`。
-> - **誠實界線**：此數據反映「Linux Python 3.12 venv 解壓套件體積＋合成 18 模型推論表現」，**不是 Vercel 部署後實際 Serverless Function bundle 體積**（`vercel_ml_function_bundle_measured = not_run`），亦**不是真實 W3 `.joblib` ABI 驗證**。
+實測來源：GitHub Actions [Run #50793627867 / Job #156749820184](https://github.com/sam052003/AirGuard-AI/actions/runs/50793627867/job/156749820184)（`ubuntu-latest` x86_64、Python `3.12.16` 乾淨隔離 venv 安裝 `pip install -c requirements.lock.txt --no-cache-dir -e ".[ml-cpu]"` 並執行 `scripts/w6c2_cpu_ml_probe.py --require-no-nvidia-on-linux`）：
+
+| 量測項目 | 實測數值（Linux x86_64 Python 3.12.16） | 備註 |
+|---|---:|---|
+| 核心 API 相依（`fastapi`/`pydantic`/`uvicorn`/`httpx` 等） | **`16.64 MB`** | 未安裝 ML 時之 Lite 執行期相依 |
+| `scipy==1.17.1` | **`133.96 MB`** | 最大單一套件 |
+| `numpy==2.4.4` | **`65.08 MB`** | — |
+| `scikit-learn==1.7.2` | **`45.56 MB`** | — |
+| **`xgboost-cpu==3.2.0`** | **`18.32 MB`** | 解壓僅 `18.32 MB`，正常提供 `import xgboost` (`3.2.0`) |
+| `joblib==1.5.3` ＋ `threadpoolctl==3.8.0` | **`2.06 MB`** | `1.87 MB` + `0.19 MB` |
+| **`nvidia-*` / `nvidia-nccl-cu12`** | **`0.00 MB`** | 100% 消除 Linux CUDA 相依 |
+| **Linux Python 3.12 `[ml-cpu]` 執行期套件總解壓體積** | **`281.63 MB`** | `core_api_mb (16.64)` + `ml_packages_mb (264.98)` |
+| 加上本機真實 W3 精選 18 檔磁碟體積（`12.73 MiB = 13.35 MB`） | **`294.98 MB`** | 距 500 MB 上限規劃餘裕 `205.02 MB`（**規劃加總，非 Vercel 實測 bundle**） |
+| 加上本機真實 W3 精選 18 檔估算解壓體積（`41.00 MiB = 42.99 MB`） | **`324.62 MB`** | 距 500 MB 上限規劃餘裕 `175.38 MB`（**規劃加總，非 Vercel 實測 bundle**） |
+| 合成 18 模型（10 XGB + 5 Ridge + 3 RF）冷載／推論／Peak RSS | **`56.66 ms` / `14.24 ms` avg / `156.58 MiB`** | `selected_models_loaded=18`, `predictions_succeeded=18`, `peak_tracemalloc=1.48 MiB` |
+
+> **誠實界線**：
+> 1. 上述 `281.63 MB` 係乾淨 Linux Python 3.12 venv 之真實解壓套件量測，**不是 Vercel 部署後實際 Serverless Function bundle 體積**（`is_vercel_deployed_bundle_measurement=false`、`w6c2a_vercel_ml_deployed_function_bundle=not_run`）。
+> 2. 合成 18 模型基準僅驗證 `xgboost-cpu==3.2.0` 工具鏈與載入流程可行，**絕不冒充本機真實 W3 `.joblib` 檔案之 Linux Python 3.12 ABI 數值一致性**（`is_real_w3_joblib_abi_verification=false`、`w6c2a_real_w3_linux_py312_abi_parity=blocked`）。
 
 ### 3.3 兩種 W6c2b 推論部署架構比較
 
