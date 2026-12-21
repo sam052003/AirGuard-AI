@@ -21,6 +21,7 @@ from airguard.baselines import load_hourly_pm25_source
 from airguard.hourly_collector import (
     TAICHUNG_6_STATION_IDS,
     backfill_aqx_p13_payload_once,
+    collect_aqx_p432_live_once,
     collect_aqx_p432_payload_once,
 )
 from airguard.hourly_store import (
@@ -217,6 +218,56 @@ class TestW6c2bPostgresStoreSecurityAndFailClosed(unittest.TestCase):
             self.assertEqual(r_fc.json()["status"], "unavailable")
             self.assertNotIn(secret_pw, r_fc.text)
 
+    def test_malformed_postgres_dsn_fail_closed_never_crashes_fastapi_or_leaks_secret(self) -> None:
+        """BLOCKER 1 回歸：非法埠號、超出範圍埠號、未閉合 IPv6 括號、缺主機或控制字元 DSN 絕不阻斷 FastAPI 啟動或洩露密碼。"""
+        secret_pw = "CrashSecretPw_778899"
+        malformed_dsns = [
+            f"postgresql://svc:{secret_pw}@127.0.0.1:notaport/airguard",
+            f"postgresql://svc:{secret_pw}@127.0.0.1:70000/airguard",
+            f"postgresql://svc:{secret_pw}@127.0.0.1:0/airguard",
+            f"postgresql://svc:{secret_pw}@[::1/airguard",
+            f"postgresql://svc:{secret_pw}@/airguard",
+            f"postgresql://svc:{secret_pw}@127.0.0.1:5432/airguard\nmalicious",
+            f"mysql://svc:{secret_pw}@127.0.0.1:3306/airguard",
+        ]
+        for bad_dsn in malformed_dsns:
+            with self.subTest(bad_dsn=bad_dsn[:28]):
+                redacted = redact_database_url(bad_dsn)
+                self.assertNotIn(secret_pw, redacted)
+                with self.assertRaises(HourlyStoreUnavailableError) as cm:
+                    validate_and_harden_postgres_dsn(bad_dsn)
+                self.assertEqual(cm.exception.reason, "hourly_store_invalid_dsn")
+                self.assertNotIn(secret_pw, str(cm.exception))
+
+                with mock.patch.dict(os.environ, {"AIRGUARD_DATABASE_URL": bad_dsn}, clear=False):
+                    svc = AirGuardAPIService(default_mode="synthetic_demo")
+                    client = TestClient(create_app(service=svc))
+
+                    # Synthetic Demo 與 Health 必須不受影響回 200 且零密碼洩漏
+                    r_health = client.get("/api/v1/health?mode=synthetic_demo")
+                    self.assertEqual(r_health.status_code, 200)
+                    self.assertEqual(r_health.json()["status"], "ok")
+                    self.assertEqual(r_health.json()["readiness"]["hourly_store_status"], "invalid_config")
+                    self.assertNotIn(secret_pw, r_health.text)
+
+                    r_st = client.get("/api/v1/stations?county=臺中市&mode=synthetic_demo")
+                    self.assertEqual(r_st.status_code, 200)
+                    self.assertEqual(len(r_st.json()["stations"]), 6)
+                    self.assertNotIn(secret_pw, r_st.text)
+
+                    # Live 歷史與預測必須 fail-closed 回 HTTP 503 且零密碼洩漏
+                    r_hist = client.get("/api/v1/history?station_id=32&hours=24&mode=live")
+                    self.assertEqual(r_hist.status_code, 503)
+                    self.assertEqual(r_hist.json()["status"], "unavailable")
+                    self.assertEqual(r_hist.json()["reason"], "hourly_store_invalid_dsn")
+                    self.assertEqual(r_hist.json()["sources"], [])
+                    self.assertNotIn(secret_pw, r_hist.text)
+
+                    r_fc = client.post("/api/v1/forecast", json={"station_id": "32", "horizons": [1, 3, 6], "mode": "live"})
+                    self.assertEqual(r_fc.status_code, 503)
+                    self.assertEqual(r_fc.json()["status"], "unavailable")
+                    self.assertNotIn(secret_pw, r_fc.text)
+
 
 class TestW6c2bHourlyCollectorAndNoScheduler(unittest.TestCase):
     def test_collect_p432_all_6_stations_hourly_pm25_only_and_missing_not_filled_by_aqi(self) -> None:
@@ -382,6 +433,144 @@ class TestW6c2bHourlyCollectorAndNoScheduler(unittest.TestCase):
             cli_out = json.loads(proc.stdout)
             self.assertFalse(cli_out["scheduler_enabled"])
             self.assertEqual(cli_out["upsert"]["deduplicated"], 6)
+
+    def test_live_collector_uses_post_response_timestamp_for_strict_as_of_causality(self) -> None:
+        """BLOCKER 3 回歸：collect_aqx_p432_live_once 必須使用回應完成後時間，防止慢請求造成 as_of 提前洩漏或誤判未來發布。"""
+        # 情境 A：14:59:59Z 發起請求，官方於 15:00:00Z 發布並於 15:00:10Z 回傳完成
+        clock_state = {"now": datetime(2026, 12, 1, 14, 59, 59, tzinfo=UTC)}
+
+        class _DelayedMOENVClient:
+            def __init__(self, payload: dict[str, Any], complete_at: datetime) -> None:
+                self._payload = payload
+                self._complete_at = complete_at
+
+            def fetch(self, dataset: str, *, limit: int = 1000, timeout: float = 10.0) -> dict[str, Any]:
+                self.last_dataset = dataset
+                # 模擬網路延遲至回應完成時刻
+                clock_state["now"] = self._complete_at
+                return self._payload
+
+        payload_1500 = _make_p432_records(
+            "2026/12/01 23:00:00",  # 15:00:00+00:00
+            pm25_by_station={s: "28.0" for s in TAICHUNG_6_STATION_IDS},
+        )
+        client_a = _DelayedMOENVClient(payload_1500, datetime(2026, 12, 1, 15, 0, 10, tzinfo=UTC))
+        with SQLiteHourlyObservationStore(":memory:") as store:
+            res_a = collect_aqx_p432_live_once(
+                store,
+                client=client_a,  # type: ignore[arg-type]
+                now_fn=lambda: clock_state["now"],
+            )
+            self.assertTrue(res_a["is_live_api"])
+            self.assertEqual(res_a["retrieved_at_utc"], "2026-12-01T15:00:10+00:00")
+            self.assertEqual(res_a["rejected_pre_store_count"], 0)
+            self.assertEqual(res_a["upsert"]["inserted"], 6)
+
+            # 在請求開始（14:59:59Z）與回應完成（15:00:10Z）之間的 15:00:05Z，as_of 查詢絕不可提前看到該筆資料
+            early_rows = store.query_observations(
+                "32",
+                start_at_utc=datetime(2026, 12, 1, 14, 0, tzinfo=UTC),
+                end_at_utc=datetime(2026, 12, 1, 15, 0, tzinfo=UTC),
+                as_of_utc=datetime(2026, 12, 1, 15, 0, 5, tzinfo=UTC),
+            )
+            self.assertEqual(early_rows, [])
+
+            # 回應實際完成後（15:00:10Z）才可由 as_of 查詢讀出，且 available_at_utc == 15:00:10Z
+            visible_rows = store.query_observations(
+                "32",
+                start_at_utc=datetime(2026, 12, 1, 14, 0, tzinfo=UTC),
+                end_at_utc=datetime(2026, 12, 1, 15, 0, tzinfo=UTC),
+                as_of_utc=datetime(2026, 12, 1, 15, 0, 10, tzinfo=UTC),
+            )
+            self.assertEqual(len(visible_rows), 1)
+            self.assertEqual(visible_rows[0]["retrieved_at_utc"], "2026-12-01T15:00:10+00:00")
+            self.assertEqual(visible_rows[0]["available_at_utc"], "2026-12-01T15:00:10+00:00")
+            self.assertEqual(visible_rows[0]["value_ug_m3"], 28.0)
+
+        # 情境 B：發布於 14:00:00Z 之舊整點於 14:59:59Z 發起、15:00:10Z 才收到 -> 15:00:00Z 查詢不可提前看見
+        clock_state["now"] = datetime(2026, 12, 1, 14, 59, 59, tzinfo=UTC)
+        payload_1400 = _make_p432_records(
+            "2026/12/01 22:00:00",  # 14:00:00+00:00
+            pm25_by_station={s: "19.5" for s in TAICHUNG_6_STATION_IDS},
+        )
+        client_b = _DelayedMOENVClient(payload_1400, datetime(2026, 12, 1, 15, 0, 10, tzinfo=UTC))
+        with SQLiteHourlyObservationStore(":memory:") as store_b:
+            res_b = collect_aqx_p432_live_once(
+                store_b,
+                client=client_b,  # type: ignore[arg-type]
+                now_fn=lambda: clock_state["now"],
+            )
+            self.assertEqual(res_b["upsert"]["inserted"], 6)
+            before_done = store_b.query_observations(
+                "32",
+                start_at_utc=datetime(2026, 12, 1, 13, 0, tzinfo=UTC),
+                end_at_utc=datetime(2026, 12, 1, 15, 0, tzinfo=UTC),
+                as_of_utc=datetime(2026, 12, 1, 15, 0, 0, tzinfo=UTC),
+            )
+            self.assertEqual(before_done, [])
+            at_done = store_b.query_observations(
+                "32",
+                start_at_utc=datetime(2026, 12, 1, 13, 0, tzinfo=UTC),
+                end_at_utc=datetime(2026, 12, 1, 15, 0, tzinfo=UTC),
+                as_of_utc=datetime(2026, 12, 1, 15, 0, 10, tzinfo=UTC),
+            )
+            self.assertEqual(len(at_done), 1)
+            self.assertEqual(at_done[0]["available_at_utc"], "2026-12-01T15:00:10+00:00")
+
+    def test_bounded_retention_prunes_old_obs_and_audit_while_protecting_168h_window(self) -> None:
+        with SQLiteHourlyObservationStore(":memory:") as store:
+            # 寫入超過 168h（200h 前）與 168h 內（2h 前）之觀測
+            now_dt = datetime(2026, 12, 1, 14, 10, tzinfo=UTC)
+            old_obs = datetime(2026, 11, 22, 0, 0, tzinfo=UTC)
+            store.upsert_observations(
+                [
+                    {
+                        "source_id": "AQX_P_432",
+                        "station_id": "32",
+                        "pollutant": "PM2.5",
+                        "value_ug_m3": 14.0,
+                        "unit": "μg/m³",
+                        "quality_flag": "ok",
+                        "observed_at_utc": old_obs.isoformat(),
+                        "published_at_utc": old_obs.isoformat(),
+                        "retrieved_at_utc": (old_obs + timedelta(minutes=5)).isoformat(),
+                        "available_at_utc": (old_obs + timedelta(minutes=5)).isoformat(),
+                        "averaging_window": "hourly",
+                    }
+                ]
+            )
+            # 模擬 45 天前的舊稽核紀錄
+            store._conn.execute(
+                "UPDATE hourly_ingest_audit SET recorded_at_utc = ?",
+                ((now_dt - timedelta(days=45)).isoformat(),),
+            )
+            store._conn.commit()
+
+            recent_payload = _make_p432_records("2026/12/01 22:00:00")
+            # 禁止低於 168h 或低於 7 天之不安全留存參數
+            with self.assertRaises(ValueError):
+                collect_aqx_p432_payload_once(recent_payload, store, retrieved_at_utc=now_dt, prune_retention_hours=24)
+            with self.assertRaises(ValueError):
+                collect_aqx_p432_payload_once(recent_payload, store, retrieved_at_utc=now_dt, prune_audit_retention_days=3)
+
+            res = collect_aqx_p432_payload_once(
+                recent_payload,
+                store,
+                retrieved_at_utc=now_dt,
+                prune_retention_hours=168,
+                prune_audit_retention_days=30,
+            )
+            self.assertEqual(res["pruned_rows"], 1)
+            self.assertEqual(res["pruned_audit_rows"], 1)
+            # 確保 168h 內的新觀測與新稽核完整保留
+            kept = store.query_observations(
+                "32",
+                start_at_utc=datetime(2026, 11, 20, 0, 0, tzinfo=UTC),
+                end_at_utc=datetime(2026, 12, 2, 0, 0, tzinfo=UTC),
+            )
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(kept[0]["observed_at_utc"], "2026-12-01T14:00:00+00:00")
+            self.assertEqual(len(store.get_audit_log(limit=50)), 6)
 
     def test_no_active_cron_or_github_schedule_committed(self) -> None:
         vercel_cfg = json.loads((REPO_ROOT / "vercel.json").read_text(encoding="utf-8"))

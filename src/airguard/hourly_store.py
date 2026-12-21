@@ -32,6 +32,8 @@ from .moenv import MAX_VALID_PM25_UG_M3, UTC, VALID_PM25_UNITS, validate_max_val
 
 HOURLY_STORE_SCHEMA_VERSION = "w6c2.hourly_store.v1"
 DEFAULT_RETENTION_HOURS = 168
+DEFAULT_AUDIT_RETENTION_DAYS = 30
+MIN_AUDIT_RETENTION_DAYS = 7
 MIN_VALID_HISTORY_24H = 6
 MAX_OBSERVATION_AGE_HOURS = 2
 FRESHNESS_POLICY_ID = "wall_clock_lte_2h_and_origin_lte_2h_and_valid24h_gte_6"
@@ -46,25 +48,30 @@ class HourlyStoreUnavailableError(RuntimeError):
 
 
 def redact_database_url(dsn: str | None) -> str:
-    """移除資料庫連線字串之帳號、密碼與查詢參數，供健康檢查與稽核安全輸出。"""
+    """移除資料庫連線字串之帳號、密碼與查詢參數；對任意畸形字串皆保證不拋出例外且不洩露原值。"""
     if not dsn or not isinstance(dsn, str):
         return "<unset>"
     text = dsn.strip()
-    if not text:
-        return "<unset>"
+    if not text or any(ch in text for ch in ("\r", "\n", "\x00")):
+        return "<invalid_dsn>"
     try:
         parsed = urlsplit(text)
+        scheme = (parsed.scheme or "").lower()
+        if not scheme:
+            return "<invalid_dsn>"
+        raw_host = parsed.hostname
+        raw_port = parsed.port  # 非法埠號（如 :notaport 或超出範圍）於此處會拋出 ValueError
+        if raw_port is not None and not (1 <= raw_port <= 65535):
+            return "<invalid_dsn>"
+        host = raw_host or "<unknown-host>"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{raw_port}" if raw_port is not None else ""
+        netloc = f"***@{host}{port}" if (parsed.username or parsed.password) else f"{host}{port}"
+        path = parsed.path or ""
+        return urlunsplit((scheme, netloc, path, "", ""))
     except ValueError:
         return "<invalid_dsn>"
-    if not parsed.scheme:
-        return "<invalid_dsn>"
-    host = parsed.hostname or "<unknown-host>"
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    port = f":{parsed.port}" if parsed.port else ""
-    netloc = f"***@{host}{port}" if (parsed.username or parsed.password) else f"{host}{port}"
-    path = parsed.path or ""
-    return urlunsplit((parsed.scheme.lower(), netloc, path, "", ""))
 
 
 def compute_freshness_sli_from_fused(
@@ -193,6 +200,9 @@ class HourlyObservationStore(Protocol):
         ...
 
     def prune_older_than(self, cutoff_utc: datetime) -> int:
+        ...
+
+    def prune_audit_older_than(self, cutoff_utc: datetime) -> int:
         ...
 
     def get_audit_log(self, *, limit: int = 100) -> list[dict[str, Any]]:
@@ -636,6 +646,15 @@ class SQLiteHourlyObservationStore:
         with self._conn:
             cur = self._conn.execute(
                 "DELETE FROM hourly_pm25_observations WHERE observed_at_utc < ?",
+                (cutoff_dt.isoformat(),),
+            )
+            return int(cur.rowcount or 0)
+
+    def prune_audit_older_than(self, cutoff_utc: datetime) -> int:
+        cutoff_dt = _parse_explicit_utc(cutoff_utc, field_name="cutoff_utc")
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM hourly_ingest_audit WHERE recorded_at_utc < ?",
                 (cutoff_dt.isoformat(),),
             )
             return int(cur.rowcount or 0)

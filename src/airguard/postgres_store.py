@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import threading
@@ -51,40 +52,56 @@ def _import_psycopg() -> tuple[Any, Any]:
     return psycopg, dict_row
 
 
+def _slot_advisory_lock_key(station_id: str, source_id: str, observed_at_utc: str) -> int:
+    """為邏輯時槽 `(station_id, source_id, observed_at_utc)` 產生確定性 64-bit signed PostgreSQL advisory lock key。"""
+    digest = hashlib.sha256(f"{station_id}|{source_id}|{observed_at_utc}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], byteorder="big", signed=True)
+
+
 def validate_and_harden_postgres_dsn(
     dsn: str,
     *,
     allow_insecure_local: bool = False,
     connect_timeout_sec: int = DEFAULT_CONNECT_TIMEOUT_SEC,
 ) -> str:
-    """驗證 PostgreSQL 連線字串格式、非本機強制 TLS（sslmode>=require）與有限連線逾時。
+    """驗證 PostgreSQL 連線字串格式、主機、埠號（1..65535）、非本機強制 TLS（sslmode>=require）與有限連線逾時。
 
     任何驗證失敗一律拋出不含原 DSN／密碼之 `HourlyStoreUnavailableError`。
     """
     if not isinstance(dsn, str) or not dsn.strip():
         raise HourlyStoreUnavailableError("hourly_store_invalid_dsn", "資料庫連線字串不可為空。")
     raw = dsn.strip()
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise HourlyStoreUnavailableError("hourly_store_invalid_dsn", "資料庫連線字串包含非法控制字元。")
     try:
         parsed = urlsplit(raw)
+        scheme = (parsed.scheme or "").lower()
+        raw_host = parsed.hostname
+        raw_port = parsed.port
     except ValueError as exc:
-        raise HourlyStoreUnavailableError("hourly_store_invalid_dsn", "資料庫連線字串格式不合法。") from exc
+        raise HourlyStoreUnavailableError("hourly_store_invalid_dsn", "資料庫連線字串格式或埠號不合法。") from None
 
-    scheme = parsed.scheme.lower()
     if scheme not in ALLOWED_POSTGRES_SCHEMES:
         raise HourlyStoreUnavailableError(
             "hourly_store_invalid_dsn",
             "僅支援 postgres:// 或 postgresql:// 連線協定。",
         )
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        raise HourlyStoreUnavailableError("hourly_store_invalid_dsn", "資料庫連線字串缺少主機位址。")
+    host = (raw_host or "").strip().lower()
+    if not host or any(ch.isspace() for ch in host):
+        raise HourlyStoreUnavailableError("hourly_store_invalid_dsn", "資料庫連線字串缺少有效主機位址。")
+    if raw_port is not None and not (1 <= raw_port <= 65535):
+        raise HourlyStoreUnavailableError("hourly_store_invalid_dsn", "資料庫連線埠號超出合法範圍（1..65535）。")
     if not parsed.path or parsed.path == "/":
         raise HourlyStoreUnavailableError("hourly_store_invalid_dsn", "資料庫連線字串缺少資料庫名稱。")
 
     if isinstance(connect_timeout_sec, bool) or not isinstance(connect_timeout_sec, int) or not (1 <= connect_timeout_sec <= 30):
         raise ValueError("connect_timeout_sec 必須為 1..30 的整數")
 
-    query_pairs = dict(parse_qsl(parsed.query, keep_blank_values=False))
+    try:
+        query_pairs = dict(parse_qsl(parsed.query, keep_blank_values=False))
+    except ValueError:
+        raise HourlyStoreUnavailableError("hourly_store_invalid_dsn", "資料庫連線查詢參數格式不合法。") from None
+
     is_local = host in LOCAL_HOSTS
     sslmode = str(query_pairs.get("sslmode") or "").strip().lower()
 
@@ -107,7 +124,10 @@ def validate_and_harden_postgres_dsn(
 
     query_pairs.setdefault("connect_timeout", str(connect_timeout_sec))
     rebuilt_query = urlencode(query_pairs)
-    return urlunsplit((scheme, parsed.netloc, parsed.path, rebuilt_query, ""))
+    try:
+        return urlunsplit((scheme, parsed.netloc, parsed.path, rebuilt_query, ""))
+    except ValueError:
+        raise HourlyStoreUnavailableError("hourly_store_invalid_dsn", "無法重建合法資料庫連線字串。") from None
 
 
 POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
@@ -179,6 +199,7 @@ class PostgresHourlyObservationStore:
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_backoff_sec: float = 0.15,
         lazy_init: bool = False,
+        auto_migrate: bool = True,
         connect_fn: Callable[..., Any] | None = None,
     ) -> None:
         if isinstance(statement_timeout_ms, bool) or not isinstance(statement_timeout_ms, int) or not (500 <= statement_timeout_ms <= 30000):
@@ -193,9 +214,10 @@ class PostgresHourlyObservationStore:
         self._statement_timeout_ms = int(statement_timeout_ms)
         self._max_retries = int(max_retries)
         self._retry_backoff_sec = float(retry_backoff_sec)
+        self._auto_migrate = bool(auto_migrate)
         self._connect_fn = connect_fn
         self._schema_lock = threading.Lock()
-        self._schema_initialized = False
+        self._schema_initialized = not self._auto_migrate
         self._closed = False
         self._init_error: HourlyStoreUnavailableError | None = None
 
@@ -212,7 +234,7 @@ class PostgresHourlyObservationStore:
             self._dsn = ""
             self._init_error = exc
 
-        if not lazy_init:
+        if not lazy_init and self._auto_migrate:
             self.ensure_schema()
 
     def __repr__(self) -> str:
@@ -334,8 +356,22 @@ class PostgresHourlyObservationStore:
         max_valid_pm25_ug_m3: float | None = MAX_VALID_PM25_UG_M3,
     ) -> dict[str, Any]:
         max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
-        self.ensure_schema()
+        if self._auto_migrate:
+            self.ensure_schema()
         now_iso = datetime.now(UTC).isoformat()
+
+        # 先於交易外完成不可變欄位驗證，並彙整待鎖定之邏輯時槽集合（依固定順序上鎖，杜絕跨批次死鎖）
+        validated_items: list[tuple[int, Any, dict[str, Any] | None, str | None]] = []
+        unique_slots: set[tuple[str, str, str]] = set()
+        for idx, raw_rec in enumerate(records):
+            norm, err = _normalize_and_validate_store_record(raw_rec, max_pm25=max_pm25)
+            validated_items.append((idx, raw_rec, norm, err))
+            if err is None and norm is not None:
+                unique_slots.add((norm["station_id"], norm["source_id"], norm["observed_at_utc"]))
+        ordered_lock_keys = [
+            _slot_advisory_lock_key(sid, src, obs_ts)
+            for sid, src, obs_ts in sorted(unique_slots)
+        ]
 
         def _op(conn: Any) -> dict[str, Any]:
             inserted = 0
@@ -345,8 +381,13 @@ class PostgresHourlyObservationStore:
             rejection_reasons: list[dict[str, Any]] = []
 
             with conn.cursor() as cur:
-                for idx, raw_rec in enumerate(records):
-                    norm, err = _normalize_and_validate_store_record(raw_rec, max_pm25=max_pm25)
+                # 交易級邏輯時槽序列化鎖（pg_advisory_xact_lock）：
+                # 確保兩筆並行交易對同一 (station_id, source_id, observed_at_utc) 寫入不同 SHA256 時，
+                # 第二筆必然於第一筆提交後才判定槽位筆數並精確寫入 conflicting_redelivery_preserved 稽核。
+                for lock_key in ordered_lock_keys:
+                    cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+
+                for idx, raw_rec, norm, err in validated_items:
                     if err is not None or norm is None:
                         rejected += 1
                         rejection_reasons.append({"index": idx, "reason": err or "invalid_record"})
@@ -367,7 +408,7 @@ class PostgresHourlyObservationStore:
                         )
                         continue
 
-                    # 原子性冪等寫入：相同 (station_id, source_id, observed_at_utc, payload_sha256) 即使並行重送也不會重複插入
+                    # 原子性冪等寫入：相同 (station_id, source_id, observed_at_utc, payload_sha256) 絕不重複插入
                     cur.execute(
                         """
                         INSERT INTO hourly_pm25_observations
@@ -472,7 +513,8 @@ class PostgresHourlyObservationStore:
         start_dt = _parse_explicit_utc(start_at_utc, field_name="start_at_utc")
         end_dt = _parse_explicit_utc(end_at_utc, field_name="end_at_utc")
         as_of_dt = _parse_explicit_utc(as_of_utc, field_name="as_of_utc") if as_of_utc is not None else None
-        self.ensure_schema()
+        if self._auto_migrate:
+            self.ensure_schema()
 
         sql = """
             SELECT arrival_seq, station_id, source_id, observed_at_utc, published_at_utc,
@@ -598,7 +640,8 @@ class PostgresHourlyObservationStore:
 
     def prune_older_than(self, cutoff_utc: datetime) -> int:
         cutoff_dt = _parse_explicit_utc(cutoff_utc, field_name="cutoff_utc")
-        self.ensure_schema()
+        if self._auto_migrate:
+            self.ensure_schema()
 
         def _op(conn: Any) -> int:
             with conn.cursor() as cur:
@@ -610,9 +653,25 @@ class PostgresHourlyObservationStore:
 
         return self._run_with_connection(_op, transactional=True)
 
+    def prune_audit_older_than(self, cutoff_utc: datetime) -> int:
+        cutoff_dt = _parse_explicit_utc(cutoff_utc, field_name="cutoff_utc")
+        if self._auto_migrate:
+            self.ensure_schema()
+
+        def _op(conn: Any) -> int:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM hourly_ingest_audit WHERE recorded_at_utc < %s",
+                    (cutoff_dt.isoformat(),),
+                )
+                return int(cur.rowcount or 0)
+
+        return self._run_with_connection(_op, transactional=True)
+
     def get_audit_log(self, *, limit: int = 100) -> list[dict[str, Any]]:
         lim = max(1, min(int(limit), 1000))
-        self.ensure_schema()
+        if self._auto_migrate:
+            self.ensure_schema()
 
         def _op(conn: Any) -> list[dict[str, Any]]:
             with conn.cursor() as cur:
@@ -653,10 +712,14 @@ def create_hourly_store_from_env(
         "true",
         "yes",
     }
+    raw_auto_mig = str(env_map.get("AIRGUARD_POSTGRES_AUTO_MIGRATE") or "").strip().lower()
+    # 正式唯讀／最小權限 API 角色可設 AIRGUARD_POSTGRES_AUTO_MIGRATE=false 避免執行期觸發 DDL
+    auto_migrate = raw_auto_mig not in {"0", "false", "no"}
     store = PostgresHourlyObservationStore(
         raw_dsn,
         allow_insecure_local=allow_local,
         lazy_init=True,
+        auto_migrate=auto_migrate,
     )
     if store.init_error_reason is not None:
         return store, {

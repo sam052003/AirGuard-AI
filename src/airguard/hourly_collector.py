@@ -16,13 +16,15 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .hourly_store import (
+    DEFAULT_AUDIT_RETENTION_DAYS,
     DEFAULT_RETENTION_HOURS,
     HOURLY_STORE_SCHEMA_VERSION,
     HourlyObservationStore,
     MAX_OBSERVATION_AGE_HOURS,
+    MIN_AUDIT_RETENTION_DAYS,
 )
 from .live_history import _parse_explicit_utc, aqi_record_to_hourly_pm25_observation
 from .moenv import (
@@ -97,12 +99,21 @@ def collect_aqx_p432_payload_once(
     max_valid_pm25_ug_m3: float | None = MAX_VALID_PM25_UG_M3,
     ingest_version: str = DEFAULT_P432_INGEST_VERSION,
     prune_retention_hours: int | None = None,
+    prune_audit_retention_days: int | None = None,
     is_live_api: bool = False,
 ) -> dict[str, Any]:
     """單次解析並將官方 `AQX_P_432` 快照寫入 `HourlyObservationStore`（離線 Fixture 與 Live 共用）。"""
     targets = _normalize_target_stations(station_ids)
     target_set = set(targets)
     max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
+    if prune_retention_hours is not None and (
+        isinstance(prune_retention_hours, bool) or int(prune_retention_hours) < DEFAULT_RETENTION_HOURS
+    ):
+        raise ValueError(f"prune_retention_hours 不可低於 {DEFAULT_RETENTION_HOURS} 小時")
+    if prune_audit_retention_days is not None and (
+        isinstance(prune_audit_retention_days, bool) or int(prune_audit_retention_days) < MIN_AUDIT_RETENTION_DAYS
+    ):
+        raise ValueError(f"prune_audit_retention_days 不可低於 {MIN_AUDIT_RETENTION_DAYS} 天")
     if max_snapshot_age_hours is not None:
         if (
             isinstance(max_snapshot_age_hours, bool)
@@ -211,11 +222,16 @@ def collect_aqx_p432_payload_once(
         max_valid_pm25_ug_m3=max_pm25,
     )
 
-    pruned_rows = 0
-    if prune_retention_hours is not None:
-        if isinstance(prune_retention_hours, bool) or int(prune_retention_hours) < DEFAULT_RETENTION_HOURS:
-            raise ValueError(f"prune_retention_hours 不可低於 {DEFAULT_RETENTION_HOURS} 小時")
-        pruned_rows = store.prune_older_than(ret_dt - timedelta(hours=int(prune_retention_hours)))
+    pruned_rows = (
+        store.prune_older_than(ret_dt - timedelta(hours=int(prune_retention_hours)))
+        if prune_retention_hours is not None
+        else 0
+    )
+    pruned_audit_rows = (
+        store.prune_audit_older_than(ret_dt - timedelta(days=int(prune_audit_retention_days)))
+        if prune_audit_retention_days is not None
+        else 0
+    )
 
     per_station_sli = {
         sid: store.compute_freshness_sli(sid, as_of_utc=ret_dt)
@@ -239,6 +255,7 @@ def collect_aqx_p432_payload_once(
         "rejected_pre_store": rejected_pre_store,
         "upsert": upsert_res,
         "pruned_rows": pruned_rows,
+        "pruned_audit_rows": pruned_audit_rows,
         "per_station_freshness_sli": per_station_sli,
         "stations_ml_eligible_count": eligible_count,
         "all_stations_ml_eligible": eligible_count == len(targets),
@@ -255,12 +272,27 @@ def collect_aqx_p432_live_once(
     max_valid_pm25_ug_m3: float | None = MAX_VALID_PM25_UG_M3,
     ingest_version: str = DEFAULT_P432_INGEST_VERSION,
     prune_retention_hours: int | None = None,
+    prune_audit_retention_days: int | None = None,
     timeout_sec: float = 10.0,
+    now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
-    """手動單次呼叫環境部正式 `AQX_P_432` 並寫入 `HourlyObservationStore`（絕不於 CI 自動執行）。"""
+    """手動單次呼叫環境部正式 `AQX_P_432` 並寫入 `HourlyObservationStore`（絕不於 CI 自動執行）。
+
+    嚴格因果時間戳：
+    - 必須先完成 `moenv.fetch()` 取得完整回應，再以回應完成後之伺服器 UTC 時間作為 `retrieved_at_utc`，
+      絕不在發送 HTTP 請求前預先採樣，確保 `as_of` 回放不可提前讀取當時尚未取得的資料，且避免請求期間
+      整點發布之紀錄遭誤判為未來資料。
+    """
     moenv = client or MOENVClient(timeout=timeout_sec, env_file=env_file)
-    retrieved_dt = datetime.now(UTC)
+    clock = now_fn or (lambda: datetime.now(UTC))
     payload = moenv.fetch("AQX_P_432", limit=1000, timeout=timeout_sec)
+    completed_dt = _parse_explicit_utc(clock(), field_name="retrieved_at_utc")
+    client_completed = getattr(moenv, "last_response_completed_at_utc", None)
+    if client_completed is not None:
+        client_dt = _parse_explicit_utc(client_completed, field_name="last_response_completed_at_utc")
+        retrieved_dt = max(completed_dt, client_dt)
+    else:
+        retrieved_dt = completed_dt
     return collect_aqx_p432_payload_once(
         payload,
         store,
@@ -270,6 +302,7 @@ def collect_aqx_p432_live_once(
         max_valid_pm25_ug_m3=max_valid_pm25_ug_m3,
         ingest_version=ingest_version,
         prune_retention_hours=prune_retention_hours,
+        prune_audit_retention_days=prune_audit_retention_days,
         is_live_api=True,
     )
 
@@ -283,12 +316,21 @@ def backfill_aqx_p13_payload_once(
     max_valid_pm25_ug_m3: float | None = MAX_VALID_PM25_UG_M3,
     ingest_version: str = DEFAULT_P13_INGEST_VERSION,
     prune_retention_hours: int | None = None,
+    prune_audit_retention_days: int | None = None,
     is_live_api: bool = False,
 ) -> dict[str, Any]:
     """單次解析官方 `AQX_P_13` 日更逐時 PM2.5 並以高權威來源回補寫入 `HourlyObservationStore`。"""
     targets = _normalize_target_stations(station_ids)
     target_set = set(targets)
     max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
+    if prune_retention_hours is not None and (
+        isinstance(prune_retention_hours, bool) or int(prune_retention_hours) < DEFAULT_RETENTION_HOURS
+    ):
+        raise ValueError(f"prune_retention_hours 不可低於 {DEFAULT_RETENTION_HOURS} 小時")
+    if prune_audit_retention_days is not None and (
+        isinstance(prune_audit_retention_days, bool) or int(prune_audit_retention_days) < MIN_AUDIT_RETENTION_DAYS
+    ):
+        raise ValueError(f"prune_audit_retention_days 不可低於 {MIN_AUDIT_RETENTION_DAYS} 天")
     ret_dt = (
         _parse_explicit_utc(retrieved_at_utc, field_name="retrieved_at_utc")
         if retrieved_at_utc is not None
@@ -334,11 +376,16 @@ def backfill_aqx_p13_payload_once(
         max_valid_pm25_ug_m3=max_pm25,
     )
 
-    pruned_rows = 0
-    if prune_retention_hours is not None:
-        if isinstance(prune_retention_hours, bool) or int(prune_retention_hours) < DEFAULT_RETENTION_HOURS:
-            raise ValueError(f"prune_retention_hours 不可低於 {DEFAULT_RETENTION_HOURS} 小時")
-        pruned_rows = store.prune_older_than(ret_dt - timedelta(hours=int(prune_retention_hours)))
+    pruned_rows = (
+        store.prune_older_than(ret_dt - timedelta(hours=int(prune_retention_hours)))
+        if prune_retention_hours is not None
+        else 0
+    )
+    pruned_audit_rows = (
+        store.prune_audit_older_than(ret_dt - timedelta(days=int(prune_audit_retention_days)))
+        if prune_audit_retention_days is not None
+        else 0
+    )
 
     per_station_sli = {
         sid: store.compute_freshness_sli(sid, as_of_utc=ret_dt)
@@ -362,6 +409,7 @@ def backfill_aqx_p13_payload_once(
         "intra_batch_duplicate_events": len(dup_log),
         "upsert": upsert_res,
         "pruned_rows": pruned_rows,
+        "pruned_audit_rows": pruned_audit_rows,
         "per_station_freshness_sli": per_station_sli,
         "stations_ml_eligible_count": eligible_count,
         "all_stations_ml_eligible": eligible_count == len(targets),

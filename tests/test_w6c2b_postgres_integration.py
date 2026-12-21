@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -28,7 +30,11 @@ from airguard.hourly_collector import (
 )
 from airguard.hourly_store import HourlyStoreUnavailableError, SQLiteHourlyObservationStore
 from airguard.moenv import UTC
-from airguard.postgres_store import POSTGRES_MIGRATION_VERSION, PostgresHourlyObservationStore
+from airguard.postgres_store import (
+    POSTGRES_MIGRATION_VERSION,
+    PostgresHourlyObservationStore,
+    _slot_advisory_lock_key,
+)
 
 TEST_PG_URL = os.environ.get("AIRGUARD_TEST_POSTGRES_URL", "").strip()
 
@@ -98,6 +104,165 @@ class TestW6c2bPostgresRealIntegration(unittest.TestCase):
         self.assertEqual(len(rows), 12)
         audit = self.store.get_audit_log(limit=100)
         self.assertEqual(len(audit), 72)
+
+    def test_concurrent_different_payload_same_slot_conflict_audit_deterministic(self) -> None:
+        """BLOCKER 2 回歸：兩筆並行交易對同一 (station, source, hour) 寫入不同 SHA256 時，必確定性記錄衝突稽核且融合降級 invalid。"""
+        base_dt = datetime(2026, 12, 2, 0, 0, tzinfo=UTC)
+
+        # Part A：10 輪 Barrier 同步雙執行緒並行寫入不同 PM2.5 數值
+        for round_idx in range(10):
+            obs = base_dt + timedelta(hours=round_idx)
+            rec_a = {
+                "source_id": "AQX_P_432",
+                "station_id": "32",
+                "pollutant": "PM2.5",
+                "value_ug_m3": 22.0 + round_idx,
+                "unit": "μg/m³",
+                "quality_flag": "ok",
+                "observed_at_utc": obs.isoformat(),
+                "published_at_utc": obs.isoformat(),
+                "retrieved_at_utc": (obs + timedelta(minutes=5)).isoformat(),
+                "available_at_utc": (obs + timedelta(minutes=5)).isoformat(),
+                "averaging_window": "hourly",
+            }
+            rec_b = dict(rec_a)
+            rec_b["value_ug_m3"] = 66.0 + round_idx  # 同站同來源同時槽之不同值（不同 SHA256）
+
+            barrier = threading.Barrier(2)
+
+            def _writer(rec: dict[str, Any]) -> dict[str, Any]:
+                barrier.wait(timeout=5.0)
+                return self.store.upsert_observations([rec])
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fa = pool.submit(_writer, rec_a)
+                fb = pool.submit(_writer, rec_b)
+                ra, rb = fa.result(), fb.result()
+
+            self.assertEqual(ra["inserted"] + rb["inserted"], 2)
+            # 核心不變條件：無論哪筆先提交，第二筆必然偵測並記錄 conflicting_redelivery_preserved（絕不可兩筆都為 0）
+            self.assertEqual(ra["conflicting_redeliveries"] + rb["conflicting_redeliveries"], 1)
+
+            raw_rows = self.store.query_observations("32", start_at_utc=obs, end_at_utc=obs)
+            self.assertEqual(len(raw_rows), 2)
+
+            fused = self.store.get_fused_history(
+                "32",
+                origin_at_utc=obs,
+                as_of_utc=obs + timedelta(minutes=10),
+                hours=1,
+            )
+            self.assertEqual(len(fused["observations"]), 1)
+            self.assertEqual(fused["observations"][0]["quality_flag"], "invalid")
+            self.assertIsNone(fused["observations"][0]["value_ug_m3"])
+
+        # 核對稽核表中 10 輪皆有精確 10 筆 inserted + 10 筆 conflicting_redelivery_preserved
+        all_audit = self.store.get_audit_log(limit=100)
+        actions = [a["action"] for a in all_audit]
+        self.assertEqual(actions.count("inserted"), 10)
+        self.assertEqual(actions.count("conflicting_redelivery_preserved"), 10)
+
+        # Part B：受控雙連線交錯排程（Conn 1 持交易級鎖並尚未 COMMIT，Conn 2 必等待至 Conn 1 COMMIT 後才記錄衝突）
+        interleave_obs = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+        lock_key = _slot_advisory_lock_key("32", "AQX_P_432", interleave_obs.isoformat())
+        rec_c1 = {
+            "source_id": "AQX_P_432",
+            "station_id": "32",
+            "pollutant": "PM2.5",
+            "value_ug_m3": 18.0,
+            "unit": "μg/m³",
+            "quality_flag": "ok",
+            "observed_at_utc": interleave_obs.isoformat(),
+            "published_at_utc": interleave_obs.isoformat(),
+            "retrieved_at_utc": (interleave_obs + timedelta(minutes=5)).isoformat(),
+            "available_at_utc": (interleave_obs + timedelta(minutes=5)).isoformat(),
+            "averaging_window": "hourly",
+        }
+        rec_c2 = dict(rec_c1)
+        rec_c2["value_ug_m3"] = 77.5
+
+        conn1 = self.store._open_connection()
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with conn1.transaction():
+                    with conn1.cursor() as cur:
+                        cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+                        cur.execute(
+                            """
+                            INSERT INTO hourly_pm25_observations
+                                (station_id, source_id, observed_at_utc, published_at_utc, retrieved_at_utc, available_at_utc,
+                                 quality_flag, value_ug_m3, unit, averaging_window, payload_sha256, ingest_version, ingested_at_utc)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                "32",
+                                "AQX_P_432",
+                                interleave_obs.isoformat(),
+                                interleave_obs.isoformat(),
+                                (interleave_obs + timedelta(minutes=5)).isoformat(),
+                                (interleave_obs + timedelta(minutes=5)).isoformat(),
+                                "ok",
+                                18.0,
+                                "μg/m³",
+                                "hourly",
+                                "manual_tx1_sha256_placeholder",
+                                "test.interleave",
+                                (interleave_obs + timedelta(minutes=5)).isoformat(),
+                            ),
+                        )
+                    fut2 = pool.submit(self.store.upsert_observations, [rec_c2])
+                    # Conn 1 尚未提交，Conn 2 必須被 pg_advisory_xact_lock 阻塞（不可讀到 count=1 就提前提交）
+                    time.sleep(0.15)
+                    self.assertFalse(fut2.done())
+                # 離開 with conn1.transaction() 後 Conn 1 已 COMMIT，Conn 2 必然放行並偵測衝突
+                res2 = fut2.result(timeout=5.0)
+                self.assertEqual(res2["inserted"], 1)
+                self.assertEqual(res2["conflicting_redeliveries"], 1)
+        finally:
+            conn1.close()
+
+        # Part C：反向多時槽批次並行寫入（[h1, h2] vs [h2, h1]）驗證排序上鎖零死鎖
+        h1 = datetime(2026, 12, 4, 1, 0, tzinfo=UTC)
+        h2 = datetime(2026, 12, 4, 2, 0, tzinfo=UTC)
+        def _mk(ts: datetime, val: float) -> dict[str, Any]:
+            return {
+                "source_id": "AQX_P_432",
+                "station_id": "32",
+                "pollutant": "PM2.5",
+                "value_ug_m3": val,
+                "unit": "μg/m³",
+                "quality_flag": "ok",
+                "observed_at_utc": ts.isoformat(),
+                "published_at_utc": ts.isoformat(),
+                "retrieved_at_utc": (ts + timedelta(minutes=5)).isoformat(),
+                "available_at_utc": (ts + timedelta(minutes=5)).isoformat(),
+                "averaging_window": "hourly",
+            }
+        b_multi = threading.Barrier(2)
+        def _multi_writer(batch: list[dict[str, Any]]) -> dict[str, Any]:
+            b_multi.wait(timeout=5.0)
+            return self.store.upsert_observations(batch)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_multi_writer, [_mk(h1, 10.0), _mk(h2, 20.0)])
+            f2 = pool.submit(_multi_writer, [_mk(h2, 50.0), _mk(h1, 40.0)])
+            m1, m2 = f1.result(timeout=5.0), f2.result(timeout=5.0)
+        self.assertEqual(m1["conflicting_redeliveries"] + m2["conflicting_redeliveries"], 2)
+
+        # 驗證 audit 留存清理與 auto_migrate=False（唯讀／非 DDL 角色模式）正常查詢
+        pruned_audit = self.store.prune_audit_older_than(datetime(2099, 1, 1, 0, 0, tzinfo=UTC))
+        self.assertGreater(pruned_audit, 0)
+        ro_store = PostgresHourlyObservationStore(
+            TEST_PG_URL,
+            allow_insecure_local=True,
+            lazy_init=True,
+            auto_migrate=False,
+        )
+        try:
+            ro_rows = ro_store.query_observations("32", start_at_utc=h1, end_at_utc=h2)
+            self.assertEqual(len(ro_rows), 4)
+        finally:
+            ro_store.close()
 
     def test_sqlite_vs_postgres_exact_contract_parity_and_as_of_replay(self) -> None:
         base_dt = datetime(2026, 11, 24, 0, 0, tzinfo=UTC)

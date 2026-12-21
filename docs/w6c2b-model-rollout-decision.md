@@ -22,8 +22,8 @@
 | **`real_w3_linux_py312_abi_parity`** | **`blocked`** | 本機 Windows 11 僅安裝 Python `3.14.3`，無 Docker／WSL2／Podman，且禁止將真實 `.joblib` 上傳至公開 GitHub Actions；須由負責人於本機安裝 Docker／WSL2 或核准私有 Linux Python 3.12 環境執行 §2.2 指令解除阻擋 |
 | **`linux_py312_cpu_ml_and_postgres_venv_capacity`** | **`passed`（CI Linux 3.12 實測）** | 以 `[ml-cpu]`（`xgboost-cpu==3.2.0`，零 `nvidia-*`）＋ `[postgres]`（`psycopg-binary==3.3.6`）於乾淨 `ubuntu-latest` Python 3.12 venv 實測套件體積、合成 18 模型載入與 Lite 無選配套件啟動隔離（見 §3） |
 | **`vercel_real_ml_function_size`** | **`not_run`** | 未實測 Vercel 實際部署打包後 ML Function 大小；現行 Vercel Production 與 Preview 維持 Lite `[project].dependencies` 且兩專案 Preview 皆為 `READY` |
-| **`postgres_hourly_store_adapter`** | **`passed`（單元＋CI 真實 PostgreSQL 16 實測）** | `src/airguard/postgres_store.py` 實作 `HourlyObservationStore` Protocol，具備延遲載入 `psycopg`、非本機強制 TLS（`sslmode>=require`）、有限連線與查詢逾時、有界重試、`ON CONFLICT DO NOTHING` 並行冪等寫入、零憑證洩漏 fail-closed HTTP 503，並於真實 PostgreSQL 16 證實與 SQLite 100% 契約一致 |
-| **`aqx_p432_single_shot_collector`** | **`passed`（離線 Fixture 實測，排程停用）** | `src/airguard/hourly_collector.py` ＋ `scripts/w6c2b_hourly_collector.py` 重用 W1 `parse_aqi`/`parse_hourly_pm25` 與 `aqi_record_to_hourly_pm25_observation()`；僅收臺中 6 站當小時 `observed_pm25_ug_m3`（絕不取 AQI 或 `pm2.5_avg`），拒收未來／過期／錯單位／非整點，保留重送衝突稽核並於融合降級 `invalid` |
+| **`postgres_hourly_store_adapter`** | **`passed`（單元＋CI 真實 PostgreSQL 16 `[ml-cpu,postgres]` 實測）** | `src/airguard/postgres_store.py` 實作 `HourlyObservationStore` Protocol，具備延遲載入 `psycopg`、畸形 DSN 全防呆不阻斷啟動、非本機強制 TLS（`sslmode>=require`）、有限連線與查詢逾時、有界重試、`pg_advisory_xact_lock` 邏輯時槽序列化鎖（防止並行異值漏記衝突稽核）、`ON CONFLICT DO NOTHING` 並行冪等寫入、`auto_migrate=false` 唯讀角色分離、零憑證洩漏 fail-closed HTTP 503，並於目標 `[ml-cpu,postgres]` 環境之真實 PostgreSQL 16 證實與 SQLite 100% 契約一致 |
+| **`aqx_p432_single_shot_collector`** | **`passed`（離線 Fixture 實測，排程停用）** | `src/airguard/hourly_collector.py` ＋ `scripts/w6c2b_hourly_collector.py` 重用 W1 `parse_aqi`/`parse_hourly_pm25` 與 `aqi_record_to_hourly_pm25_observation()`；嚴格於 HTTP 回應完成後採樣 `retrieved_at_utc` 確保 `as_of` 因果性；僅收臺中 6 站當小時 `observed_pm25_ug_m3`（絕不取 AQI 或 `pm2.5_avg`），拒收未來／過期／錯單位／非整點，保留重送衝突稽核並支援 `168h` 觀測＋`30d` 稽核有界清理 |
 | **`ml_live_verified` / `external_llm_verified` / `w3_test_split`** | **`not_run` / `not_run` / `sealed_not_evaluated`** | 嚴格維持未驗證／密封狀態，直到 W6c2b2 完成雲端正式驗收 |
 
 ---
@@ -71,9 +71,20 @@
 
 ## 4. 逐時 PM2.5 持久資料庫與收集排程選型比較（Task 3 & Task 4）
 
-### 4.1 資料庫容量需求與候選方案比較（W6c2b1 未建立任何正式雲端資料庫）
+### 4.1 資料庫容量需求、有界 Retention 規劃、最小權限分工與候選方案比較（W6c2b1 未建立任何正式雲端資料庫）
 
-- **資料量實算**：臺中 6 站 × 168 小時（7 天滾動留存）× 2 來源（`AQX_P_432`＋`AQX_P_13`）≈ `2,016` 筆觀測 ＋ 約 `4,000` 筆 `hourly_ingest_audit` 稽核列，含索引總計 **`< 3 MB`**（遠低於所有免費層配額）。
+- **有界 Retention 政策（正式排程啟用前必填）**：
+  - 單次離線執行（`scripts/w6c2b_hourly_collector.py`）預設 `--prune-retention-hours=None`、`--prune-audit-retention-days=None` 以利開發回放。
+  - **正式每小時排程必須顯式加上有界清理參數**：`--prune-retention-hours 168 --prune-audit-retention-days 30`（程式內強制保護下限：觀測留存不可低於 `168h`、稽核日誌不可低於 `7 天`，避免誤刪最近 7 天推論歷史或稽核證據）。
+  - **有界穩態體積估算**（啟用 `168h` 觀測 ＋ `30d` 稽核清理）：臺中 6 站 × 168h × 2 來源 ≈ `2,016` 筆觀測 ＋ 30 天每小時 6 站寫入／回補 ≈ `~10,000–21,600` 筆 `hourly_ingest_audit` 稽核列，含索引穩態 **`< 10 MB`**（低於 Neon 1 GB 之 1%）。
+  - **無清理之無界成長警戒**：若未啟用清理，一年將累積 `~52,560` 筆 `AQX_P_432` ＋ `~52,560` 筆 `AQX_P_13` 觀測與 `~105,000+` 筆稽核列（約 `40–60 MB／年`），因此 W6c2b2 啟用排程時**強制要求**同時啟用雙表有界 Retention。
+
+- **PostgreSQL 最小權限角色與 Schema Migration 分工（W6c2b2 正式上線前必做）**：
+  - 目前 CI 暫時性 PostgreSQL 16 使用單一測試帳號並預設 `auto_migrate=True`；正式環境上線前必須拆分三組最小權限資料庫角色：
+    1. **Migration Admin 角色（僅部署／維護期手動使用）**：具 `CREATE TABLE`／`CREATE INDEX` 權限，於受控部署步驟單獨執行 `ensure_schema()` 套用 `hourly_store_schema_migrations`，不掛載於線上 API 或常駐排程。
+    2. **Collector Writer 角色（每小時收集排程專用）**：僅授與 `hourly_pm25_observations` 與 `hourly_ingest_audit` 之 `SELECT, INSERT, DELETE` 權限（無 `CREATE`/`DROP`/`ALTER` DDL 權限），執行期設定 `AIRGUARD_POSTGRES_AUTO_MIGRATE=false`。
+    3. **API Runtime Read-Only 角色（Vercel 後端 `AIRGUARD_DATABASE_URL` 專用）**：僅授與 `hourly_pm25_observations` 之 `SELECT` 唯讀權限，設定 `AIRGUARD_POSTGRES_AUTO_MIGRATE=false`；即使後端行程遭入侵亦無法竄改或刪除歷史觀測與稽核表。
+  - 並須於 W6c2b2 實測所選託管庫（如 Neon Pooled vs Direct Connection）對 transaction-scoped `pg_advisory_xact_lock` 與 `statement_timeout` 之連線池相容性（Neon Transaction Pooler 須於單一 transaction 內完成鎖定與提交，與現行 `with conn.transaction():` 設計相符，仍須實機核對）。
 
 | 評估維度 | 方案 A：Neon Free PostgreSQL（推薦） | 方案 B：Supabase Free PostgreSQL | 方案 C：自建／付費 Managed Postgres |
 |---|---|---|---|
@@ -126,7 +137,7 @@
 - [ ] **簽核 1 — 真實 W3 18 檔 Linux Python 3.12 ABI Parity 實測通過**：於 Linux Python 3.12 容器跑完 `scripts/w6c2_model_linux_parity.py --mode verify-parity --require-linux-py312`，18/18 數值誤差在容差內（`linux_py312_verified=true`），或經核准以原 Frozen Split 重產並重新簽署 SHA256。
 - [ ] **簽核 2 — 核准私有模型資產存放方式與交付權杖**：選定私有 GitHub Release Asset 或 Private Vercel Blob 存放精選 18 檔（嚴禁公開 URL 或提交進 Git），並核定 `AIRGUARD_MODEL_MANIFEST_SHA256` 與 `AIRGUARD_MODEL_VERSION`。
 - [ ] **簽核 3 — 核准推論託管平台並於隔離 Preview 實測實際打包體積與冷啟動**：確認採既有 Vercel 後端（`[ml-cpu]` 實測 `< 500 MB`、冷啟動與 RAM 可控）或改採獨立 Linux 容器服務。
-- [ ] **簽核 4 — 核准雲端耐久 PostgreSQL 專案與連線 Secret**：由負責人建立外部免費層資料庫（建議 Neon Free），僅於後端 Server Secret 設定 `AIRGUARD_DATABASE_URL`（強制 `sslmode=require`）。
+- [ ] **簽核 4 — 核准雲端耐久 PostgreSQL 專案、最小權限角色與有界 Retention**：由負責人建立外部免費層資料庫（建議 Neon Free），依 §4.1 拆分 Migration Admin／Collector Writer／API Read-Only 三組角色（後端設 `AIRGUARD_POSTGRES_AUTO_MIGRATE=false` 與強制 `sslmode=require`），並於排程啟用 `--prune-retention-hours 168 --prune-audit-retention-days 30`。
 - [ ] **簽核 5 — 核准每小時 `AQX_P_432` 收集排程並累計連續新鮮度 SLI**：啟用受控排程（建議 GitHub Actions Schedule），至少連續收集 `>= 6–24 小時` 確認臺中 6 站 `eligible_for_w3_ml=true`。
 - [ ] **簽核 6 — 通過三套正式雲端 Smoke 驗收**：依序手動執行 `w6c-live-ml-smoke.yml`（鎖定 `--expected-model-version` 與目標站 `--expected-station-series-sha256`）、`w6b-live-moenv-smoke.yml`（`moenv_only`）與 `w6a-cloud-smoke.yml`（`synthetic_only`）全數綠燈後，始可更新 `ml_live_verified=passed`。
 - [ ] **簽核 7 — 確認 W3 Test 繼續密封**：W6c2b 上線驗收全程不觸碰、不解封、不評分 W3 Test split（最終 Test 評分保留至期末報告階段經負責人獨立核准執行）。

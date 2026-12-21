@@ -109,8 +109,8 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Install AirGuard with locked [ml,postgres] constraints
-        run: python -m pip install -c requirements.lock.txt -e ".[ml,postgres]"
+      - name: Install AirGuard with locked CPU-only [ml-cpu,postgres] target runtime constraints
+        run: python -m pip install -c requirements.lock.txt -e ".[ml-cpu,postgres]"
       - name: Run real PostgreSQL 16 integration & SQLite parity tests
         env:
           AIRGUARD_TEST_POSTGRES_URL: postgresql://airguard:airguard_ephemeral_ci_pw@127.0.0.1:5432/airguard_test?sslmode=disable

@@ -73,7 +73,13 @@ def main(argv: list[str] | None = None) -> int:
         "--prune-retention-hours",
         type=int,
         default=None,
-        help="選填：清理超過 N 小時之舊觀測（須 >= 168）",
+        help="選填：清理超過 N 小時之舊觀測（須 >= 168；正式排程建議設為 168）",
+    )
+    parser.add_argument(
+        "--prune-audit-retention-days",
+        type=int,
+        default=None,
+        help="選填：清理超過 N 天之舊稽核紀錄（須 >= 7；正式排程建議設為 30）",
     )
     parser.add_argument("--json-out", default=None, help="選填：將摘要 JSON 寫入指定檔案")
     args = parser.parse_args(argv)
@@ -109,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
                     station_ids=station_list,
                     max_snapshot_age_hours=max_age,
                     prune_retention_hours=args.prune_retention_hours,
+                    prune_audit_retention_days=args.prune_audit_retention_days,
                 )
             else:
                 payload = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
@@ -119,6 +126,7 @@ def main(argv: list[str] | None = None) -> int:
                     station_ids=station_list,
                     max_snapshot_age_hours=max_age,
                     prune_retention_hours=args.prune_retention_hours,
+                    prune_audit_retention_days=args.prune_audit_retention_days,
                     is_live_api=False,
                 )
         else:
@@ -129,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
                 retrieved_at_utc=args.retrieved_at_utc,
                 station_ids=station_list,
                 prune_retention_hours=args.prune_retention_hours,
+                prune_audit_retention_days=args.prune_audit_retention_days,
                 is_live_api=False,
             )
     except (HourlyStoreUnavailableError, DataError, FetchError, ValueError, OSError, json.JSONDecodeError) as exc:
