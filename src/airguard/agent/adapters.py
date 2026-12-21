@@ -10,12 +10,16 @@ from __future__ import annotations
 
 from datetime import datetime
 import inspect
+import json
 import math
+import os
 from pathlib import Path
+import re
 import threading
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence
 
 from ..baselines import ALLOWED_HORIZONS, _require_aware_utc
+from ..live_history import build_sources_from_hourly_observations
 from ..moenv import (
     DATASET_DETAIL_URL,
     UTC,
@@ -35,6 +39,7 @@ if TYPE_CHECKING:
 # 與 W3 airguard.ml 相同之保守線上推論門檻（延遲載入 ML 套件時仍嚴格鎖定，禁止外部輸入或 LLM 放寬）
 _FALLBACK_INFERENCE_MAX_OBSERVATION_AGE_HOURS = 2
 _FALLBACK_INFERENCE_MIN_VALID_HISTORY_24H = 6
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _load_ml_inference_symbols() -> tuple[int, int, type[Exception], Any]:
@@ -52,6 +57,106 @@ def _load_ml_inference_symbols() -> tuple[int, int, type[Exception], Any]:
         ModelCompatibilityError,
         PM25ForecastService,
     )
+
+
+def resolve_trusted_forecast_service(
+    model_bundle_dir: Path | str | None,
+    *,
+    expected_manifest_sha256: str | None = None,
+    expected_model_version: str | None = None,
+    allow_synthetic_model_bundle: bool = False,
+    load_mode: str | None = None,
+) -> tuple[Any | None, dict[str, Any]]:
+    """單一信任根模型載入政策（供 AirGuardAPIService 與 LiveW1W3ToolProvider 共用，杜絕繞過）。
+
+    規則：
+    - 非合成封包強制要求負責人外部核准之 64 位 `AIRGUARD_MODEL_MANIFEST_SHA256`（缺失／格式錯／不符一律 fail-closed）。
+    - 合成封包預設拒絕，僅允許離線測試明確傳入 `allow_synthetic_model_bundle=True`。
+    - 絕不於回傳原因中洩露本機絕對路徑或環境變數原值。
+    """
+    meta: dict[str, Any] = {
+        "bundle_present": False,
+        "manifest_pinned": False,
+        "is_synthetic_test": False,
+        "ml_runtime_missing": False,
+        "rejection_reason": None,
+    }
+    if model_bundle_dir is None:
+        meta["rejection_reason"] = "model_bundle_missing"
+        return None, meta
+
+    bdir = Path(model_bundle_dir)
+    manifest_path = bdir / "bundle_manifest.json"
+    if not manifest_path.is_file():
+        meta["rejection_reason"] = "model_bundle_missing"
+        return None, meta
+
+    meta["bundle_present"] = True
+    try:
+        _, _, model_compat_cls, forecast_service_cls = _load_ml_inference_symbols()
+    except ImportError:
+        meta["ml_runtime_missing"] = True
+        meta["rejection_reason"] = "ml_runtime_not_installed"
+        return None, meta
+
+    try:
+        raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        meta["rejection_reason"] = "model_bundle_untrusted"
+        return None, meta
+    if not isinstance(raw_manifest, Mapping):
+        meta["rejection_reason"] = "model_bundle_untrusted"
+        return None, meta
+
+    raw_origin = str(raw_manifest.get("data_origin") or "").strip().lower()
+    raw_mv = str(raw_manifest.get("model_version") or "").strip()
+    is_synth_bundle = (raw_origin in {"synthetic", "synthetic_fixture"}) or ("syntheti" in raw_mv.lower())
+
+    raw_pinned_sha = (
+        expected_manifest_sha256
+        if expected_manifest_sha256 is not None
+        else os.environ.get("AIRGUARD_MODEL_MANIFEST_SHA256", "")
+    )
+    pinned_sha = raw_pinned_sha.strip().lower() or None
+    if pinned_sha is not None and not _SHA256_HEX_RE.fullmatch(pinned_sha):
+        meta["rejection_reason"] = "model_manifest_sha256_invalid_format"
+        return None, meta
+
+    if is_synth_bundle:
+        if not allow_synthetic_model_bundle:
+            meta["rejection_reason"] = "model_bundle_untrusted"
+            return None, meta
+    else:
+        if pinned_sha is None:
+            meta["rejection_reason"] = "model_manifest_sha256_required"
+            return None, meta
+
+    expected_mv = (
+        expected_model_version
+        if expected_model_version is not None
+        else os.environ.get("AIRGUARD_MODEL_VERSION", "")
+    ).strip() or None
+    eff_load_mode = (
+        load_mode if load_mode is not None else os.environ.get("AIRGUARD_MODEL_LOAD_MODE", "")
+    ).strip().lower()
+
+    try:
+        svc = forecast_service_cls.load(
+            bdir,
+            selected_only=(eff_load_mode == "selected_only"),
+            expected_manifest_sha256=pinned_sha,
+        )
+        if expected_mv is not None and str(svc.manifest.get("model_version") or "").strip() != expected_mv:
+            meta["rejection_reason"] = "model_bundle_untrusted"
+            return None, meta
+        meta["manifest_pinned"] = pinned_sha is not None
+        meta["is_synthetic_test"] = is_synth_bundle
+        meta["rejection_reason"] = None
+        return svc, meta
+    except (model_compat_cls, OSError, ValueError):
+        meta["manifest_pinned"] = False
+        meta["rejection_reason"] = "model_bundle_untrusted"
+        return None, meta
 
 
 class DataToolProvider(Protocol):
@@ -381,6 +486,9 @@ class LiveW1W3ToolProvider:
         client: MOENVClient | None = None,
         forecast_service: PM25ForecastService | None = None,
         model_bundle_dir: Path | str | None = None,
+        expected_manifest_sha256: str | None = None,
+        expected_model_version: str | None = None,
+        allow_synthetic_model_bundle: bool = False,
         model_unavailable_reason: str | None = None,
         hourly_store: Any = None,
         env_file: Path | str | None = None,
@@ -394,7 +502,11 @@ class LiveW1W3ToolProvider:
         self._timeout = float(timeout)
         self._forecast_service = forecast_service
         self._model_bundle_dir = Path(model_bundle_dir) if model_bundle_dir is not None else None
+        self._expected_manifest_sha256 = expected_manifest_sha256
+        self._expected_model_version = expected_model_version
+        self._allow_synthetic_model_bundle = bool(allow_synthetic_model_bundle)
         self._model_unavailable_reason = model_unavailable_reason
+        self._bundle_checked = forecast_service is not None
         self._hourly_store = hourly_store
 
     @property
@@ -434,11 +546,18 @@ class LiveW1W3ToolProvider:
         return method(*args, **kwargs)
 
     def _get_forecast_service(self) -> PM25ForecastService | None:
-        if self._forecast_service is not None:
+        if self._forecast_service is not None or self._bundle_checked:
             return self._forecast_service
         if self._model_bundle_dir is not None:
-            _, _, _, forecast_service_cls = _load_ml_inference_symbols()
-            self._forecast_service = forecast_service_cls.load(self._model_bundle_dir)
+            svc, meta = resolve_trusted_forecast_service(
+                self._model_bundle_dir,
+                expected_manifest_sha256=self._expected_manifest_sha256,
+                expected_model_version=self._expected_model_version,
+                allow_synthetic_model_bundle=self._allow_synthetic_model_bundle,
+            )
+            self._forecast_service = svc
+            self._model_unavailable_reason = meta.get("rejection_reason")
+        self._bundle_checked = True
         return self._forecast_service
 
     def fetch_stations(
@@ -481,26 +600,6 @@ class LiveW1W3ToolProvider:
         now_iso = datetime.now(UTC).isoformat()
         try:
             sid = validate_station_id(station_id)
-            if self._hourly_store is not None:
-                ref_dt = _require_aware_utc(as_of_utc, name="as_of_utc") if as_of_utc is not None else datetime.now(UTC)
-                origin_dt = ref_dt.replace(minute=0, second=0, microsecond=0)
-                fused = self._hourly_store.get_fused_history(
-                    station_id=sid,
-                    origin_at_utc=origin_dt,
-                    as_of_utc=ref_dt,
-                    hours=max(1, int(hours)),
-                )
-                rows = list(fused.get("observations") or [])
-                return {
-                    "status": "ok" if rows else "unavailable",
-                    "reason": None if rows else str(fused.get("reason") or "pm25_history_unavailable"),
-                    "observations": rows,
-                    "quality": fused.get("quality") or quality_summary(rows),
-                    "source_id": "AQX_P_13",
-                    "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
-                    "retrieved_at_utc": now_iso,
-                    "fusion_audit": fused.get("audit"),
-                }
             eff_timeout = self._resolve_effective_timeout(timeout_sec)
             client = self._get_client()
             payload = self._call_client_method(
@@ -560,14 +659,20 @@ class LiveW1W3ToolProvider:
                     hours=max(1, int(hours)),
                 )
                 rows = list(fused.get("observations") or [])
+                actual_sources, source_breakdown = build_sources_from_hourly_observations(
+                    rows, default_retrieved_at_utc=now_iso
+                )
+                primary_src = actual_sources[0] if actual_sources else None
                 return {
                     "status": "ok" if rows else "unavailable",
                     "reason": None if rows else str(fused.get("reason") or "pm25_history_unavailable"),
                     "observations": rows,
                     "quality": fused.get("quality") or quality_summary(rows),
-                    "source_id": "AQX_P_13",
-                    "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
-                    "retrieved_at_utc": now_iso,
+                    "source_id": primary_src["source_id"] if primary_src else None,
+                    "source_url": primary_src["source_url"] if primary_src else None,
+                    "retrieved_at_utc": primary_src["retrieved_at_utc"] if primary_src else now_iso,
+                    "sources": actual_sources,
+                    "source_breakdown": source_breakdown,
                     "fusion_audit": fused.get("audit"),
                 }
             eff_timeout = self._resolve_effective_timeout(timeout_sec)

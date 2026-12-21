@@ -527,6 +527,7 @@ class FastAPIW5Tests(unittest.TestCase):
             live_provider = LiveW1W3ToolProvider(
                 client=_FakeHourlyMOENVClient(),  # type: ignore[arg-type]
                 model_bundle_dir=bundle_dir,
+                allow_synthetic_model_bundle=True,
             )
 
             # 1) 非整點伺服器時間 03:35:12.654321 UTC，而觀測為 03:00 / 02:00 / ... 整點 -> 必須成功對齊 03:00 UTC 並產出 1/3/6h 預測

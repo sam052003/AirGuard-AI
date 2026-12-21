@@ -165,6 +165,10 @@ docker run --rm -v "${PWD}:/work:ro" -w /work python:3.12-slim bash -c '
   - 寫入前即拒絕非官方來源、移動平均（`moving_avg_24h`）、AQI、缺值補 0 及時間戳矛盾（`published_at < observed_at`、`retrieved_at < observed_at`、`available_at < max(obs, pub, ret)`）。
   - 查詢與融合直接呼叫 `src/airguard/live_history.py::fuse_hourly_pm25_observations()`，保證站點嚴格隔離與 `available_at_utc <= as_of_utc` 防未來回放。
 - **嚴禁誤用暫存空間**：`SQLiteHourlyObservationStore` 僅供本機與 CI 離線測試；**禁止將 Vercel `/tmp`、Serverless 記憶體、GitHub Actions Artifacts 或短生命週期 Runner 磁碟當作 Production 持久資料庫**。
+- **資料與來源溯源（W6c2a 強化）**：`LiveW1W3ToolProvider.fetch_pm25_history()`、`AirGuardAPIService`（`/history`、`/forecast`、`/activity/estimate`）、`AirGuardAgent` 與 `scripts/w6c_live_ml_smoke.py` 一律由實際融合結果之 `source_id`、`source_breakdown`、`published_at_utc` 與 `retrieved_at_utc` 建構 `sources`（支援純 `AQX_P_432`、純 `AQX_P_13`、雙來源融合與空結果 `[]`），絕不對純 `AQX_P_432` 歷史或被 `as_of` 拒收之未來資料捏造 `AQX_P_13`。
+- **單一信任根無繞過路徑**：`AirGuardAPIService` 與 `LiveW1W3ToolProvider` 共用 `resolve_trusted_forecast_service()`，直接建構 Provider 或透過 `live_provider` 依賴注入亦強制核對 `AIRGUARD_MODEL_MANIFEST_SHA256`。
+- **嚴格 18 組官方覆蓋**：`scripts/w6c2_model_linux_parity.py` 對非合成封包強制要求臺中六站（`28, 29, 30, 31, 32, 88`）× `1/3/6h` ＝ 精確 18 組唯一模型與預測及 42 維 `w3.features.v1`，缺站、缺時距、重複或額外站點一律失敗且絕不標記 `linux_py312_verified=true`。
+- **嚴格統一牆鐘新鮮度政策**：`SQLiteHourlyObservationStore.compute_freshness_sli()`、`ToolRegistry` 與 Live Forecast／Activity／Agent 統一強制 `wall_clock_lag <= 2.0h` **且** `origin_age ∈ {0,1,2}` **且** `valid_24h >= 6`（例如 `16:59Z` 查 `14:00Z` 觀測 `2.983h > 2.0h` 一律判定過期拒算；`16:00Z` 查 `14:00Z` 觀測 `2.000h == 2.0h` 為合法邊界並附缺 `lag_0h` 警示）。
 
 ### 5.2 資料新鮮度與品質 SLI、留存與慢性滯後處理
 

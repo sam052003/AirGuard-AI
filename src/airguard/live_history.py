@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 from typing import Any, Mapping, Sequence
 
 from .moenv import (
+    DATASET_DETAIL_URL,
     MAX_VALID_PM25_UG_M3,
     UTC,
     VALID_PM25_UNITS,
@@ -130,6 +131,61 @@ def aqi_record_to_hourly_pm25_observation(
         "averaging_window": "hourly",
         "fusion_version": HOURLY_FUSION_CONTRACT_VERSION,
     }
+
+
+def build_sources_from_hourly_observations(
+    observations: Sequence[Mapping[str, Any]],
+    *,
+    default_retrieved_at_utc: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """依實際融合後之逐時 PM2.5 觀測紀錄建構真實來源清單與計數（絕不捏造未出現之 AQX_P_13）。"""
+    counts: dict[str, int] = {}
+    latest_ret: dict[str, datetime] = {}
+    latest_pub: dict[str, datetime] = {}
+
+    for row in observations:
+        if not isinstance(row, Mapping):
+            continue
+        src = str(row.get("source_id") or "").strip()
+        if src not in TRUSTED_HOURLY_SOURCE_PRIORITY:
+            continue
+        counts[src] = counts.get(src, 0) + 1
+        raw_ret = row.get("retrieved_at_utc")
+        if raw_ret is not None and str(raw_ret).strip():
+            try:
+                ret_dt = _parse_explicit_utc(raw_ret, field_name="retrieved_at_utc")
+                if src not in latest_ret or ret_dt > latest_ret[src]:
+                    latest_ret[src] = ret_dt
+            except ValueError:
+                pass
+        raw_pub = row.get("published_at_utc")
+        if raw_pub is not None and str(raw_pub).strip():
+            try:
+                pub_dt = _parse_explicit_utc(raw_pub, field_name="published_at_utc")
+                if src not in latest_pub or pub_dt > latest_pub[src]:
+                    latest_pub[src] = pub_dt
+            except ValueError:
+                pass
+
+    ordered_srcs = sorted(counts.keys(), key=lambda s: TRUSTED_HOURLY_SOURCE_PRIORITY[s])
+    sources: list[dict[str, Any]] = []
+    for src in ordered_srcs:
+        entry: dict[str, Any] = {
+            "source_id": src,
+            "source_url": f"{DATASET_DETAIL_URL}/{src}",
+            "retrieved_at_utc": (
+                latest_ret[src].isoformat()
+                if src in latest_ret
+                else (default_retrieved_at_utc or datetime.now(UTC).isoformat())
+            ),
+            "observation_count": counts[src],
+        }
+        if src in latest_pub:
+            entry["published_at_utc"] = latest_pub[src].isoformat()
+        sources.append(entry)
+
+    breakdown = {src: counts[src] for src in ordered_srcs}
+    return sources, breakdown
 
 
 def fuse_hourly_pm25_observations(

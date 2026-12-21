@@ -543,14 +543,21 @@ class SQLiteHourlyObservationStore:
             retention_span_h = round((max_d - min_d).total_seconds() / 3600.0, 2)
 
         valid_24h = len(ok_rows)
-        eligible = (
+        # 統一嚴格牆鐘新鮮度政策（與 ToolRegistry／API 推論一致）：
+        # 須同時滿足真實伺服器牆鐘延遲 <= 2.0h、整點相對年齡 0..2h 且過去 24h 有效觀測 >= 6 筆
+        wall_clock_fresh = (
+            freshness_lag_h is not None
+            and 0.0 <= freshness_lag_h <= float(MAX_OBSERVATION_AGE_HOURS) + 1e-6
+        )
+        origin_slot_fresh = (
             origin_age_h is not None
             and 0 <= origin_age_h <= MAX_OBSERVATION_AGE_HOURS
-            and valid_24h >= MIN_VALID_HISTORY_24H
         )
+        eligible = bool(wall_clock_fresh and origin_slot_fresh and valid_24h >= MIN_VALID_HISTORY_24H)
 
         return {
             "schema_version": HOURLY_STORE_SCHEMA_VERSION,
+            "freshness_policy": "wall_clock_lte_2h_and_origin_lte_2h_and_valid24h_gte_6",
             "station_id": sid,
             "as_of_utc": as_of_dt.isoformat(),
             "origin_at_utc": origin_dt.isoformat(),
@@ -558,6 +565,8 @@ class SQLiteHourlyObservationStore:
             "latest_valid_observed_at_utc": latest_ok_dt.isoformat() if latest_ok_dt is not None else None,
             "freshness_lag_hours": freshness_lag_h,
             "origin_observation_age_hours": origin_age_h,
+            "wall_clock_fresh": wall_clock_fresh,
+            "origin_slot_fresh": origin_slot_fresh,
             "availability_delay_hours_median": round(median(delays_h), 3) if delays_h else None,
             "valid_count": valid_24h,
             "missing_count": missing_n,

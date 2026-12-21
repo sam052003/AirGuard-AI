@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from airguard.agent import LiveW1W3ToolProvider
 from airguard.api import AirGuardAPIService, create_app
 from airguard.baselines import load_hourly_pm25_source
 from airguard.hourly_store import (
@@ -34,6 +35,7 @@ SYNTH_ML_FIXTURE = REPO_ROOT / "data" / "fixtures" / "aqx_p_13_ml_synthetic.json
 PARITY_SCRIPT = REPO_ROOT / "scripts" / "w6c2_model_linux_parity.py"
 CPU_PROBE_SCRIPT = REPO_ROOT / "scripts" / "w6c2_cpu_ml_probe.py"
 INGEST_SCRIPT = REPO_ROOT / "scripts" / "w6c2_hourly_ingest.py"
+W6C_SMOKE_SCRIPT = REPO_ROOT / "scripts" / "w6c_live_ml_smoke.py"
 SYNTH_STATION_ID = "999"
 
 FIXED_NOW_UTC = datetime(2026, 12, 21, 8, 25, 10, tzinfo=UTC)
@@ -88,6 +90,7 @@ class W6c2aDeploymentGatesTests(unittest.TestCase):
         cls.parity_mod = _load_script_module(PARITY_SCRIPT, "w6c2_model_linux_parity_mod")
         cls.probe_mod = _load_script_module(CPU_PROBE_SCRIPT, "w6c2_cpu_ml_probe_mod")
         cls.ingest_mod = _load_script_module(INGEST_SCRIPT, "w6c2_hourly_ingest_mod")
+        cls.w6c_smoke_mod = _load_script_module(W6C_SMOKE_SCRIPT, "w6c2_smoke_check_mod")
 
         cls._tmp_dir = tempfile.TemporaryDirectory()
         cls.synth_bundle_dir = Path(cls._tmp_dir.name) / "synth_bundle"
@@ -254,15 +257,16 @@ class W6c2aDeploymentGatesTests(unittest.TestCase):
             self.assertEqual(ver_win_blk["reason"], "linux_py312_runtime_required")
             self.assertFalse(ver_win_blk["linux_py312_verified"])
 
-            # 8) 非合成 verify-parity 未提供 expected_manifest_sha256 -> blocked
-            non_synth_base = self.parity_mod.run_export_and_baseline(
+            # 8) 非合成單站封包必須被嚴格 6 站 × 3 時距（18 組）覆蓋檢查拒絕；未鎖定 SHA 時 verify-parity 必回 blocked
+            non_synth_single_fail = self.parity_mod.run_export_and_baseline(
                 source_bundle_dir=non_synth_dir,
                 expected_source_manifest_sha256=non_synth_sha,
             )
-            self.assertEqual(non_synth_base["status"], "passed")
+            self.assertEqual(non_synth_single_fail["status"], "failed")
+            self.assertEqual(non_synth_single_fail["reason"], "incomplete_or_invalid_bundle_coverage")
             ver_unpinned = self.parity_mod.run_verify_parity(
                 selected_bundle_dir=non_synth_dir,
-                baseline_report=non_synth_base,
+                baseline_report=base_rep,
                 expected_manifest_sha256=None,
             )
             self.assertEqual(ver_unpinned["status"], "blocked")
@@ -738,6 +742,511 @@ class W6c2aDeploymentGatesTests(unittest.TestCase):
                 _, r_xstn = _run_forecast_with_store(st_xstn, manifest_sha_env=pinned_sha, station_id=SYNTH_STATION_ID)
                 self.assertEqual(r_xstn.status_code, 503)
                 self.assertEqual(r_xstn.json()["forecasts"], [])
+
+    # ------------------------------------------------------------------
+    # Round 1 Code Review Regression Tests (BLOCKER 1, BLOCKER 2, BLOCKER 3, ADDITIONAL)
+    # ------------------------------------------------------------------
+    def _build_6_official_station_bundle(self, dst_dir: Path, *, station_ids: tuple[str, ...] = ("28", "29", "30", "31", "32", "88")) -> str:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        orig_manifest = json.loads((self.synth_bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+        base_st = orig_manifest["stations"][SYNTH_STATION_ID]
+        stations_out: dict[str, Any] = {}
+        for sid in station_ids:
+            st_copy = json.loads(json.dumps(base_st))
+            st_copy["station_id"] = sid
+            st_copy["station_name"] = f"測站{sid}"
+            for h_key, h_meta in st_copy["horizons"].items():
+                best = h_meta["selected_best_ml_model"]
+                best_meta = json.loads(json.dumps(h_meta["models"][best]))
+                src_file = self.synth_bundle_dir / best_meta["file"]
+                new_fname = f"station_{sid}_{h_key}_{best}.joblib"
+                (dst_dir / new_fname).write_bytes(src_file.read_bytes())
+                best_meta["file"] = new_fname
+                h_meta["models"] = {best: best_meta}
+            stations_out[sid] = st_copy
+        new_man = dict(orig_manifest)
+        new_man["bundle_scope"] = "selected_best_only"
+        new_man["data_origin"] = "local_snapshot_integrity_verified"
+        new_man["model_version"] = "w3-v1-official6-11223344"
+        new_man["snapshot_integrity_verified"] = True
+        new_man["official_origin_independently_verified"] = False
+        new_man["split_manifest_sha256"] = "a" * 64
+        new_man["source_sha256s"] = ["b" * 64]
+        new_man["stations"] = stations_out
+        man_path = dst_dir / "bundle_manifest.json"
+        man_path.write_text(json.dumps(new_man, ensure_ascii=False, indent=2), encoding="utf-8")
+        return hashlib.sha256(man_path.read_bytes()).hexdigest()
+
+    def test_review_r1_blocker1_sqlite_live_api_exact_source_provenance_and_smoke(self):
+        """BLOCKER 1 回歸：SQLite→Live API 依實際融合來源建立 sources（涵蓋 P432-only、P13-only、兩者融合與未來拒收），絕不捏造 AQX_P_13。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            prod_dir = Path(tmp) / "pinned_prov"
+            pinned_sha = self._clone_bundle_as_non_synthetic(prod_dir, model_version="w3-v1-provcheck-01")
+
+            class _FakeOfficialClient:
+                def fetch(self, dataset, **kwargs):
+                    if dataset == "AQX_P_07":
+                        return {
+                            "records": [
+                                {
+                                    "siteid": SYNTH_STATION_ID,
+                                    "sitename": "測試站",
+                                    "county": "臺中市",
+                                    "twd97lon": "120.6169",
+                                    "twd97lat": "24.1622",
+                                }
+                            ]
+                        }
+                    if dataset == "AQX_P_432":
+                        return {
+                            "records": [
+                                {
+                                    "siteid": SYNTH_STATION_ID,
+                                    "sitename": "測試站",
+                                    "county": "臺中市",
+                                    "aqi": "58",
+                                    "pm2.5": "18.5",
+                                    "publishtime": "2026/12/21 16:00:00",
+                                }
+                            ]
+                        }
+                    raise AssertionError(f"Unexpected dataset: {dataset}")
+
+            def _make_client_with_store(store: SQLiteHourlyObservationStore):
+                provider = LiveW1W3ToolProvider(
+                    client=_FakeOfficialClient(),  # type: ignore[arg-type]
+                    model_bundle_dir=prod_dir,
+                    expected_manifest_sha256=pinned_sha,
+                    hourly_store=store,
+                )
+                svc = AirGuardAPIService(
+                    default_mode="synthetic_demo",
+                    live_provider=provider,
+                    model_bundle_dir=prod_dir,
+                    expected_manifest_sha256=pinned_sha,
+                    hourly_store=store,
+                    env_file=Path("nonexistent.env"),
+                    now_fn=lambda: FIXED_NOW_UTC,
+                )
+                return create_app(service=svc, rate_limit_per_min=100)
+
+            with patch.dict(
+                "os.environ",
+                {"MOENV_API_KEY": "OFFLINE_KEY", "AIRGUARD_MODEL_MANIFEST_SHA256": pinned_sha, "AIRGUARD_LLM_API_KEY": ""},
+                clear=False,
+            ):
+                # (1) P432-only：History / Forecast / Activity / Agent 皆不可捏造 AQX_P_13，且 W6c Smoke 7/7 通過
+                with SQLiteHourlyObservationStore(":memory:") as st_p432:
+                    st_p432.upsert_observations(
+                        _make_obs_rows(
+                            station_id=SYNTH_STATION_ID,
+                            end_utc=FIXED_ORIGIN_UTC - timedelta(hours=12),
+                            hours=12,
+                            source_id="AQX_P_432",
+                            base_val=14.0,
+                        )
+                        + _make_obs_rows(
+                            station_id=SYNTH_STATION_ID,
+                            end_utc=FIXED_ORIGIN_UTC,
+                            hours=12,
+                            source_id="AQX_P_432",
+                            base_val=26.0,
+                        )
+                    )
+                    api_p432 = _make_client_with_store(st_p432)
+                    c_p432 = TestClient(api_p432)
+
+                    r_hist = c_p432.get(f"/api/v1/history?station_id={SYNTH_STATION_ID}&hours=24&mode=live")
+                    self.assertEqual(r_hist.status_code, 200)
+                    bh = r_hist.json()
+                    self.assertEqual([s["source_id"] for s in bh["sources"]], ["AQX_P_432"])
+                    self.assertEqual(bh["source_breakdown"], {"AQX_P_432": 24})
+                    self.assertIsNotNone(bh["sources"][0].get("published_at_utc"))
+
+                    r_fc = c_p432.post("/api/v1/forecast", json={"station_id": SYNTH_STATION_ID, "horizons": [1, 3, 6], "mode": "live"})
+                    self.assertEqual(r_fc.status_code, 200)
+                    bf = r_fc.json()
+                    self.assertEqual([s["source_id"] for s in bf["sources"]], ["AQX_P_432"])
+                    self.assertEqual(bf["source_breakdown"], {"AQX_P_432": 24})
+
+                    r_act = c_p432.post(
+                        "/api/v1/activity/estimate",
+                        json={
+                            "station_id": SYNTH_STATION_ID,
+                            "activity_type": "jogging",
+                            "population_group": "general",
+                            "candidate_horizons": [1, 3],
+                            "duration_hours": 1.0,
+                            "mode": "live",
+                        },
+                    )
+                    self.assertEqual(r_act.status_code, 200)
+                    act_src_ids = {s["source_id"] for s in r_act.json()["sources"]}
+                    self.assertNotIn("AQX_P_13", act_src_ids)
+                    self.assertIn("AQX_P_432", act_src_ids)
+
+                    r_ag = c_p432.post(
+                        "/api/v1/agent/query",
+                        json={
+                            "query_text": "請問未來 1 小時和 3 小時哪個時段比較適合一般民眾慢跑 1 小時？",
+                            "station_id": SYNTH_STATION_ID,
+                            "city": "臺中市",
+                            "population_group": "general",
+                            "activity_type": "jogging",
+                            "timezone": "Asia/Taipei",
+                            "mode": "live",
+                        },
+                    )
+                    self.assertEqual(r_ag.status_code, 200)
+                    ag_src_ids = {s["source_id"] for s in r_ag.json()["sources"]}
+                    self.assertNotIn("AQX_P_13", ag_src_ids)
+                    self.assertIn("AQX_P_432", ag_src_ids)
+
+                    # W6c Live Smoke 對真實 P432-only 服務應通過（不依賴捏造的 AQX_P_13）
+                    def _req_p432(method: str, url: str, payload: Any, _timeout: float):
+                        path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+                        r = c_p432.get(path) if method == "GET" else c_p432.post(path, json=dict(payload or {}))
+                        return self.w6c_smoke_mod.HttpResponseData(
+                            status_code=r.status_code,
+                            headers={k.lower(): v for k, v in r.headers.items()},
+                            body_text=r.text,
+                            elapsed_ms=5.0,
+                        )
+
+                    smoke_p432 = self.w6c_smoke_mod.run_w6c_live_ml_smoke(
+                        base_url="https://air-guard-ai-mu.vercel.app",
+                        station_id=SYNTH_STATION_ID,
+                        expected_model_version="w3-v1-provcheck-01",
+                        requester=_req_p432,
+                        now_utc=FIXED_NOW_UTC,
+                    )
+                    self.assertEqual(smoke_p432["overall_outcome"], "passed", msg=json.dumps(smoke_p432, ensure_ascii=False))
+                    self.assertTrue(smoke_p432["ml_live_verified"])
+
+                # (2) P13-only：只出現 AQX_P_13
+                with SQLiteHourlyObservationStore(":memory:") as st_p13:
+                    st_p13.upsert_observations(
+                        _make_obs_rows(
+                            station_id=SYNTH_STATION_ID,
+                            end_utc=FIXED_ORIGIN_UTC,
+                            hours=24,
+                            source_id="AQX_P_13",
+                        )
+                    )
+                    c_p13 = TestClient(_make_client_with_store(st_p13))
+                    r_fc13 = c_p13.post("/api/v1/forecast", json={"station_id": SYNTH_STATION_ID, "horizons": [1, 3, 6], "mode": "live"})
+                    self.assertEqual(r_fc13.status_code, 200)
+                    self.assertEqual([s["source_id"] for s in r_fc13.json()["sources"]], ["AQX_P_13"])
+                    self.assertEqual(r_fc13.json()["source_breakdown"], {"AQX_P_13": 24})
+
+                # (3) 兩者融合（AQX_P_13 12h + AQX_P_432 12h）：同時揭露兩來源與精確筆數
+                with SQLiteHourlyObservationStore(":memory:") as st_fused:
+                    st_fused.upsert_observations(
+                        _make_obs_rows(
+                            station_id=SYNTH_STATION_ID,
+                            end_utc=FIXED_ORIGIN_UTC - timedelta(hours=12),
+                            hours=12,
+                            source_id="AQX_P_13",
+                        )
+                        + _make_obs_rows(
+                            station_id=SYNTH_STATION_ID,
+                            end_utc=FIXED_ORIGIN_UTC,
+                            hours=12,
+                            source_id="AQX_P_432",
+                        )
+                    )
+                    c_fused = TestClient(_make_client_with_store(st_fused))
+                    r_fcf = c_fused.post("/api/v1/forecast", json={"station_id": SYNTH_STATION_ID, "horizons": [1, 3, 6], "mode": "live"})
+                    self.assertEqual(r_fcf.status_code, 200)
+                    self.assertEqual([s["source_id"] for s in r_fcf.json()["sources"]], ["AQX_P_13", "AQX_P_432"])
+                    self.assertEqual(r_fcf.json()["source_breakdown"], {"AQX_P_13": 12, "AQX_P_432": 12})
+
+                # (4) 未來才可得快照被 as_of 排除 -> 503 且 sources=[]（絕不捏造 AQX_P_13）
+                with SQLiteHourlyObservationStore(":memory:") as st_fut:
+                    fut_rows = _make_obs_rows(
+                        station_id=SYNTH_STATION_ID,
+                        end_utc=FIXED_ORIGIN_UTC,
+                        hours=12,
+                        source_id="AQX_P_432",
+                    )
+                    for row in fut_rows:
+                        row["published_at_utc"] = (FIXED_NOW_UTC + timedelta(hours=2)).isoformat()
+                        row["retrieved_at_utc"] = (FIXED_NOW_UTC + timedelta(hours=2)).isoformat()
+                        row["available_at_utc"] = (FIXED_NOW_UTC + timedelta(hours=2)).isoformat()
+                    st_fut.upsert_observations(fut_rows)
+                    c_fut = TestClient(_make_client_with_store(st_fut))
+                    r_fcfut = c_fut.post("/api/v1/forecast", json={"station_id": SYNTH_STATION_ID, "horizons": [1, 3, 6], "mode": "live"})
+                    self.assertEqual(r_fcfut.status_code, 503)
+                    self.assertEqual(r_fcfut.json()["sources"], [])
+
+    def test_review_r1_blocker2_direct_and_injected_live_provider_cannot_bypass_manifest_pin(self):
+        """BLOCKER 2 回歸：直接建構或透過 live_provider 注入 LiveW1W3ToolProvider 時，皆不可繞過 Manifest SHA256 信任根。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            prod_dir = Path(tmp) / "unpinned_prod"
+            valid_sha = self._clone_bundle_as_non_synthetic(prod_dir, model_version="w3-v1-nopass-01")
+            with SQLiteHourlyObservationStore(":memory:") as st_fresh:
+                st_fresh.upsert_observations(
+                    _make_obs_rows(
+                        station_id=SYNTH_STATION_ID,
+                        end_utc=FIXED_ORIGIN_UTC,
+                        hours=24,
+                        source_id="AQX_P_432",
+                    )
+                )
+
+                # (1) 未設 AIRGUARD_MODEL_MANIFEST_SHA256，透過 live_provider 注入 -> 必回 503 model_manifest_sha256_required
+                with patch.dict("os.environ", {"MOENV_API_KEY": "OFFLINE_KEY", "AIRGUARD_MODEL_MANIFEST_SHA256": ""}, clear=False):
+                    injected = LiveW1W3ToolProvider(model_bundle_dir=prod_dir, hourly_store=st_fresh)
+                    svc = AirGuardAPIService(
+                        default_mode="synthetic_demo",
+                        live_provider=injected,
+                        env_file=Path("nonexistent.env"),
+                        now_fn=lambda: FIXED_NOW_UTC,
+                    )
+                    r = TestClient(create_app(service=svc, rate_limit_per_min=100)).post(
+                        "/api/v1/forecast",
+                        json={"station_id": SYNTH_STATION_ID, "horizons": [1, 3, 6], "mode": "live"},
+                    )
+                    self.assertEqual(r.status_code, 503)
+                    self.assertEqual(r.json()["reason"], "model_manifest_sha256_required")
+                    self.assertEqual(r.json()["forecasts"], [])
+
+                    # 直接呼叫未授權合成封包亦遭拒絕
+                    syn_prov = LiveW1W3ToolProvider(model_bundle_dir=self.synth_bundle_dir)
+                    syn_fc = syn_prov.run_pm25_forecast(
+                        station_id=SYNTH_STATION_ID,
+                        origin_at_utc=FIXED_ORIGIN_UTC,
+                        observations=[],
+                        horizons=(1, 3, 6),
+                    )
+                    self.assertEqual(syn_fc["status"], "unavailable")
+                    self.assertEqual(syn_fc["reason"], "model_bundle_untrusted")
+
+                # (2) 錯誤 SHA 注入 -> 503 model_bundle_untrusted
+                with patch.dict("os.environ", {"MOENV_API_KEY": "OFFLINE_KEY", "AIRGUARD_MODEL_MANIFEST_SHA256": "0" * 64}, clear=False):
+                    injected_bad = LiveW1W3ToolProvider(model_bundle_dir=prod_dir, hourly_store=st_fresh)
+                    svc_bad = AirGuardAPIService(
+                        default_mode="synthetic_demo",
+                        live_provider=injected_bad,
+                        env_file=Path("nonexistent.env"),
+                        now_fn=lambda: FIXED_NOW_UTC,
+                    )
+                    r_bad = TestClient(create_app(service=svc_bad, rate_limit_per_min=100)).post(
+                        "/api/v1/forecast",
+                        json={"station_id": SYNTH_STATION_ID, "horizons": [1, 3, 6], "mode": "live"},
+                    )
+                    self.assertEqual(r_bad.status_code, 503)
+                    self.assertEqual(r_bad.json()["reason"], "model_bundle_untrusted")
+
+                # (3) 正確核准 SHA 注入 -> 200 ok
+                with patch.dict("os.environ", {"MOENV_API_KEY": "OFFLINE_KEY", "AIRGUARD_MODEL_MANIFEST_SHA256": valid_sha}, clear=False):
+                    injected_ok = LiveW1W3ToolProvider(model_bundle_dir=prod_dir, hourly_store=st_fresh)
+                    svc_ok = AirGuardAPIService(
+                        default_mode="synthetic_demo",
+                        live_provider=injected_ok,
+                        env_file=Path("nonexistent.env"),
+                        now_fn=lambda: FIXED_NOW_UTC,
+                    )
+                    r_ok = TestClient(create_app(service=svc_ok, rate_limit_per_min=100)).post(
+                        "/api/v1/forecast",
+                        json={"station_id": SYNTH_STATION_ID, "horizons": [1, 3, 6], "mode": "live"},
+                    )
+                    self.assertEqual(r_ok.status_code, 200, msg=r_ok.text)
+                    self.assertEqual(len(r_ok.json()["forecasts"]), 3)
+
+    def test_review_r1_blocker3_parity_enforces_exact_6_official_stations_18_models(self):
+        """BLOCKER 3 回歸：非合成 W3 Parity 強制檢查臺中六站 (28,29,30,31,32,88) × 1/3/6h = 18 組唯一模型與預測。"""
+        fake_linux_312 = {
+            "python": "3.12.16",
+            "python_minor": "3.12",
+            "system": "Linux",
+            "machine": "x86_64",
+            "platform": "Linux-x86_64",
+            "xgboost_distribution": "xgboost-cpu==3.2.0",
+            "packages": {"numpy": "2.4.4", "scipy": "1.17.1", "scikit-learn": "1.7.2", "joblib": "1.5.3", "xgboost": "3.2.0"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) 完整 6 官方站 × 3 時距 = 18 模型 -> 匯出與模擬 Linux 3.12 比對通過
+            full6_dir = Path(tmp) / "official6"
+            full6_sha = self._build_6_official_station_bundle(full6_dir)
+            base_full = self.parity_mod.run_export_and_baseline(
+                source_bundle_dir=full6_dir,
+                expected_source_manifest_sha256=full6_sha,
+            )
+            self.assertEqual(base_full["status"], "passed", msg=json.dumps(base_full, ensure_ascii=False))
+            self.assertEqual(base_full["selected_model_count"], 18)
+            self.assertEqual(len(base_full["predictions"]), 18)
+
+            with patch.object(self.parity_mod, "collect_runtime_environment", return_value=fake_linux_312):
+                ver_full = self.parity_mod.run_verify_parity(
+                    selected_bundle_dir=full6_dir,
+                    baseline_report=base_full,
+                    expected_manifest_sha256=full6_sha,
+                    require_linux_py312=True,
+                )
+            self.assertEqual(ver_full["status"], "passed", msg=json.dumps(ver_full, ensure_ascii=False))
+            self.assertTrue(ver_full["linux_py312_verified"])
+            self.assertEqual(ver_full["summary"]["pairs_compared"], 18)
+
+            # 2) 基線若含重複組合或缺少 1 組 -> verify_parity 必失敗且 linux_py312_verified=False
+            dup_base = json.loads(json.dumps(base_full))
+            dup_base["predictions"] = dup_base["predictions"][:-1] + [dup_base["predictions"][0]]
+            with patch.object(self.parity_mod, "collect_runtime_environment", return_value=fake_linux_312):
+                ver_dup = self.parity_mod.run_verify_parity(
+                    selected_bundle_dir=full6_dir,
+                    baseline_report=dup_base,
+                    expected_manifest_sha256=full6_sha,
+                    require_linux_py312=True,
+                )
+            self.assertEqual(ver_dup["status"], "failed")
+            self.assertFalse(ver_dup["linux_py312_verified"])
+
+            # 3) 僅 5 站（少站點 88）或含額外未核准站點 99 -> export 與 verify 皆必失敗
+            reduced5_dir = Path(tmp) / "reduced5"
+            reduced5_sha = self._build_6_official_station_bundle(reduced5_dir, station_ids=("28", "29", "30", "31", "32"))
+            exp5 = self.parity_mod.run_export_and_baseline(
+                source_bundle_dir=reduced5_dir,
+                expected_source_manifest_sha256=reduced5_sha,
+            )
+            self.assertEqual(exp5["status"], "failed")
+            with patch.object(self.parity_mod, "collect_runtime_environment", return_value=fake_linux_312):
+                ver5 = self.parity_mod.run_verify_parity(
+                    selected_bundle_dir=reduced5_dir,
+                    baseline_report={**base_full, "selected_manifest_sha256": reduced5_sha},
+                    expected_manifest_sha256=reduced5_sha,
+                    require_linux_py312=True,
+                )
+            self.assertEqual(ver5["status"], "failed")
+            self.assertFalse(ver5["linux_py312_verified"])
+
+            # 4) 缺少單一時距（6 站少 1 個 6h 模型 -> 17 組）-> 必失敗
+            miss_h_dir = Path(tmp) / "miss_horizon"
+            self._build_6_official_station_bundle(miss_h_dir)
+            mp = miss_h_dir / "bundle_manifest.json"
+            mdata = json.loads(mp.read_text(encoding="utf-8"))
+            del mdata["stations"]["32"]["horizons"]["6h"]
+            mp.write_text(json.dumps(mdata, ensure_ascii=False, indent=2), encoding="utf-8")
+            mh_sha = hashlib.sha256(mp.read_bytes()).hexdigest()
+            exp_mh = self.parity_mod.run_export_and_baseline(
+                source_bundle_dir=miss_h_dir,
+                expected_source_manifest_sha256=mh_sha,
+            )
+            self.assertEqual(exp_mh["status"], "failed")
+
+    def test_review_r1_additional_unified_wall_clock_freshness_1659_stale_and_1600_boundary(self):
+        """ADDITIONAL 回歸：統一牆鐘 <=2h 新鮮度政策；16:59 查 14:00 觀測（2.983h）於 SLI/Forecast/Activity/Agent 全數判定過期，16:00 查 14:00（2.000h）為合法邊界。"""
+        latest_obs_utc = datetime(2026, 12, 21, 14, 0, 0, tzinfo=UTC)
+        as_of_1659 = datetime(2026, 12, 21, 16, 59, 0, tzinfo=UTC)  # wall-clock 2.983h > 2.0h -> 必拒絕
+        as_of_1600 = datetime(2026, 12, 21, 16, 0, 0, tzinfo=UTC)   # wall-clock 2.000h == 2.0h -> 合法邊界
+
+        class _FakeAqiClient:
+            def fetch(self, dataset, **kwargs):
+                if dataset == "AQX_P_07":
+                    return {"records": [{"siteid": SYNTH_STATION_ID, "sitename": "測試站", "county": "臺中市", "twd97lon": "120.6169", "twd97lat": "24.1622"}]}
+                if dataset == "AQX_P_432":
+                    return {"records": [{"siteid": SYNTH_STATION_ID, "sitename": "測試站", "county": "臺中市", "aqi": "55", "pm2.5": "17.0", "publishtime": "2026/12/22 00:00:00"}]}
+                raise AssertionError(dataset)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prod_dir = Path(tmp) / "fresh_bundle"
+            pinned_sha = self._clone_bundle_as_non_synthetic(prod_dir, model_version="w3-v1-freshgate-01")
+
+            with SQLiteHourlyObservationStore(":memory:") as store:
+                store.upsert_observations(
+                    _make_obs_rows(
+                        station_id=SYNTH_STATION_ID,
+                        end_utc=latest_obs_utc,
+                        hours=24,
+                        source_id="AQX_P_432",
+                    )
+                )
+
+                # Case A: 16:59Z 查詢 14:00Z 最新觀測 -> 2.983h > 2.0h（過期）
+                sli_1659 = store.compute_freshness_sli(SYNTH_STATION_ID, as_of_utc=as_of_1659, window_hours=24)
+                self.assertAlmostEqual(sli_1659["freshness_lag_hours"], 2.983, places=2)
+                self.assertEqual(sli_1659["origin_observation_age_hours"], 2)
+                self.assertFalse(sli_1659["wall_clock_fresh"])
+                self.assertFalse(sli_1659["eligible_for_w3_ml"])
+
+                with patch.dict("os.environ", {"MOENV_API_KEY": "OFFLINE_KEY", "AIRGUARD_MODEL_MANIFEST_SHA256": pinned_sha, "AIRGUARD_LLM_API_KEY": ""}, clear=False):
+                    prov_1659 = LiveW1W3ToolProvider(
+                        client=_FakeAqiClient(),  # type: ignore[arg-type]
+                        model_bundle_dir=prod_dir,
+                        expected_manifest_sha256=pinned_sha,
+                        hourly_store=store,
+                    )
+                    svc_1659 = AirGuardAPIService(
+                        default_mode="synthetic_demo",
+                        live_provider=prov_1659,
+                        model_bundle_dir=prod_dir,
+                        expected_manifest_sha256=pinned_sha,
+                        hourly_store=store,
+                        env_file=Path("nonexistent.env"),
+                        now_fn=lambda: as_of_1659,
+                    )
+                    c_1659 = TestClient(create_app(service=svc_1659, rate_limit_per_min=100))
+
+                    r_fc_stale = c_1659.post("/api/v1/forecast", json={"station_id": SYNTH_STATION_ID, "horizons": [1, 3, 6], "mode": "live"})
+                    self.assertEqual(r_fc_stale.status_code, 503)
+                    self.assertEqual(r_fc_stale.json()["reason"], "stale_observations")
+                    self.assertEqual(r_fc_stale.json()["forecasts"], [])
+
+                    r_act_stale = c_1659.post(
+                        "/api/v1/activity/estimate",
+                        json={
+                            "station_id": SYNTH_STATION_ID,
+                            "activity_type": "jogging",
+                            "population_group": "general",
+                            "candidate_horizons": [1, 3],
+                            "duration_hours": 1.0,
+                            "mode": "live",
+                        },
+                    )
+                    self.assertEqual(r_act_stale.status_code, 503)
+                    self.assertEqual(r_act_stale.json()["exposure_estimate"]["coverage_ratio"], 0.0)
+                    self.assertIsNone(r_act_stale.json()["exposure_estimate"]["exposure_index_ug_h_m3"])
+
+                    r_ag_stale = c_1659.post(
+                        "/api/v1/agent/query",
+                        json={
+                            "query_text": "請問未來 1 小時和 3 小時哪個時段比較適合一般民眾慢跑 1 小時？",
+                            "station_id": SYNTH_STATION_ID,
+                            "city": "臺中市",
+                            "population_group": "general",
+                            "activity_type": "jogging",
+                            "timezone": "Asia/Taipei",
+                            "mode": "live",
+                        },
+                    )
+                    self.assertEqual(r_ag_stale.json()["forecasts"], [])
+
+                # Case B: 16:00Z 查詢 14:00Z 最新觀測 -> 2.000h == 2.0h（合法邊界，含缺 lag_0h partial 揭露）
+                sli_1600 = store.compute_freshness_sli(SYNTH_STATION_ID, as_of_utc=as_of_1600, window_hours=24)
+                self.assertEqual(sli_1600["freshness_lag_hours"], 2.0)
+                self.assertTrue(sli_1600["wall_clock_fresh"])
+                self.assertTrue(sli_1600["eligible_for_w3_ml"])
+
+                with patch.dict("os.environ", {"MOENV_API_KEY": "OFFLINE_KEY", "AIRGUARD_MODEL_MANIFEST_SHA256": pinned_sha, "AIRGUARD_LLM_API_KEY": ""}, clear=False):
+                    prov_1600 = LiveW1W3ToolProvider(
+                        client=_FakeAqiClient(),  # type: ignore[arg-type]
+                        model_bundle_dir=prod_dir,
+                        expected_manifest_sha256=pinned_sha,
+                        hourly_store=store,
+                    )
+                    svc_1600 = AirGuardAPIService(
+                        default_mode="synthetic_demo",
+                        live_provider=prov_1600,
+                        model_bundle_dir=prod_dir,
+                        expected_manifest_sha256=pinned_sha,
+                        hourly_store=store,
+                        env_file=Path("nonexistent.env"),
+                        now_fn=lambda: as_of_1600,
+                    )
+                    c_1600 = TestClient(create_app(service=svc_1600, rate_limit_per_min=100))
+                    r_fc_ok = c_1600.post("/api/v1/forecast", json={"station_id": SYNTH_STATION_ID, "horizons": [1, 3, 6], "mode": "live"})
+                    self.assertEqual(r_fc_ok.status_code, 200, msg=r_fc_ok.text)
+                    self.assertEqual(r_fc_ok.json()["status"], "partial")
+                    self.assertEqual(len(r_fc_ok.json()["forecasts"]), 3)
 
 
 if __name__ == "__main__":

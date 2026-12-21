@@ -26,6 +26,7 @@ from ..agent import (
     estimate_exposure_index_deterministic,
     redact_sensitive_text,
 )
+from ..agent.adapters import resolve_trusted_forecast_service
 from ..agent.domain_rules import (
     DEFAULT_MAX_AQI_AGE_HOURS,
     OFFICIAL_AQI_SOURCE_ID,
@@ -176,110 +177,83 @@ class AirGuardAPIService:
         flag = os.environ.get("AIRGUARD_ENABLE_LIVE_LLM", "").strip().lower()
         return bool(key) and flag in {"1", "true", "yes"}
 
-    def _get_trusted_forecast_service(self) -> PM25ForecastService | None:
-        """載入可信任之 W3 模型封包（W6c2a 強制信任根：Live 非合成封包必須核對外部鎖定之 AIRGUARD_MODEL_MANIFEST_SHA256）。
+    def _extract_history_sources(self, hist_res: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """依逐時歷史工具實際融合結果建立真實來源陣列（絕不對純 AQX_P_432 或空結果捏造 AQX_P_13）。"""
+        raw_sources = hist_res.get("sources")
+        if isinstance(raw_sources, list):
+            out: list[dict[str, Any]] = []
+            for entry in raw_sources:
+                if not isinstance(entry, Mapping):
+                    continue
+                sid = str(entry.get("source_id") or "").strip()
+                if not sid:
+                    continue
+                item: dict[str, Any] = {
+                    "source_id": sid,
+                    "source_url": str(entry.get("source_url") or f"{DATASET_DETAIL_URL}/{sid}"),
+                    "retrieved_at_utc": str(entry.get("retrieved_at_utc") or datetime.now(UTC).isoformat()),
+                }
+                if entry.get("published_at_utc") is not None:
+                    item["published_at_utc"] = entry["published_at_utc"]
+                if entry.get("observation_count") is not None:
+                    item["observation_count"] = int(entry["observation_count"])
+                out.append(item)
+            return out
 
-        安全原則：
-        - 嚴禁讓未鎖定之 `bundle_manifest.json` 自述自身可信；缺少 SHA、SHA 格式錯誤、SHA 不符、竄改模型檔、
-          特徵規格不符或版本不符一律 fail-closed，絕不回傳預測，亦不洩露本機絕對路徑或環境變數值。
-        - 合成測試封包於 Live 模式預設拒絕，僅允許離線測試明確傳入 `allow_synthetic_model_bundle=True`。
-        """
+        # 向後相容舊版僅回傳單一 source_id 之 provider（若 source_id 為空亦不捏造）
+        single_src = str(hist_res.get("source_id") or "").strip()
+        if not single_src:
+            return []
+        return [
+            {
+                "source_id": single_src,
+                "source_url": str(hist_res.get("source_url") or f"{DATASET_DETAIL_URL}/{single_src}"),
+                "retrieved_at_utc": str(hist_res.get("retrieved_at_utc") or datetime.now(UTC).isoformat()),
+            }
+        ]
+
+    @staticmethod
+    def _merge_sources(existing: list[dict[str, Any]], additions: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        """合併多工具來源清單，以 (source_id, source_url) 去重並保留較豐富之 published_at／observation_count 欄位。"""
+        merged = [dict(x) for x in existing]
+        by_key: dict[tuple[str, str], int] = {
+            (str(x.get("source_id") or ""), str(x.get("source_url") or "")): idx
+            for idx, x in enumerate(merged)
+        }
+        for add in additions:
+            key = (str(add.get("source_id") or ""), str(add.get("source_url") or ""))
+            if not key[0]:
+                continue
+            if key in by_key:
+                cur = merged[by_key[key]]
+                if cur.get("published_at_utc") is None and add.get("published_at_utc") is not None:
+                    cur["published_at_utc"] = add["published_at_utc"]
+                if add.get("observation_count") is not None:
+                    cur["observation_count"] = add["observation_count"]
+            else:
+                by_key[key] = len(merged)
+                merged.append(dict(add))
+        return merged
+
+    def _get_trusted_forecast_service(self) -> PM25ForecastService | None:
+        """載入可信任之 W3 模型封包（重用 adapters.resolve_trusted_forecast_service 單一信任根）。"""
         if self._bundle_checked:
             return self._forecast_service
         with self._bundle_lock:
             if self._bundle_checked:
                 return self._forecast_service
-
-            self._forecast_service = None
-            self._ml_runtime_missing = False
-            self._model_bundle_present = False
-            self._manifest_pinned = False
-            self._model_is_synthetic_test = False
-            self._model_rejection_reason = None
-
-            if self._model_bundle_dir is None:
-                self._model_rejection_reason = "model_bundle_missing"
-                self._bundle_checked = True
-                return None
-
-            manifest_path = self._model_bundle_dir / "bundle_manifest.json"
-            if not manifest_path.is_file():
-                self._model_rejection_reason = "model_bundle_missing"
-                self._bundle_checked = True
-                return None
-
-            self._model_bundle_present = True
-            try:
-                from ..ml import ModelCompatibilityError, PM25ForecastService
-            except ImportError:
-                self._ml_runtime_missing = True
-                self._model_rejection_reason = "ml_runtime_not_installed"
-                self._bundle_checked = True
-                return None
-
-            try:
-                raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-                self._model_rejection_reason = "model_bundle_untrusted"
-                self._bundle_checked = True
-                return None
-            if not isinstance(raw_manifest, Mapping):
-                self._model_rejection_reason = "model_bundle_untrusted"
-                self._bundle_checked = True
-                return None
-
-            raw_origin = str(raw_manifest.get("data_origin") or "").strip().lower()
-            raw_mv = str(raw_manifest.get("model_version") or "").strip()
-            is_synth_bundle = (raw_origin in {"synthetic", "synthetic_fixture"}) or ("syntheti" in raw_mv.lower())
-
-            raw_pinned_sha = (
-                self._expected_manifest_sha256
-                if self._expected_manifest_sha256 is not None
-                else os.environ.get("AIRGUARD_MODEL_MANIFEST_SHA256", "")
+            svc, meta = resolve_trusted_forecast_service(
+                self._model_bundle_dir,
+                expected_manifest_sha256=self._expected_manifest_sha256,
+                expected_model_version=self._expected_model_version,
+                allow_synthetic_model_bundle=self._allow_synthetic_model_bundle,
             )
-            pinned_sha = raw_pinned_sha.strip().lower() or None
-            if pinned_sha is not None and not SHA256_HEX_RE.fullmatch(pinned_sha):
-                self._model_rejection_reason = "model_manifest_sha256_invalid_format"
-                self._bundle_checked = True
-                return None
-
-            if is_synth_bundle:
-                if not self._allow_synthetic_model_bundle:
-                    self._model_rejection_reason = "model_bundle_untrusted"
-                    self._bundle_checked = True
-                    return None
-            else:
-                if pinned_sha is None:
-                    self._model_rejection_reason = "model_manifest_sha256_required"
-                    self._bundle_checked = True
-                    return None
-
-            expected_mv = (
-                self._expected_model_version
-                if self._expected_model_version is not None
-                else os.environ.get("AIRGUARD_MODEL_VERSION", "")
-            ).strip() or None
-
-            try:
-                load_mode = os.environ.get("AIRGUARD_MODEL_LOAD_MODE", "").strip().lower()
-                svc = PM25ForecastService.load(
-                    self._model_bundle_dir,
-                    selected_only=(load_mode == "selected_only"),
-                    expected_manifest_sha256=pinned_sha,
-                )
-                if expected_mv is not None and str(svc.manifest.get("model_version") or "").strip() != expected_mv:
-                    self._model_rejection_reason = "model_bundle_untrusted"
-                    self._bundle_checked = True
-                    return None
-                self._forecast_service = svc
-                self._manifest_pinned = pinned_sha is not None
-                self._model_is_synthetic_test = is_synth_bundle
-                self._model_rejection_reason = None
-            except (ModelCompatibilityError, OSError, ValueError):
-                self._forecast_service = None
-                self._manifest_pinned = False
-                self._model_rejection_reason = "model_bundle_untrusted"
-
+            self._forecast_service = svc
+            self._model_bundle_present = bool(meta["bundle_present"])
+            self._manifest_pinned = bool(meta["manifest_pinned"])
+            self._model_is_synthetic_test = bool(meta["is_synthetic_test"])
+            self._ml_runtime_missing = bool(meta["ml_runtime_missing"])
+            self._model_rejection_reason = meta["rejection_reason"]
             self._bundle_checked = True
             return self._forecast_service
 
@@ -787,13 +761,7 @@ class AirGuardAPIService:
             )
             res = registry.execute("get_pm25_history", {"station_id": sid, "hours": hours})
 
-        sources = [
-            {
-                "source_id": "AQX_P_13",
-                "source_url": res.get("source_url") or f"{DATASET_DETAIL_URL}/AQX_P_13",
-                "retrieved_at_utc": res.get("retrieved_at_utc") or datetime.now(UTC).isoformat(),
-            }
-        ]
+        sources = self._extract_history_sources(res)
         if res.get("status") != "ok":
             err_reason = str(res.get("reason") or "unavailable")
             if err_reason == "historical_range_not_supported":
@@ -898,6 +866,7 @@ class AirGuardAPIService:
             "observations": obs,
             "quality": qual,
             "sources": sources,
+            "source_breakdown": res.get("source_breakdown"),
             "limitations": limitations,
             "trace_id": tid,
         }
@@ -942,13 +911,8 @@ class AirGuardAPIService:
             trace_id=tid,
         )
         hist_res = registry.execute("get_pm25_history", {"station_id": req.station_id, "hours": 48})
-        sources: list[dict[str, Any]] = [
-            {
-                "source_id": "AQX_P_13",
-                "source_url": hist_res.get("source_url") or f"{DATASET_DETAIL_URL}/AQX_P_13",
-                "retrieved_at_utc": hist_res.get("retrieved_at_utc") or datetime.now(UTC).isoformat(),
-            }
-        ]
+        sources: list[dict[str, Any]] = self._extract_history_sources(hist_res)
+        source_breakdown = hist_res.get("source_breakdown") if isinstance(hist_res.get("source_breakdown"), Mapping) else None
         if hist_res.get("status") != "ok":
             limitations.append(f"無法取得已驗證逐時 PM2.5 歷史資料（{hist_res.get('reason') or 'unavailable'}），無法執行模型預測。")
             return 503, {
@@ -1000,6 +964,31 @@ class AirGuardAPIService:
                 "slot_alignment_lag_minutes": slot_lag_min,
                 "forecasts": [],
                 "sources": sources,
+                "source_breakdown": source_breakdown,
+                "limitations": limitations,
+                "trace_id": tid,
+            }
+
+        # 雙重防線：以真實伺服器時間複查最新有效觀測牆鐘年齡（<= 2.0h），杜絕整點對齊放行過期資料
+        max_wall_age_h = float(df_meta.get("max_observation_age_hours") or 2)
+        if not is_synthetic and wall_obs_age_h is not None and wall_obs_age_h > max_wall_age_h + 1e-6:
+            limitations.append(
+                f"最新有效觀測距伺服器當前時間已逾 {wall_obs_age_h:.2f} 小時（上限 {max_wall_age_h:g} 小時），已拒絕輸出過期預測。"
+            )
+            return 503, {
+                "status": "unavailable",
+                "reason": "stale_observations",
+                "data_mode": resolved_mode,
+                "is_synthetic": is_synthetic,
+                "station_id": req.station_id,
+                "server_time_utc": server_time_utc.isoformat(),
+                "origin_at_utc": forecast_origin_utc.isoformat(),
+                "latest_valid_observed_at_utc": latest_valid_obs_iso,
+                "observation_age_hours": wall_obs_age_h,
+                "slot_alignment_lag_minutes": slot_lag_min,
+                "forecasts": [],
+                "sources": sources,
+                "source_breakdown": source_breakdown,
                 "limitations": limitations,
                 "trace_id": tid,
             }
@@ -1048,6 +1037,7 @@ class AirGuardAPIService:
             "slot_alignment_lag_minutes": slot_lag_min,
             "forecasts": forecasts_out,
             "sources": sources,
+            "source_breakdown": source_breakdown,
             "limitations": limitations,
             "trace_id": tid,
         }
@@ -1188,11 +1178,7 @@ class AirGuardAPIService:
                     limitations.append(lim)
 
         hist_res = registry.execute("get_pm25_history", {"station_id": req.station_id, "hours": 48})
-        sources.append({
-            "source_id": "AQX_P_13",
-            "source_url": hist_res.get("source_url") or f"{DATASET_DETAIL_URL}/AQX_P_13",
-            "retrieved_at_utc": hist_res.get("retrieved_at_utc") or datetime.now(UTC).isoformat(),
-        })
+        sources = self._merge_sources(sources, self._extract_history_sources(hist_res))
         fc_res: dict[str, Any] = {"status": "unavailable", "forecasts": []}
         if hist_res.get("status") == "ok":
             fc_res = registry.execute("forecast_pm25", {"station_id": req.station_id, "horizons": dedup_horizons})
