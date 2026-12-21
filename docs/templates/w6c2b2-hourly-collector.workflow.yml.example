@@ -18,6 +18,11 @@ on:
         description: "人工執行備註（正式排程未經負責人核准前保持停用）"
         required: false
         default: "manual_verification"
+      allow_cold_start_warmup:
+        description: "初期歷史累積模式（僅在 6/6 站皆成功寫入且最新<=2h 但尚缺 24h>=6 筆時回傳 warmup 而非失敗；ml_history_ready 仍為 false）"
+        type: boolean
+        required: false
+        default: false
   # --- 經負責人於 W6c2b2b 書面核准前，禁止解除以下 schedule 註解 ---
   # schedule:
   #   # 每小時 :20 UTC 觸發（約 720 次/月；環境部通常 :05-:15 發布，含 15m jitter 仍在 <=2.0h 新鮮度內）
@@ -67,19 +72,20 @@ jobs:
             --prune-audit-retention-days 30 \
             --json-out collector-artifacts/hourly-collector-summary.json
 
-      - name: Verify per-station freshness SLI (24h >= 6 valid & lag <= 2.0h)
+      - name: Verify exact 6-station ingestion_success AND ml_history_ready gate (28,29,30,31,32,88)
         run: |
-          python -c "
-          import json, sys
-          data = json.loads(open('collector-artifacts/hourly-collector-summary.json', encoding='utf-8').read())
-          print('accepted_for_upsert=', data['accepted_for_upsert'], 'rejected=', data['rejected_pre_store_count'])
-          print('stations_ml_eligible_count=', data['stations_ml_eligible_count'], '/ 6')
-          for sid, sli in data['per_station_freshness_sli'].items():
-              print(f'  station={sid} valid24h={sli[\"valid_count\"]} lag_h={sli[\"freshness_lag_hours\"]} eligible={sli[\"eligible_for_w3_ml\"]}')
-          if data['accepted_for_upsert'] == 0:
-              print('ALERT: 0 official records accepted in this cycle; API /forecast will safely degrade to 503 if lag > 2h.', file=sys.stderr)
-              sys.exit(1)
-          "
+          WARMUP_FLAG=""
+          if [ "${{ inputs.allow_cold_start_warmup }}" = "true" ]; then
+            WARMUP_FLAG="--allow-warmup-exit-zero"
+          fi
+          # 嚴格檢核全部 6 站各自滿足 valid_count>=6、freshness_lag_hours<=2.0h、wall_clock_fresh & origin_slot_fresh；
+          # 絕不以單一站 accepted_for_upsert > 0 冒充六站完整可用，並分離 ingestion_status 與 ml_readiness_status。
+          python scripts/w6c2b_hourly_collector.py \
+            --mode verify-readiness \
+            --stations 28,29,30,31,32,88 \
+            --readiness-input-json collector-artifacts/hourly-collector-summary.json \
+            --json-out collector-artifacts/hourly-readiness-verdict.json \
+            ${WARMUP_FLAG}
 
       - name: Upload sanitized collector summary (no secrets)
         if: always()

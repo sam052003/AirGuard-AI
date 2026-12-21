@@ -1,11 +1,13 @@
 <#
 .SYNOPSIS
-  AirGuard AI W6c2b2a｜本機真實 W3 18 模型 Linux x86_64 Python 3.12 Parity 一鍵包裝腳本（Windows）。
+  AirGuard AI W6c2b2a｜本機真實 W3 18 模型 Windows → Linux x86_64 Python 3.12 Parity 統一包裝腳本。
 .DESCRIPTION
-  1. 僅偵測已存在的 Docker／WSL2，絕不自動安裝系統元件或提權。
-  2. 以負責人外部鎖定之 source/selected SHA256 與模型版本，在本機匯出精選 18 檔（存於 Git-ignored 目錄）。
-  3. 透過唯讀掛載於 Linux Python 3.12（安裝 [ml-cpu]，零 NVIDIA CUDA）執行 verify-parity。
-  4. 嚴禁將任何 .joblib、原始快照或未脫敏絕對路徑提交至 Git。
+  1. 唯讀偵測可用 Linux 後端（解析 probe JSON 之 available_backends，不盲信 PATH 上存在 docker.exe）。
+  2. 於 Windows 原始環境呼叫 `scripts/w6c2b2a_real_w3_local_parity.py --mode export-windows-baseline`
+     核對雙重外部 SHA256 並將完整基線僅留存於本機 Git-ignored 目錄。
+  3. 若 Docker daemon 確認可用，透過唯讀掛載執行 `scripts/w6c2b2a_real_w3_local_parity.sh`
+     （內部呼叫同一 `verify-linux` 與 `sanitize_parity_report()`），僅將已脫敏摘要寫入 $SanitizedReportOut。
+  4. 若僅有 WSL2 可用，明示為「手動兩步驟流程」並印出 WSL 驗證指令（exit 2），絕不偽報自動完成。
 #>
 param(
     [string]$SourceBundleDir = "models/w3_taichung6",
@@ -20,35 +22,49 @@ param(
 $ErrorActionPreference = "Stop"
 
 Write-Host "[1/3] Probing local Linux runtime (read-only, no install/elevation)..."
-$probeJson = py scripts/w6c2b2a_real_w3_local_parity.py --probe-only `
+$probeRaw = py scripts/w6c2b2a_real_w3_local_parity.py --mode probe-only `
     --expected-source-manifest-sha256 $ExpectedSourceManifestSha256 `
     --expected-selected-manifest-sha256 $ExpectedSelectedManifestSha256 `
     --expected-model-version $ExpectedModelVersion
-if ($LASTEXITCODE -eq 2) {
-    Write-Warning "BLOCKED: No local Docker/Podman/WSL2 Linux runtime available. Install Docker Desktop or WSL2 Ubuntu manually before re-running."
-    Write-Output $probeJson
+$probeRc = $LASTEXITCODE
+if ($probeRc -ne 0) {
+    Write-Warning "BLOCKED: No ready local Docker/Podman/WSL2 Linux runtime available (exit=$probeRc)."
+    Write-Output $probeRaw
     exit 2
 }
 
-Write-Host "[2/3] Exporting selected 18 models and generating Windows baseline (local Git-ignored dir)..."
-py scripts/w6c2_model_linux_parity.py `
-    --mode export-and-baseline `
+$probeObj = $probeRaw | ConvertFrom-Json
+$backends = @($probeObj.linux_runtime_probe.available_backends)
+
+Write-Host "[2/3] Exporting selected 18 models and Windows baseline (dual SHA pin, local Git-ignored dir)..."
+py scripts/w6c2b2a_real_w3_local_parity.py --mode export-windows-baseline `
     --source-bundle-dir $SourceBundleDir `
-    --output-selected-dir $WorkDir `
+    --selected-bundle-dir $WorkDir `
+    --baseline-json $BaselineJson `
     --expected-source-manifest-sha256 $ExpectedSourceManifestSha256 `
-    --expected-model-version $ExpectedModelVersion `
-    --json-out $BaselineJson
+    --expected-selected-manifest-sha256 $ExpectedSelectedManifestSha256 `
+    --expected-model-version $ExpectedModelVersion
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-if (Get-Command docker -ErrorAction SilentlyContinue) {
-    Write-Host "[3/3] Running Linux x86_64 Python 3.12 [ml-cpu] verify-parity inside read-only Docker container..."
+if ($backends -contains "docker") {
+    Write-Host "[3/3] Running Linux x86_64 Python 3.12 [ml-cpu] verify-linux via unified sanitizer inside read-only Docker container..."
     $repoAbs = (Resolve-Path ".").Path
-    docker run --rm -v "${repoAbs}:/work:ro" -w /work python:3.12-slim `
+    $sanitizedJson = docker run --rm -v "${repoAbs}:/work:ro" -w /work python:3.12-slim `
         bash scripts/w6c2b2a_real_w3_local_parity.sh `
-        "$WorkDir" "$BaselineJson" "$ExpectedSelectedManifestSha256" "$ExpectedModelVersion"
-    exit $LASTEXITCODE
+        "$WorkDir" "$BaselineJson" "$ExpectedSourceManifestSha256" "$ExpectedSelectedManifestSha256" "$ExpectedModelVersion"
+    $dockerRc = $LASTEXITCODE
+    $outDir = Split-Path -Parent $SanitizedReportOut
+    if ($outDir -and -not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
+    $sanitizedJson | Out-File -FilePath $SanitizedReportOut -Encoding utf8
+    Write-Output $sanitizedJson
+    exit $dockerRc
 }
 
-Write-Host "[3/3] Docker not found; please run inside your installed WSL2 Ubuntu Linux shell:"
-Write-Host "  bash scripts/w6c2b2a_real_w3_local_parity.sh $WorkDir $BaselineJson $ExpectedSelectedManifestSha256 $ExpectedModelVersion"
+if ($backends -contains "wsl2") {
+    Write-Warning "[3/3] Docker daemon unavailable; WSL2 detected. Run step 2 manually inside your WSL2 Ubuntu shell (manual two-step flow):"
+    Write-Host "  bash scripts/w6c2b2a_real_w3_local_parity.sh $WorkDir $BaselineJson $ExpectedSourceManifestSha256 $ExpectedSelectedManifestSha256 $ExpectedModelVersion > $SanitizedReportOut"
+    exit 2
+}
+
+Write-Warning "BLOCKED: No supported container/WSL2 backend available in probe available_backends."
 exit 2

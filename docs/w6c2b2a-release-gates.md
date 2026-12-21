@@ -44,18 +44,19 @@
 # 選項 A（Microsoft 官方 WSL2）：wsl --install -d Ubuntu-24.04（安裝後重新開機並設定 Linux 帳號）
 # 選項 B（Docker Desktop）：安裝並啟動 Docker Desktop（Linux containers 模式）
 
-# 【步驟 1 — 執行本機一鍵 Parity 包裝（使用外部鎖定 SHA，唯讀掛載，絕不上傳 .joblib）】
+# 【步驟 1 — 執行本機 Windows → Linux 統一包裝（先於 Windows 核對雙重 SHA 匯出基線，再依 probe available_backends 唯讀掛載 Linux 3.12 驗證並輸出脫敏報告，絕不上傳 .joblib）】
 .\scripts\w6c2b2a_real_w3_local_parity.ps1
 
-# 或於已安裝之 WSL2 Ubuntu 內直接驗證（先確保步驟 1 已於本機產出 Git-ignored 精選 18 檔與基線 JSON）：
+# 若僅安裝 WSL2（或 Docker Daemon 未啟動），.ps1 會完成步驟 1（Windows 基線匯出）後印出手動兩步驟 WSL2 驗證指令：
 # bash scripts/w6c2b2a_real_w3_local_parity.sh \
 #   models/w3_taichung6_selected18 \
 #   experiments/outputs/w6c2b2a_win_baseline_local_only.json \
+#   c27baa8035daef0a770164596887211658200e2b498c1ff81d8f3dde696e5ced \
 #   15fd40702bb1ef62b6d68026b8bcd314ad0abd9db8b759c37f4fcfd8c913e9fa \
-#   w3-v1-f25afb32-ffca6a0b
+#   w3-v1-f25afb32-ffca6a0b > experiments/outputs/w6c2b2a_linux_py312_parity_sanitized.json
 ```
 
-- 驗證規則：臺中 6 站（`28, 29, 30, 31, 32, 88`）× `1/3/6h` ＝ 18 組、`abs_tol <= 1e-4 μg/m³`、`rel_tol <= 1e-4`、Linux 端 `nvidia-* == 0.00 MiB`（`xgboost-cpu==3.2.0`）。
+- **嚴格跨平台驗證規則**：`verify-linux` 模式強制要求外部提供 `runtime.system == "Windows"` 之基線 JSON（缺基線回 `blocked`、傳入 Linux 自產基線必 `failed`，杜絕 Linux 自我比對）；同時強制核對雙重外部 SHA256（source ＋ selected）、模型版號、臺中 6 站（`28, 29, 30, 31, 32, 88`）× `1/3/6h` ＝ 18 組、`abs_tol <= 1e-4 μg/m³`、`rel_tol <= 1e-4` 與實測 Linux `nvidia-* == 0.00 MiB`；所有路徑（Docker／WSL2／原生 Linux）皆統一經由 `sanitize_parity_report()` 剔除未脫敏逐筆預測值與絕對路徑。
 - 失敗處理：若跨次版本（3.14 → 3.12）反序列化或數值誤差超限，**禁止直接視為等價或擅自重訓**；須記錄失敗證據後由負責人獨立核准以既有 Frozen Split Manifest（`ffca6a0b...`）與固定種子 `42` 在 Linux Python 3.12 重產並重新簽署 SHA256（嚴格維持 Test 密封）。
 
 ---
@@ -66,7 +67,7 @@
 
 [`scripts/w6c2b2a_canary_build_manifest.py`](../scripts/w6c2b2a_canary_build_manifest.py) 已整合進 GitHub Actions `cpu-ml-packaging-probe (linux-py3.12)`，於每次 CI 輸出不可偽造之三層證據：
 1. **`lite_production_protection`**：解析根目錄 `pyproject.toml`，強制確認預設 `[project].dependencies` 不含 `numpy`/`scipy`/`scikit-learn`/`joblib`/`xgboost`/`psycopg`/`nvidia-*`，避免合併後破壞既有 Lite Production。
-2. **`requirements_lock_audit`**：計算 `requirements.lock.txt` SHA256 並逐套件比對已安裝版本與鎖檔一致，同時記錄每個套件之 `RECORD` 雜湊前綴。
+2. **`requirements_lock_audit`**：依目標平台與 Python 版本求值 `requirements.lock.txt` 環境標記，除了版本吻合外亦**強制核對全部 `[ml-cpu,postgres]` 必要套件存在**（含 Linux `xgboost-cpu`、`psycopg`、`psycopg-binary`；拒絕空清單、缺任一必要套件或出現 `nvidia-*`／非 CPU 版 `xgboost`）；`record_fingerprint_prefix` 明確標註僅為本機非認證診斷指紋（`record_fingerprint_is_cryptographic_attestation=false`），非密碼學來源簽章證明。
 3. **三組體積嚴格分離**：
    - **`measured_isolated_venv`（Linux x86_64 Python 3.12 實測）**：`[ml-cpu,postgres]` ＋ `src/airguard + api/` ＝ **`302.95 MiB`**（`nvidia_cuda_mib = 0.00`）；合成 18 模型冷載 `~41–57 ms`、單站平均推論 `~13–15 ms`、Peak RSS `~156 MiB`；遮蔽 `xgboost` 與 `psycopg` 後 Lite 啟動檢查 HTTP 200 PASS。
    - **`estimated_projection`（保守推估）**：加上已知真實 W3 精選 18 檔（磁碟 `12.73 MiB = 13.35 MB`／估算解壓 `41.00 MiB = 42.99 MB`）＝ **`315.68 MiB`（磁碟）／`343.95 MiB`（`360.66 MB` 解壓估算）**，距 Vercel Standard `500 MB` 上限規劃餘裕 **`139.34 MB`**。
@@ -113,7 +114,7 @@ SQL 授權草稿位於 [`docs/sql/w6c2b_postgres_least_privilege.sql`](../docs/s
 
 模板位於 [`docs/templates/w6c2b2-hourly-collector.workflow.yml.example`](../docs/templates/w6c2b2-hourly-collector.workflow.yml.example)（刻意不放入 `.github/workflows/`，自動化測試確保倉庫內零啟用中 `schedule:` 與零 `vercel.json` `crons`/`schedules`）：
 - 每小時 `:20 UTC` 執行單次 `collect-once --live`（約 `720 次／月`），在環境部 `:05–:15` 發布＋15 分鐘排程抖動下，牆鐘延遲為 `0.58h–1.58h <= 2.0h`。
-- 內建每站 SLI 檢查（`valid_count >= 6`、`freshness_lag_hours <= 2.0h`）；若該輪接收 0 筆即觸發工作流失敗告警，而線上 API `/forecast` 在延遲超過 `2.0h` 時自動 fail-closed 回傳 `HTTP 503 stale_observations`。
+- 內建六站精確驗證（`scripts/w6c2b_hourly_collector.py --mode verify-readiness`）：嚴格分離 **`ingestion_status`（`ingestion_success`）** 與 **`ml_readiness_status`（`ml_history_ready`）**，要求臺中 6 站（`28,29,30,31,32,88`）各自滿足 `valid_count >= 6`、有限 `freshness_lag_hours <= 2.0h`、`wall_clock_fresh=true`、`origin_slot_fresh=true` 與 `eligible_for_w3_ml=true`。缺任一站或任一站過期必回報失敗（exit 1）；初期 6 小時暖機階段（6/6 寫入成功且最新 `<=2h`，但 `valid_count < 6`）標記為 `blocked_warmup`（`ml_history_ready=false`，絕不冒充 ML 已就緒）。
 
 ---
 

@@ -28,6 +28,7 @@ from airguard.hourly_collector import (  # noqa: E402
     backfill_aqx_p13_payload_once,
     collect_aqx_p432_live_once,
     collect_aqx_p432_payload_once,
+    evaluate_collector_readiness,
     make_store_from_cli_args,
 )
 from airguard.hourly_store import HourlyStoreUnavailableError  # noqa: E402
@@ -40,9 +41,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=("collect-once", "backfill-p13"),
+        choices=("collect-once", "backfill-p13", "verify-readiness"),
         default="collect-once",
-        help="collect-once：單次收集 AQX_P_432 逐時 PM2.5；backfill-p13：單次回補 AQX_P_13 日更歷史",
+        help="collect-once：單次收集 AQX_P_432；backfill-p13：單次回補 AQX_P_13；verify-readiness：驗證六站收集與 ML 就緒摘要 JSON",
+    )
+    parser.add_argument("--readiness-input-json", default=None, help="verify-readiness 模式之收集摘要 JSON 檔路徑")
+    parser.add_argument(
+        "--allow-warmup-exit-zero",
+        action="store_true",
+        help="verify-readiness 模式：僅於初期 6 小時歷史累積期間允許 blocked_warmup 回傳退出碼 0（仍明示 ml_history_ready=false）",
     )
     parser.add_argument("--sqlite-path", default=None, help="本機／CI 離線 SQLite 路徑（不可作 Production 持久庫）")
     parser.add_argument(
@@ -84,6 +91,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json-out", default=None, help="選填：將摘要 JSON 寫入指定檔案")
     args = parser.parse_args(argv)
 
+    station_list = [s.strip() for s in args.stations.split(",") if s.strip()] if args.stations else None
+
+    if args.mode == "verify-readiness":
+        if not args.readiness_input_json:
+            print("ERROR: verify-readiness 模式必須提供 --readiness-input-json", file=sys.stderr)
+            return 2
+        try:
+            raw_rep = json.loads(Path(args.readiness_input_json).read_text(encoding="utf-8"))
+            verdict = evaluate_collector_readiness(
+                raw_rep,
+                expected_stations=station_list or ("28", "29", "30", "31", "32", "88"),
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        text = json.dumps(verdict, ensure_ascii=False, indent=2)
+        if args.json_out:
+            out_p = Path(args.json_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(text + "\n", encoding="utf-8")
+        print(text)
+        if verdict["ml_readiness_status"] == "passed" and verdict["ingestion_status"] == "passed":
+            return 0
+        if verdict["ml_readiness_status"] == "blocked_warmup" and verdict["ingestion_status"] == "passed":
+            return 0 if args.allow_warmup_exit_zero else 2
+        return 1
+
     if bool(args.input_json) == bool(args.live):
         print("ERROR: 必須且僅能擇一指定 --input-json（離線）或 --live（手動單次官方 API）", file=sys.stderr)
         return 2
@@ -98,7 +132,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: 環境變數 {args.postgres_dsn_env} 未設定或為空", file=sys.stderr)
             return 2
 
-    station_list = [s.strip() for s in args.stations.split(",") if s.strip()] if args.stations else None
     max_age = None if args.max_snapshot_age_hours < 0 else float(args.max_snapshot_age_hours)
 
     store = None
