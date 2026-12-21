@@ -1242,10 +1242,122 @@ def validate_inference_observations(
     return causal_series, audit, first_error_code, errors
 
 
+def export_selected_model_bundle(
+    source_bundle_dir: Path | str,
+    output_bundle_dir: Path | str,
+    *,
+    expected_source_manifest_sha256: str | None = None,
+) -> dict[str, Any]:
+    """自既有完整 W3 模型封包匯出僅含各站×時距最佳模型（selected_best_ml_model）的受控精簡封包。
+
+    - 複製前逐一核對原始 bundle_manifest.json 與各最佳 `.joblib` 檔案之 SHA256 與 test_excluded=true。
+    - 輸出新版精簡 `bundle_manifest.json`（標記 `bundle_scope="selected_best_only"` 與 `parent_bundle_manifest_sha256`），
+      供 `PM25ForecastService.load()` 與 `scripts/w6c_model_preflight.py` 直接驗簽載入。
+    - 嚴格不重訓模型、不修改原始封包、不觸碰 W2/W3 Frozen Split 與密封 Test。
+    """
+    src_base = Path(source_bundle_dir).resolve()
+    src_manifest_path = src_base / "bundle_manifest.json"
+    if not src_manifest_path.is_file():
+        raise ModelCompatibilityError(f"找不到原始模型封包清單：{src_manifest_path}")
+
+    raw_bytes = src_manifest_path.read_bytes()
+    parent_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if expected_source_manifest_sha256:
+        exp_sha = expected_source_manifest_sha256.strip().lower()
+        if parent_sha != exp_sha:
+            raise ModelCompatibilityError(
+                f"原始 bundle_manifest.json SHA256 不符（預期 {exp_sha}，實得 {parent_sha}）"
+            )
+
+    manifest = json.loads(raw_bytes.decode("utf-8-sig"))
+    if manifest.get("artifact_schema_version") != MODEL_BUNDLE_SCHEMA_VERSION:
+        raise ModelCompatibilityError("原始模型封包 schema 版本不相容")
+    feat_schema = manifest.get("feature_schema") or {}
+    if feat_schema.get("feature_schema_version") != FEATURE_SCHEMA_VERSION or list(
+        feat_schema.get("feature_names") or []
+    ) != list(FEATURE_NAMES):
+        raise ModelCompatibilityError("原始模型封包特徵規格不相容")
+
+    stations = manifest.get("stations")
+    if not isinstance(stations, Mapping) or not stations:
+        raise ModelCompatibilityError("原始模型封包缺少 stations 定義")
+
+    dst_base = Path(output_bundle_dir).resolve()
+    dst_base.mkdir(parents=True, exist_ok=True)
+
+    selected_stations: dict[str, Any] = {}
+    copied_count = 0
+    for sid, st_meta in stations.items():
+        new_horizons: dict[str, Any] = {}
+        selected_by_h: dict[str, str] = {}
+        for h_key, h_meta in (st_meta.get("horizons") or {}).items():
+            best_name = str(h_meta.get("selected_best_ml_model") or "").strip()
+            models_map = h_meta.get("models") or {}
+            if not best_name or best_name not in models_map:
+                raise ModelCompatibilityError(f"測站 {sid}/{h_key} 缺少最佳模型 {best_name!r} 定義")
+            m_meta = dict(models_map[best_name])
+            if (
+                m_meta.get("fit_window_role") != "train_plus_validation_excluding_test"
+                or m_meta.get("test_excluded") is not True
+            ):
+                raise ModelCompatibilityError(f"測站 {sid}/{h_key}/{best_name} 未符合 Test 排除契約")
+            rel_file = str(m_meta.get("file") or "").strip()
+            exp_file_sha = str(m_meta.get("sha256") or "").strip().lower()
+            if not rel_file or not exp_file_sha:
+                raise ModelCompatibilityError(f"測站 {sid}/{h_key}/{best_name} 缺少 file 或 sha256")
+            src_file = (src_base / rel_file).resolve()
+            if src_file.parent != src_base or not src_file.is_file():
+                raise ModelCompatibilityError(f"最佳模型檔案不存在或路徑不合法：{rel_file}")
+            file_bytes = src_file.read_bytes()
+            actual_file_sha = hashlib.sha256(file_bytes).hexdigest()
+            if actual_file_sha != exp_file_sha:
+                raise ModelCompatibilityError(
+                    f"最佳模型檔案 {rel_file} SHA256 不符（預期 {exp_file_sha}，實得 {actual_file_sha}）"
+                )
+            (dst_base / rel_file).write_bytes(file_bytes)
+            copied_count += 1
+            selected_by_h[h_key] = best_name
+            new_horizons[h_key] = {
+                "horizon_h": int(h_meta["horizon_h"]),
+                "selected_best_ml_model": best_name,
+                "models": {best_name: m_meta},
+            }
+
+        selected_stations[str(sid)] = {
+            "station_id": str(sid),
+            "station_name": st_meta.get("station_name"),
+            "canonical_series_sha256": st_meta.get("canonical_series_sha256"),
+            "selected_models_by_horizon": selected_by_h,
+            "horizons": new_horizons,
+        }
+
+    minimal_manifest = dict(manifest)
+    minimal_manifest["bundle_scope"] = "selected_best_only"
+    minimal_manifest["parent_bundle_manifest_sha256"] = parent_sha
+    minimal_manifest["selected_model_count"] = copied_count
+    minimal_manifest["stations"] = selected_stations
+
+    dst_manifest_path = dst_base / "bundle_manifest.json"
+    dst_manifest_path.write_text(
+        json.dumps(minimal_manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    dst_manifest_sha = hashlib.sha256(dst_manifest_path.read_bytes()).hexdigest()
+    return {
+        "bundle_dir": str(dst_base),
+        "bundle_manifest": str(dst_manifest_path),
+        "bundle_manifest_sha256": dst_manifest_sha,
+        "parent_bundle_manifest_sha256": parent_sha,
+        "model_version": manifest.get("model_version"),
+        "selected_model_count": copied_count,
+    }
+
+
 class PM25ForecastService:
     """W3／W4／W5 共用之版本化 PM2.5 1／3／6h 推論服務。
 
-    - 載入前強制驗證 bundle_manifest.json 版本、特徵規格與每個 .joblib 檔案 SHA256（僅限內部受信任產物）。
+    - 載入前強制驗證 bundle_manifest.json（可鎖定 expected_manifest_sha256）、特徵規格與每個 .joblib 檔案 SHA256（僅限內部受信任產物）。
+    - 支援完整封包與 `selected_only=True`（或 `bundle_scope="selected_best_only"` 精簡封包），僅載入各站×時距選定最佳模型並保留完整 SHA256 與契約檢核。
     - 推論時依 w3.inference_input.v1 契約強制校驗污染物、單位、hourly 平均窗、品質旗標、QC 門檻、重複時間與新鮮度。
     - 資料過期、稀疏、契約錯誤、缺測站模型或超時距時明確回傳 unavailable 與原因，絕不捏造數值。
     - 缺少 lag_0h 但仍在允許延遲門檻內時，明確揭露最新有效觀測時間、延遲時數與未單獨實測之誤差風險。
@@ -1255,18 +1367,38 @@ class PM25ForecastService:
         self,
         manifest: Mapping[str, Any],
         pipelines: Mapping[tuple[str, int, str], Pipeline],
+        *,
+        bundle_manifest_sha256: str | None = None,
+        selected_only_loaded: bool = False,
     ) -> None:
         self.manifest = dict(manifest)
         self._pipelines = dict(pipelines)
+        self.bundle_manifest_sha256 = bundle_manifest_sha256
+        self.selected_only_loaded = selected_only_loaded
 
     @classmethod
-    def load(cls, bundle_dir: Path | str) -> "PM25ForecastService":
+    def load(
+        cls,
+        bundle_dir: Path | str,
+        *,
+        selected_only: bool = False,
+        expected_manifest_sha256: str | None = None,
+    ) -> "PM25ForecastService":
         base = Path(bundle_dir).resolve()
         manifest_path = base / "bundle_manifest.json"
         if not manifest_path.is_file():
             raise ModelCompatibilityError(f"找不到模型封包清單：{manifest_path}")
 
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        manifest_bytes = manifest_path.read_bytes()
+        actual_manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+        if expected_manifest_sha256 is not None:
+            exp_msha = str(expected_manifest_sha256).strip().lower()
+            if not exp_msha or actual_manifest_sha != exp_msha:
+                raise ModelCompatibilityError(
+                    f"bundle_manifest.json SHA256 與核准鎖定值不符（預期 {exp_msha}，實得 {actual_manifest_sha}）"
+                )
+
+        manifest = json.loads(manifest_bytes.decode("utf-8-sig"))
         if manifest.get("artifact_schema_version") != MODEL_BUNDLE_SCHEMA_VERSION:
             raise ModelCompatibilityError(
                 f"模型封包 schema 版本不相容（預期 {MODEL_BUNDLE_SCHEMA_VERSION}，實得 {manifest.get('artifact_schema_version')}）"
@@ -1279,6 +1411,7 @@ class PM25ForecastService:
         if list(feat_schema.get("feature_names") or []) != list(FEATURE_NAMES):
             raise ModelCompatibilityError("模型封包特徵欄位順序或名稱與目前程式不相容")
 
+        effective_selected_only = bool(selected_only) or (manifest.get("bundle_scope") == "selected_best_only")
         pipelines: dict[tuple[str, int, str], Pipeline] = {}
         stations = manifest.get("stations")
         if not isinstance(stations, Mapping) or not stations:
@@ -1287,7 +1420,24 @@ class PM25ForecastService:
         for sid, st_meta in stations.items():
             for h_key, h_meta in (st_meta.get("horizons") or {}).items():
                 h_val = int(h_meta["horizon_h"])
-                for model_name, m_meta in (h_meta.get("models") or {}).items():
+                models_map = h_meta.get("models") or {}
+                best_name = str(h_meta.get("selected_best_ml_model") or "").strip()
+                if not best_name or best_name not in models_map:
+                    raise ModelCompatibilityError(f"測站 {sid}/{h_key} 缺少最佳模型 {best_name!r} 定義")
+
+                target_items = (
+                    [(best_name, models_map[best_name])]
+                    if effective_selected_only
+                    else list(models_map.items())
+                )
+                for model_name, m_meta in target_items:
+                    if (
+                        m_meta.get("fit_window_role") != "train_plus_validation_excluding_test"
+                        or m_meta.get("test_excluded") is not True
+                    ):
+                        raise ModelCompatibilityError(
+                            f"模型 {sid}/{h_key}/{model_name} 未符合 Train+Validation 排除 Test 契約"
+                        )
                     rel_file = m_meta.get("file")
                     expected_sha = m_meta.get("sha256")
                     if not rel_file or not expected_sha:
@@ -1296,13 +1446,18 @@ class PM25ForecastService:
                     if fpath.parent != base or not fpath.is_file():
                         raise ModelCompatibilityError(f"模型檔案不存在或路徑不合法：{rel_file}")
                     actual_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
-                    if actual_sha != expected_sha:
+                    if actual_sha != str(expected_sha).strip().lower():
                         raise ModelCompatibilityError(
                             f"模型檔案 {rel_file} SHA256 不符（預期 {expected_sha}，實得 {actual_sha}）"
                         )
                     pipelines[(str(sid), h_val, str(model_name))] = joblib.load(fpath)
 
-        return cls(manifest=manifest, pipelines=pipelines)
+        return cls(
+            manifest=manifest,
+            pipelines=pipelines,
+            bundle_manifest_sha256=actual_manifest_sha,
+            selected_only_loaded=effective_selected_only,
+        )
 
     def predict(
         self,

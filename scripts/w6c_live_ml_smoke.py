@@ -344,6 +344,7 @@ def run_w6c_live_ml_smoke(
     allow_custom_host: bool = False,
     station_id: str = DEFAULT_STATION_ID,
     expected_model_version: str | None = None,
+    expected_dataset_version: str | None = None,
     allow_synthetic_model_version: bool = False,
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
     requester: Callable[[str, str, Mapping[str, Any] | None, float], HttpResponseData] | None = None,
@@ -351,12 +352,14 @@ def run_w6c_live_ml_smoke(
     deployment_id: str | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """執行 W6c Production Live W3 ML 同源驗收（區分 blocked 未掛模型 / degraded 缺新鮮資料 / passed 真正實測通過 / failed 契約錯誤）。"""
+    """執行 W6c Production Live W3 ML 同源驗收（強制要求負責人鎖定 expected_model_version，絕不以非 synthetic 字串即判定通過）。"""
     normalized_url = validate_base_url(base_url, allow_custom_host=allow_custom_host)
     sid = validate_station_id(station_id)
     eff_timeout = validate_timeout(timeout_sec)
     executed_dt = (now_utc or datetime.now(UTC)).astimezone(UTC)
     active_requester = requester if requester is not None else default_http_requester
+    pinned_model_version = (expected_model_version or "").strip() or None
+    pinned_dataset_version = (expected_dataset_version or "").strip().lower() or None
 
     remaining_specs = [
         ("W6C_LIVE_FORECAST_1_3_6H", "POST", "/api/v1/forecast"),
@@ -374,6 +377,57 @@ def run_w6c_live_ml_smoke(
     live_forecast_passed = False
     live_activity_passed = False
     live_agent_passed = False
+
+    # 0. 前置門檻：未鎖定負責人核准之 expected_model_version 時不得宣稱正式模型驗收通過（回傳 blocked / exit 2）
+    if pinned_model_version is None:
+        cases.append(
+            W6cCaseResult(
+                case_id="W6C_MODEL_IDENTITY_PIN",
+                method="LOCAL",
+                path="--expected-model-version",
+                actual_http=None,
+                outcome="blocked",
+                elapsed_ms=0.0,
+                data_mode="live",
+                is_synthetic=False,
+                model_version=None,
+                trace_id=None,
+                excerpt={"expected_model_version": None},
+                diagnostics=[
+                    "expected_model_version_not_pinned：必須明確傳入負責人核准之 --expected-model-version（及選填 --expected-dataset-version），不可僅憑版本不含 synthetic 即判定 ml_live_verified=true。"
+                ],
+            )
+        )
+        for cid, mth, pth in [("W6C_LIVE_HEALTH", "GET", "/api/v1/health?mode=live")] + remaining_specs:
+            cases.append(_skipped_case(cid, mth, pth, "skipped_expected_model_version_not_pinned"))
+        return {
+            "schema_version": "w6c.live_ml_smoke.v1",
+            "executed_at_utc": executed_dt.isoformat(),
+            "executed_at_tst": executed_dt.astimezone(TST).isoformat(),
+            "base_url": normalized_url,
+            "station_id": sid,
+            "expected_model_version": None,
+            "expected_dataset_version": pinned_dataset_version,
+            "commit_sha": commit_sha or None,
+            "deployment_id": deployment_id or None,
+            "moenv_ready": False,
+            "model_bundle_ready": False,
+            "observed_model_version": None,
+            "ml_live_verified": False,
+            "overall_outcome": "blocked",
+            "summary": {
+                "total": len(cases),
+                "passed": 0,
+                "degraded": 0,
+                "failed": 0,
+                "blocked": 1,
+                "not_run": len(cases) - 1,
+            },
+            "cases": [asdict(c) for c in cases],
+        }
+
+    if not allow_synthetic_model_version and "synthetic" in pinned_model_version.lower():
+        raise ValueError("正式 W6c 驗收不可鎖定包含 'synthetic' 之測試模型版本")
 
     # 1. GET /api/v1/health?mode=live
     r_h, b_h, e_h = _fetch_and_parse(
@@ -461,6 +515,12 @@ def run_w6c_live_ml_smoke(
                 fc_status = b_fc.get("status")
                 fc_reason = str(b_fc.get("reason") or "")
                 forecasts = b_fc.get("forecasts") if isinstance(b_fc.get("forecasts"), list) else []
+                if str(b_fc.get("station_id") or "").strip() != sid:
+                    d_fc.append(f"forecast 頂層 station_id 預期 {sid!r}，實測 {b_fc.get('station_id')!r}")
+                fc_sources = b_fc.get("sources") if isinstance(b_fc.get("sources"), list) else []
+                fc_src_ids = {str(s.get("source_id")) for s in fc_sources if isinstance(s, Mapping) and s.get("source_id")}
+                if "AQX_P_13" not in fc_src_ids:
+                    d_fc.append(f"forecast sources 缺少 AQX_P_13（實測：{sorted(fc_src_ids)}）")
                 origin_dt = _parse_iso_utc(b_fc.get("origin_at_utc"))
                 if origin_dt is None or origin_dt.minute != 0 or origin_dt.second != 0:
                     d_fc.append(f"origin_at_utc 非合法整點 UTC：{b_fc.get('origin_at_utc')!r}")
@@ -471,6 +531,8 @@ def run_w6c_live_ml_smoke(
                         if not isinstance(item, Mapping):
                             d_fc.append("forecasts 包含非物件項目")
                             continue
+                        if str(item.get("station_id") or "").strip() != sid:
+                            d_fc.append(f"forecast 項目 station_id 預期 {sid!r}，實測 {item.get('station_id')!r}")
                         hh = item.get("horizon_hours")
                         if hh not in {1, 3, 6}:
                             d_fc.append(f"非允許預測時距：{hh!r}")
@@ -480,6 +542,8 @@ def run_w6c_live_ml_smoke(
                             d_fc.append("模型預測 is_official_aqi 必須為 false")
                         if item.get("unit") != "μg/m³":
                             d_fc.append(f"unit 預期 μg/m³，實測 {item.get('unit')!r}")
+                        if item.get("feature_schema_version") != "w3.features.v1":
+                            d_fc.append(f"feature_schema_version 預期 w3.features.v1，實測 {item.get('feature_schema_version')!r}")
                         mv = str(item.get("model_version") or "").strip()
                         if not mv or mv == "unknown":
                             d_fc.append("forecast 缺少有效 model_version")
@@ -487,8 +551,12 @@ def run_w6c_live_ml_smoke(
                             observed_model_version = mv
                             if not allow_synthetic_model_version and "synthetic" in mv.lower():
                                 d_fc.append(f"拒絕合成模型版本冒充正式 W3 模型：{mv!r}")
-                            if expected_model_version and mv != expected_model_version:
-                                d_fc.append(f"model_version 預期 {expected_model_version!r}，實測 {mv!r}")
+                            if mv != pinned_model_version:
+                                d_fc.append(f"model_version 與負責人核准鎖定值不符（預期 {pinned_model_version!r}，實測 {mv!r}）")
+                        if pinned_dataset_version:
+                            dv = str(item.get("dataset_version") or "").strip().lower()
+                            if dv != pinned_dataset_version:
+                                d_fc.append(f"dataset_version 與核准鎖定值不符（預期 {pinned_dataset_version!r}，實測 {dv!r}）")
                         t_dt = _parse_iso_utc(item.get("target_at"))
                         if origin_dt is not None and isinstance(hh, int):
                             if t_dt is None or t_dt != origin_dt + timedelta(hours=hh):
@@ -566,11 +634,16 @@ def run_w6c_live_ml_smoke(
                 mode, is_syn, trace_id = _check_live_envelope(r_a1, b_a1, d_a1)
                 exp1 = b_a1.get("exposure_estimate") if isinstance(b_a1.get("exposure_estimate"), Mapping) else {}
                 a1_status = b_a1.get("status")
+                if str(b_a1.get("station_id") or "").strip() != sid:
+                    d_a1.append(f"activity(1h) station_id 預期 {sid!r}，實測 {b_a1.get('station_id')!r}")
                 if r_a1.status_code == 200 and a1_status in {"ok", "partial"}:
                     if exp1.get("coverage_ratio") != 1.0 or exp1.get("verified_future_coverage_ratio") != 1.0:
                         d_a1.append(f"1h 活動預期 verified_future_coverage_ratio=1.0，實測 {exp1.get('verified_future_coverage_ratio')!r}")
                     if exp1.get("exposure_index_ug_h_m3") is None:
                         d_a1.append("1h 有驗證預測時 exposure_index_ug_h_m3 不可為 null")
+                    segs1 = exp1.get("segments") if isinstance(exp1.get("segments"), list) else []
+                    if not segs1 or f"model_pm25:{pinned_model_version}" not in str(segs1[0].get("concentration_source") or ""):
+                        d_a1.append(f"1h 活動濃度來源未綁定核准模型版本 {pinned_model_version!r}")
                     a1_outcome = "failed" if d_a1 else "passed"
                     act1_passed = a1_outcome == "passed"
                 elif r_a1.status_code == 503 and a1_status == "unavailable":
@@ -629,9 +702,16 @@ def run_w6c_live_ml_smoke(
                 mode, is_syn, trace_id = _check_live_envelope(r_a2, b_a2, d_a2)
                 exp2 = b_a2.get("exposure_estimate") if isinstance(b_a2.get("exposure_estimate"), Mapping) else {}
                 a2_status = b_a2.get("status")
+                if str(b_a2.get("station_id") or "").strip() != sid:
+                    d_a2.append(f"activity(2h) station_id 預期 {sid!r}，實測 {b_a2.get('station_id')!r}")
                 if r_a2.status_code == 200 and a2_status == "partial":
                     if exp2.get("coverage_ratio") != 0.5 or exp2.get("verified_future_coverage_ratio") != 0.5:
                         d_a2.append(f"2h 活動不得內插 +2h，coverage_ratio 必須為 0.5（實測 {exp2.get('coverage_ratio')!r}）")
+                    segs2 = exp2.get("segments") if isinstance(exp2.get("segments"), list) else []
+                    if len(segs2) < 2 or segs2[1].get("concentration_ug_m3") is not None:
+                        d_a2.append("2h 活動第 2 段未覆蓋時槽必須為 null（禁止內插）")
+                    if not segs2 or f"model_pm25:{pinned_model_version}" not in str(segs2[0].get("concentration_source") or ""):
+                        d_a2.append(f"2h 活動濃度來源未綁定核准模型版本 {pinned_model_version!r}")
                     a2_outcome = "failed" if d_a2 else "passed"
                     act2_passed = a2_outcome == "passed"
                 elif r_a2.status_code == 503 and a2_status == "unavailable":
@@ -696,12 +776,21 @@ def run_w6c_live_ml_smoke(
                     d_ag.append("缺少非空 trace_id")
                     trace_id = None
                 header_mode = r_ag.headers.get("x-airguard-data-mode")
-                mode = str(b_ag.get("data_mode") or header_mode or "") or None
-                if mode != "live":
-                    d_ag.append(f"Agent 回應 X-AirGuard-Data-Mode 必須為 'live'（實測：{mode!r}）")
-                is_syn = b_ag.get("is_synthetic") if isinstance(b_ag.get("is_synthetic"), bool) else False
-                if is_syn is True:
-                    d_ag.append("Live 模式 Agent 回應不可標示 is_synthetic=true")
+                if header_mode != "live":
+                    d_ag.append(f"Agent 回應 Header X-AirGuard-Data-Mode 必須明確為 'live'（實測：{header_mode!r}）")
+                mode = header_mode
+                # report.schema.json 主體不含 is_synthetic 欄位：不可將缺漏欄位冒認為 False；
+                # 若主體明確帶出 is_synthetic，必須為 False；同時核對 limitations 不含合成示範宣告
+                raw_ag_syn = b_ag.get("is_synthetic")
+                if "is_synthetic" in b_ag:
+                    if raw_ag_syn is not False:
+                        d_ag.append(f"Agent 回應 is_synthetic 不可為 {raw_ag_syn!r}")
+                    is_syn: bool | None = raw_ag_syn if isinstance(raw_ag_syn, bool) else None
+                else:
+                    is_syn = None
+                ag_lims = b_ag.get("limitations") if isinstance(b_ag.get("limitations"), list) else []
+                if any("synthetic_demo" in str(x).lower() or "合成示範" in str(x) for x in ag_lims):
+                    d_ag.append("Live 模式 Agent 回應 limitations 偵測到合成示範宣告（禁止混用 Synthetic）")
                 if _contains_secret_leak(r_ag.body_text) or _contains_secret_leak(
                     "\n".join(f"{k}: {v}" for k, v in r_ag.headers.items())
                 ):
@@ -715,9 +804,45 @@ def run_w6c_live_ml_smoke(
                     d_ag.append(f"Agent verification.passed 必須為 true（實測 {ver.get('passed')!r}）")
                 if not isinstance(b_ag.get("tool_trace"), list) or len(b_ag.get("tool_trace") or []) == 0:
                     d_ag.append("缺少非空 tool_trace")
+
+                # 核對 Agent 之官方來源、測站與模型版本一致性（無論 ok 或 partial，皆不可容許錯測站、錯版本或缺少來源）
+                ag_forecasts = b_ag.get("forecasts") if isinstance(b_ag.get("forecasts"), list) else []
+                ag_sources = b_ag.get("sources") if isinstance(b_ag.get("sources"), list) else []
+                ag_src_ids = {str(s.get("source_id")) for s in ag_sources if isinstance(s, Mapping) and s.get("source_id")}
+                ag_aqi = b_ag.get("official_aqi") if isinstance(b_ag.get("official_aqi"), Mapping) else None
+
+                if ag_aqi is not None:
+                    if str(ag_aqi.get("station_id") or "").strip() != sid:
+                        d_ag.append(f"Agent official_aqi.station_id 預期 {sid!r}，實測 {ag_aqi.get('station_id')!r}")
+                    if ag_aqi.get("source_id") != "AQX_P_432":
+                        d_ag.append(f"Agent official_aqi.source_id 預期 AQX_P_432，實測 {ag_aqi.get('source_id')!r}")
+
+                for afc in ag_forecasts:
+                    if not isinstance(afc, Mapping):
+                        d_ag.append("Agent forecasts 包含非物件項目")
+                        continue
+                    if str(afc.get("station_id") or "").strip() != sid:
+                        d_ag.append(f"Agent forecast station_id 預期 {sid!r}，實測 {afc.get('station_id')!r}")
+                    if str(afc.get("model_version") or "").strip() != pinned_model_version:
+                        d_ag.append(
+                            f"Agent forecast model_version 與鎖定值不符（預期 {pinned_model_version!r}，實測 {afc.get('model_version')!r}）"
+                        )
+                    if afc.get("horizon_hours") not in {1, 3, 6}:
+                        d_ag.append(f"Agent forecast 含非允許時距：{afc.get('horizon_hours')!r}")
+
+                if r_ag.status_code == 200 and ag_status in {"ok", "partial"}:
+                    for req_src in ("AQX_P_432", "AQX_P_13"):
+                        if req_src not in ag_src_ids:
+                            d_ag.append(f"Agent sources 缺少 {req_src}（實測：{sorted(ag_src_ids)}）")
+                if r_ag.status_code == 200 and ag_status == "ok":
+                    if ag_aqi is None:
+                        d_ag.append(f"Agent 正例缺少 official_aqi（station_id={sid!r}）")
+                    if len(ag_forecasts) < 2:
+                        d_ag.append(f"Agent 正例預期至少 2 筆預測，實測 {len(ag_forecasts)}")
+
                 if d_ag:
                     ag_outcome = "failed"
-                elif r_ag.status_code == 200 and ag_status == "ok" and len(b_ag.get("forecasts") or []) >= 2:
+                elif r_ag.status_code == 200 and ag_status == "ok" and len(ag_forecasts) >= 2:
                     ag_outcome = "passed"
                     live_agent_passed = True
                 elif r_ag.status_code in {200, 503} and ag_status in {"partial", "unavailable"}:
@@ -848,7 +973,9 @@ def run_w6c_live_ml_smoke(
         overall = "not_run"
 
     ml_live_verified = (
-        moenv_ready_flag
+        pinned_model_version is not None
+        and observed_model_version == pinned_model_version
+        and moenv_ready_flag
         and model_bundle_ready_flag
         and live_forecast_passed
         and live_activity_passed
@@ -864,6 +991,8 @@ def run_w6c_live_ml_smoke(
         "executed_at_tst": executed_dt.astimezone(TST).isoformat(),
         "base_url": normalized_url,
         "station_id": sid,
+        "expected_model_version": pinned_model_version,
+        "expected_dataset_version": pinned_dataset_version,
         "commit_sha": commit_sha or None,
         "deployment_id": deployment_id or None,
         "moenv_ready": moenv_ready_flag,
@@ -923,7 +1052,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--allow-custom-host", action="store_true")
     parser.add_argument("--station-id", default=DEFAULT_STATION_ID)
-    parser.add_argument("--expected-model-version", default=None)
+    parser.add_argument("--expected-model-version", default=None, help="必填（未填回 blocked）：負責人核准之正式模型版本（例：w3-v1-f25afb32-ffca6a0b）")
+    parser.add_argument("--expected-dataset-version", default=None, help="選填：核准之 Frozen Split Manifest SHA256")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC)
     parser.add_argument("--commit-sha", default=None)
     parser.add_argument("--deployment-id", default=None)
@@ -938,6 +1068,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_custom_host=args.allow_custom_host,
             station_id=args.station_id,
             expected_model_version=args.expected_model_version,
+            expected_dataset_version=args.expected_dataset_version,
             timeout_sec=args.timeout,
             commit_sha=args.commit_sha,
             deployment_id=args.deployment_id,

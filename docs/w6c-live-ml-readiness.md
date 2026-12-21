@@ -18,7 +18,7 @@
 | `w6a_production_synthetic_demo` | **`passed`** | [Run #48252207893](https://github.com/sam052003/AirGuard-AI/actions/runs/48252207893) 12/12 passed；[Run #48261195869](https://github.com/sam052003/AirGuard-AI/actions/runs/48261195869) `synthetic_only` 10/10 passed |
 | `w6b2_cloud_live_moenv_verified` | **`passed`** | [Run #48260623830](https://github.com/sam052003/AirGuard-AI/actions/runs/48260623830) 6/6 passed（`AQX_P_07`/`432`/`13` 全數 verified；`AQX_P_13` 實測滯後 `17.42h`） |
 | `w6c1_local_w3_bundle_preflight`（本機實測） | **`passed`（含 1 項跨平台 ABI 警示）** | 本機 `models/w3_taichung6/` 通過 `scripts/w6c_model_preflight.py --verify-load`：`w3-v1-f25afb32-ffca6a0b`、manifest SHA256 吻合、54/54 `.joblib` SHA256 通過、18/18 最佳模型齊全、`test_excluded=true`；**警示**：訓練環境為 Windows Python `3.14.3`，部署前須驗證 Linux Python `3.12` ABI |
-| `w6c1_offline_e2e_and_fusion_ci` | **`passed`** | Python 100 項（含 `tests/test_w6c_ml_readiness.py` 9 項）、Vitest 22 項、Playwright 4 組、ESLint／TypeScript／Build 全數通過（CI 僅使用純合成測試模型 `station_id=999`，絕不冒充臺中真實模型） |
+| `w6c1_offline_e2e_and_fusion_ci` | **`passed`** | Python 104 項（含 `tests/test_w6c_ml_readiness.py` 13 項）、Vitest 22 項、Playwright 4 組、ESLint／TypeScript／Build 全數通過（CI 僅使用純合成測試模型 `station_id=999` 與 6 站合成精選 18 檔契約測試，絕不冒充臺中真實模型） |
 | `w6c1_validation_freshness_gate_oof`（本機實測） | **`passed`（重建回測，非真實發布延遲）** | 以 6 站既有 Frozen Split Validation 進行 5 折無洩漏 OOF 評估（Test 密封），量化 `max_age<=2h, min_valid_24h>=6` 與缺 `lag_0h` 誤差衝擊（詳見第 4 節）；因無歷史發布時間戳，`production_expected_error_verified=false` |
 | `w6c2_cloud_model_artifact_delivery` | **`blocked`** | 須專案負責人審核交付方案（第 2.3 節）並於 Linux Python 3.12 容器驗證 ABI／數值一致後，方可於 W6c2 執行 |
 | `w6c2_live_hourly_persistence_feed` | **`blocked`** | 須專案負責人核准持久化逐時 `AQX_P_432` 快照儲存與每小時收集排程（第 3.3 節）；Serverless 行程記憶體無法跨實例持久保存 |
@@ -72,20 +72,24 @@ py scripts/w6c_model_preflight.py `
 > 1. 雖然 `requirements.lock.txt` 已鎖定與 manifest 相同的 `numpy==2.4.4`、`scipy==1.17.1`、`scikit-learn==1.7.2`、`joblib==1.5.3`、`xgboost==3.2.0`，但原始封包於 **Windows 64-bit Python `3.14.3`** 序列化，而 Vercel Production 執行 **Linux x86_64 Python `3.12`**。
 > 2. **W6c2 上線前必做**：必須於 Linux Python `3.12` 環境實測 `PM25ForecastService.load()` 與推論數值一致性（驗證無 pickle protocol／NumPy dtype／XGBoost 二進位不相容）；若出現版本不相容，應於 Linux Python `3.12` 依既有 `w2_frozen_split_manifest_taichung6.json` 與固定種子 `42` 重產受信任封包（**嚴格維持 Test 密封**），並更新鎖定 SHA256。
 
-### 2.3 Vercel Runtime 資源限制與兩種受控模型交付方案
+### 2.3 Vercel Runtime 資源限制、511.78 MB 實測修復與兩種受控模型交付方案
 
-依據既有 `air-guard-ai-pm7m` Vercel Fluid Compute 實測（見 `docs/w6-vercel-deployment.md` §4）：
-- **現況建置包**：Python 3.12 + 鎖定套件約 `490.58 MB`（Vercel Fluid Compute 自動最佳化後 `READY`）；Hobby 預設 **2 GB RAM / 1 vCPU**、`maxDuration = 30s`、`/tmp` 為短暫單實例儲存。
-- **不部署 54 檔全量封包（73.75 MiB 壓縮 / 235.49 MiB 解壓）**：推論實際僅需 18 個 `selected_best_ml_model`（壓縮僅 **`12.76 MiB`**、估算解壓 **`41.00 MiB`**），加上延遲載入（僅在請求 Live `/forecast` 時載入，不影響 Synthetic Demo 與 W6b Lite 端點冷啟動），記憶體與體積風險可控。
+依據 `air-guard-ai-pm7m` 實際 Vercel Preview 建置紀錄（2026-12-21）：
+- **先前記錄過期與實測超限根因**：2026-12-08 建置包為 `490.58 MB`；2026-12-21 於 PR #31 初版（Commit `6e38706`，Deployment `dpl_FG88pk8dTYmVyHHhgP7WVgfgzAdt`）實測因 PyPI `pyproject.toml` 寬鬆範圍解析更新，即使**尚未放入任何 `.joblib` 模型檔**，完整 ML＋Linux `nvidia-nccl-cu12`（`xgboost` 附帶約 `300+ MB` GPU 輪子）已膨脹至 **`511.78 MB`**，直接觸發 Vercel **`LAMBDA_SIZE_EXCEEDED`**（超過 `500 MB` 上限）。
+- **W6c1 最小安全修復（解除 500 MB 阻擋並保留 W6b2 Lite 效能）**：
+  - 依 `docs/w6-vercel-deployment.md` §4.2 備援策略，將 W3 ML 套件（`numpy`、`scipy`、`scikit-learn`、`joblib`、`xgboost`）移至 `pyproject.toml` 的 `[project.optional-dependencies].ml`，預設 `[project].dependencies` 僅保留核心 FastAPI／MOENV 執行期（`python-dotenv`、`fastapi`、`uvicorn`、`httpx`，合計約 **`~16–25 MB`**，距離 500 MB 上限具備 **`>470 MB` 容量餘裕**），並同步於 `vercel.json` 排除 `scripts/**`。
+  - GitHub Actions CI（`python-ci.yml`、`web-ci.yml`）改採 `python -m pip install -c requirements.lock.txt -e ".[ml]"`，完整保留單一 `requirements.lock.txt` 與全部 W1–W6c1 104 項測試（`Live` `/forecast` 於未安裝 ML 套件時安全降級回傳 `503 ml_runtime_not_installed`，W6a Synthetic Demo 與 W6b2 Live MOENV 全部 7 項端點完全不受影響）。
+- **精選 18 模型實作載入支援（已於 W6c1 補齊程式，非僅文件構想）**：
+  - `src/airguard/ml.py` 已實作 `export_selected_model_bundle()`（從 54 檔封包匯出僅含 18 檔最佳模型之最小封包，標記 `bundle_scope="selected_best_only"` 與 `parent_bundle_manifest_sha256`，並產出新版鎖定 `bundle_manifest.json` SHA256），同時 `PM25ForecastService.load(..., selected_only=True, expected_manifest_sha256=...)` 與 `scripts/w6c_model_preflight.py --selected-only` 皆已支援直接驗簽載入 18 檔精簡封包（磁碟僅 **`12.76 MiB`**、估算解壓 **`41.00 MiB`**，缺少非選定 36 檔不阻擋，缺少或竄改任一選定檔必 fail-closed）。
+  - `src/airguard/api/service.py` 支援透過環境變數 `AIRGUARD_MODEL_MANIFEST_SHA256` 與 `AIRGUARD_MODEL_LOAD_MODE=selected_only` 於啟動期強制鎖定核准之 Manifest SHA256。
 
-| 評估構面 | 方案 A（推薦 MVP）：**精選 18 模型私有 Artifact Store + 建置期／啟動期 SHA256 鎖定** | 方案 B：**精選 18 模型獨立推論服務（Stateless Container）** |
+| 評估構面 | 方案 A（推薦 MVP）：**Vercel CPU-only ML 執行期（`xgboost-cpu`）＋ 精選 18 模型私有 Artifact Store（SHA256 鎖定）** | 方案 B：**精選 18 模型獨立推論服務（Stateless Container）** |
 |---|---|---|
-| **交付方式** | 將精選 18 檔（`12.76 MiB`）壓縮為受控 tarball，存放於私有 GitHub Release Asset 或私有 Vercel Blob；於建置期或首次冷啟動以只讀權杖下載至 `/tmp`，**先核對環境變數鎖定之 `AIRGUARD_MODEL_MANIFEST_SHA256` 與逐檔 SHA256，全數吻合後始得反序列化** | 將 FastAPI + 18 模型封裝於獨立 Docker 容器（如 Cloud Run / Fly.io），固定 Python 3.12 Linux ABI，原 Vercel 前端改指該受控 HTTPS 後端或由後端轉呼叫 |
+| **如何符合 500 MB 限制** | W6c2 啟用 ML 時，以官方 CPU-only 輪子 `xgboost-cpu`（移除 Linux `nvidia-nccl-cu12` 約 `300+ MB` GPU 依賴）搭配 `numpy`/`scipy`/`scikit-learn`/`joblib` 與精選 18 檔（`12.76 MiB`），預估總體積約 **`~240–270 MB`**（低於 500 MB 上限，保留 >200 MB 餘裕）；未啟用前 Vercel 維持 `~20 MB` Lite 核心 | 將 FastAPI + 完整鎖定 ML + 18 模型封裝於獨立 Docker 容器（如 Cloud Run / Fly.io），不受 Vercel 500 MB Serverless 限制且鎖定 Linux Python 3.12 ABI |
+| **交付方式與 Manifest SHA 轉換** | 負責人於本機或受控建置流程呼叫 `export_selected_model_bundle()` 產生 18 檔精簡封包（記錄原 54 檔 `parent_bundle_manifest_sha256` 與新 18 檔 `bundle_manifest_sha256`），放於私有 GitHub Release Asset 或私有 Vercel Blob；部署端以 `AIRGUARD_MODEL_MANIFEST_SHA256` 驗簽後始得 `PM25ForecastService.load(selected_only=True)` | 同等 `export_selected_model_bundle()` ＋ `AIRGUARD_MODEL_MANIFEST_SHA256` 驗簽流程 |
 | **Git 倉庫影響** | **零二進位膨脹**（絕不提交 `.joblib` 進 Git） | 零 Git 膨脹 |
-| **費用與授權** | 私有 GitHub Release 建置期下載為 **$0**；私有 Vercel Blob 位於 Hobby 免費額度內（12.76 MiB << 免費配額），須專案負責人核准建立權杖 | 需新開雲端容器帳號與計費綁定（超出現行雙 Vercel 專案範圍） |
-| **冷啟動與延遲** | 建置期打包至受控部署目錄可免運行期下載；首次 Live `/forecast` 載入 18 模型約 1–2s；Synthetic Demo／W6b Lite 維持零 ML 匯入 | 容器常駐或低冷啟動，但新增跨雲網路跳轉與維運面 |
-| **安全性** | 無公開二進位 URL、嚴禁從未鎖定 SHA 之外部 URL 反序列化；`AIRGUARD_MODEL_BUNDLE_DIR` 僅指向經 preflight 驗證之本機目錄 | 同等 SHA256 驗簽要求，但多一組跨服務憑證管理 |
-| **回滾方式** | 移除 `AIRGUARD_MODEL_BUNDLE_DIR` 並 Redeploy（或 Vercel Instant Rollback），立即安全退回 W6b2 503 降級 | 切回原 Vercel 後端 |
+| **費用與授權** | 私有 GitHub Release 建置期下載為 **$0**；私有 Vercel Blob 位於 Hobby 免費額度內，須專案負責人核准建立權杖 | 需新開雲端容器帳號與計費綁定（超出現行雙 Vercel 專案範圍） |
+| **安全性與回滾** | 無公開二進位 URL、未鎖定 SHA 必遭拒絕；回滾僅需移除 `AIRGUARD_MODEL_BUNDLE_DIR`／`AIRGUARD_MODEL_MANIFEST_SHA256` 並 Redeploy 即可退回 W6b2 503 安全降級 | 同等驗簽要求，回滾為切回原 Vercel 後端 |
 
 > **W6c1 紀律**：本階段僅完成設計與預檢工具，**不建立任何私有儲存、不修改 Vercel Production 環境變數、不開放公開二進位連結**。
 
@@ -118,12 +122,16 @@ flowchart LR
 ### 3.3 逐列資料契約、去重優先序與衝突規則（已實作於 `src/airguard/live_history.py`）
 
 - **每列必備欄位**：`station_id`、`pollutant="PM2.5"`、`unit="μg/m³"`、`averaging_window="hourly"`、`observed_at_utc`（含時區整點 UTC）、`published_at_utc`（若有）、`retrieved_at_utc`（含時區 UTC）、`available_at_utc`（保守取 `max(published_at_utc, retrieved_at_utc)`）、`source_id ∈ {AQX_P_13, AQX_P_488, AQX_P_432}`、`quality_flag ∈ {ok, missing, invalid}`、`value_ug_m3`（`missing`/`invalid` 必為 `null`）、`fusion_version="w6c.hourly_fusion.v1"`。
-- **反洩漏雙時間邊界**：物理排除 `observed_at_utc > origin_at_utc` 及 `available_at_utc > as_of_utc`（防止事後發布之日更資料回滲至較早之預測起點）。
-- **重疊時槽決定性規則**：
+- **反洩漏雙時間邊界（Fail-closed）**：
+  - 強制 `observed_at_utc <= origin_at_utc` 且 `observed_at_utc <= as_of_utc`。
+  - 強制 `published_at_utc >= observed_at_utc`、`retrieved_at_utc >= observed_at_utc`，且呼叫端若傳入 `available_at_utc`，必須滿足 **`available_at_utc >= max(observed_at_utc, published_at_utc, retrieved_at_utc)`**；任何相互矛盾的時間戳立即 **fail-closed** 回傳 `status="unavailable"`（`contradictory_availability_timestamp`／`contradictory_provenance_timestamp`），防止以偽造 `available_at_utc` 繞過 as-of 洩漏防線。
+  - 任何 `available_at_utc`、`published_at_utc` 或 `retrieved_at_utc` 晚於 `as_of_utc` 的紀錄一律物理排除。
+- **重疊時槽決定性規則（完整 3×3 `ok`/`missing`/`invalid` 組合、與輸入順序無關、零 `assert`）**：
   1. **優先序**：`AQX_P_13`（1）＞ `AQX_P_488`（2）＞ `AQX_P_432`（3）。
-  2. **QC 不可逆覆寫**：若高權威來源（如 `AQX_P_13`）將該時槽標記為 `invalid`，不可被低權威即時快照的數值推翻，強制維持 `invalid`／`null` 並記入 `conflict_log`。
-  3. **一致去重**：兩來源數值差 `<= 0.1 μg/m³` 時保留高權威來源並記入 `dedup_log`；一方 `ok`、一方 `missing` 時保留 `ok` 並記錄來源。
-  4. **顯著衝突**：兩來源皆 `ok` 但差值 `> 0.1 μg/m³` 時，預設採 **`on_conflict="flag_invalid"`**，將該時槽設為 `quality_flag="invalid"`、`value_ug_m3=None`，並將雙方數值與來源完整記錄於 `conflict_log`（絕不靜默覆蓋）。
+  2. **高權威 QC `invalid` 不可推翻**：若高權威來源（如 `AQX_P_13`）將該時槽標記為 `invalid`，無論低權威來源為 `ok`/`missing`/`invalid` 一律維持 `invalid`／`null` 並記入 `conflict_log`。
+  3. **低權威 `invalid` 不得崩潰或覆蓋高權威 `ok`**：若高權威來源為 `ok` 而低權威快照為 `invalid`，安全保留高權威 `ok` 並將異常記錄於 `conflict_log`（`low_authority_invalid_ignored_for_authoritative_ok`）；若高權威為 `missing` 而低權威為 `invalid`，保留較嚴格之 `invalid`／`null`。
+  4. **同優先序 `ok` vs `invalid`**：一律 fail-closed 標記為 `invalid`／`null`（`conflict_same_priority_invalid_vs_ok`）。
+  5. **一致去重與顯著衝突**：兩來源 `ok` 差值 `<= 0.1 μg/m³` 保留高權威來源；差值 `> 0.1 μg/m³` 預設採 `flag_invalid`（`invalid`／`null`）並留存 `conflict_log`。
 
 ### 3.4 W6c2 持久化儲存候選評估（本階段未啟用，須負責人授權）
 
@@ -177,7 +185,7 @@ flowchart LR
 | `scripts/w6a_cloud_smoke.py` + `w6a-cloud-smoke.yml` | `synthetic_only` | **W6b2 與 W6c2 後常態回歸** | 10 項 Synthetic Demo 驗收，始終可重跑不誤報 |
 | `scripts/w6b_live_moenv_smoke.py` + `w6b-live-moenv-smoke.yml` | `w6b_no_model`（預設） | 歷史無模型階段（W6b2） | 6 案例（含無模型 `forecast`/`activity` 必回 503 守衛） |
 | `scripts/w6b_live_moenv_smoke.py` + `w6b-live-moenv-smoke.yml` | **`moenv_only`**（W6c1 新增） | **W6c2 部署正式模型後** | 4 案例（僅驗 `LIVE_HEALTH`＋`AQX_P_07`/`432`/`13`），避免 `model_bundle_ready=true` 造成 W6b 假失敗 |
-| **`scripts/w6c_live_ml_smoke.py` + `.github/workflows/w6c-live-ml-smoke.yml`**（W6c1 新增） | 專用 Live ML 7 案例 | **W6c2 正式啟用模型與新鮮資料後手動觸發** | 零金鑰、`workflow_dispatch` 專屬；檢驗 `model_bundle_ready=true`、1/3/6h 非合成預測、1h 100%／2h 50% 不內插活動估算、Rule-only Agent 與負向契約；優先序 `failed(1) > blocked(2) > degraded(3) > passed(0)` |
+| **`scripts/w6c_live_ml_smoke.py` + `.github/workflows/w6c-live-ml-smoke.yml`**（W6c1 新增） | 專用 Live ML 7 案例 | **W6c2 正式啟用模型與新鮮資料後手動觸發** | 零金鑰、`workflow_dispatch` 專屬；**強制要求負責人鎖定 `--expected-model-version`**（未提供一律回 `blocked` exit 2，絕不憑版本不含 `synthetic` 判定通過），並跨 `/forecast`、`/activity/estimate`、`/agent/query` 一致核對模型版本、測站 ID、官方來源與 Live Header；優先序 `failed(1) > blocked(2) > degraded(3) > passed(0)` |
 
 ### 5.2 W6c2 正式上線前置條件（目前尚缺／待負責人核准項目）
 

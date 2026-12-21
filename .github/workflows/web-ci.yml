@@ -36,8 +36,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install locked Python backend
-        run: python -m pip install -c requirements.lock.txt -e .
+      - name: Install locked Python backend (with ML extra for full offline verification)
+        run: python -m pip install -c requirements.lock.txt -e ".[ml]"
 
       - name: Install locked frontend dependencies (npm ci)
         working-directory: app

@@ -44,6 +44,11 @@ EXPECTED_ML_MODELS = ("ridge", "random_forest", "xgboost")
 VERCEL_TARGET_PYTHON_MINOR = "3.12"
 DEFAULT_BUNDLE_DIR = Path("models") / "w3_taichung6"
 EXPECTED_FIT_WINDOW_ROLE = "train_plus_validation_excluding_test"
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_valid_sha256_hex(val: Any) -> bool:
+    return isinstance(val, str) and bool(SHA256_HEX_RE.match(val.strip().lower()))
 
 
 @dataclass
@@ -136,6 +141,8 @@ def run_w6c_model_preflight(
     expected_model_version: str | None = None,
     expected_split_manifest_sha256: str | None = None,
     split_manifest_path: Path | str | None = None,
+    selected_only: bool = False,
+    allow_unpinned: bool = False,
     allow_synthetic: bool = False,
     verify_load: bool = False,
 ) -> dict[str, Any]:
@@ -288,15 +295,20 @@ def run_w6c_model_preflight(
             "diagnostics": diagnostics,
         }
 
-    # 1. Manifest SHA256 與模型版本核對
+    # 1. Manifest SHA256 與模型版本核對（嚴格區分檔案雜湊檢核 vs 負責人外部鎖定之可信 Manifest）
+    manifest_sha_pinned = False
+    model_version_pinned = False
     if expected_manifest_sha256:
         exp_msha = expected_manifest_sha256.strip().lower()
-        if manifest_sha != exp_msha:
+        if not _is_valid_sha256_hex(exp_msha):
+            _fail("MANIFEST_SHA256", f"參數 --expected-manifest-sha256 非合法 64 位小寫十六進位 SHA256：{exp_msha!r}")
+        elif manifest_sha != exp_msha:
             _fail("MANIFEST_SHA256", f"bundle_manifest.json SHA256 不符（預期 {exp_msha}，實測 {manifest_sha}）")
         else:
-            _pass("MANIFEST_SHA256", f"bundle_manifest.json SHA256 吻合（{manifest_sha}）")
+            manifest_sha_pinned = True
+            _pass("MANIFEST_SHA256", f"bundle_manifest.json SHA256 與負責人鎖定值吻合（{manifest_sha}）")
     else:
-        _pass("MANIFEST_SHA256", f"已計算 bundle_manifest.json SHA256（{manifest_sha}）")
+        _warn("MANIFEST_SHA256", f"未提供 --expected-manifest-sha256 進行外部鎖定；僅計算得本機雜湊 {manifest_sha}")
 
     schema_ver = manifest.get("artifact_schema_version")
     if schema_ver != MODEL_BUNDLE_SCHEMA_VERSION:
@@ -307,14 +319,23 @@ def run_w6c_model_preflight(
     model_version = str(manifest.get("model_version") or "").strip() or None
     if not model_version:
         _fail("MODEL_VERSION", "manifest 缺少非空 model_version")
-    elif expected_model_version and model_version != expected_model_version.strip():
-        _fail("MODEL_VERSION", f"model_version 預期 {expected_model_version!r}，實測 {model_version!r}")
+    elif expected_model_version:
+        if model_version != expected_model_version.strip():
+            _fail("MODEL_VERSION", f"model_version 預期 {expected_model_version!r}，實測 {model_version!r}")
+        else:
+            model_version_pinned = True
+            _pass("MODEL_VERSION", f"model_version 與負責人鎖定值吻合（{model_version}）")
     else:
-        _pass("MODEL_VERSION", f"model_version={model_version}")
+        _warn("MODEL_VERSION", f"未提供 --expected-model-version 進行外部鎖定（manifest 自述 {model_version}）")
 
-    # 2. Synthetic 防冒充檢查
+    manifest_pinned_by_owner = manifest_sha_pinned and model_version_pinned
+
+    # 2. Synthetic 防冒充與來源完整性／官方驗證三層分離檢查
     data_origin = str(manifest.get("data_origin") or "").strip().lower()
     is_synthetic_bundle = "synthetic" in data_origin or "synthetic" in (model_version or "").lower()
+    snapshot_integrity_flag = manifest.get("snapshot_integrity_verified") is True
+    official_origin_independently_verified = manifest.get("official_origin_independently_verified") is True
+
     if is_synthetic_bundle:
         if allow_synthetic:
             _warn(
@@ -327,11 +348,29 @@ def run_w6c_model_preflight(
                 f"拒絕合成模型封包通過正式預檢（data_origin={data_origin!r}）；不可將 Synthetic 模型冒充正式 W3 臺中模型。",
             )
     else:
-        _pass(
-            "DATA_ORIGIN",
-            f"data_origin={manifest.get('data_origin')!r}, snapshot_integrity_verified={manifest.get('snapshot_integrity_verified')!r}, "
-            f"official_origin_independently_verified={manifest.get('official_origin_independently_verified')!r}",
-        )
+        if not snapshot_integrity_flag:
+            _fail(
+                "SNAPSHOT_INTEGRITY_FLAG",
+                f"非合成正式模型封包之 snapshot_integrity_verified 必須為 true（實測 {manifest.get('snapshot_integrity_verified')!r}）",
+            )
+        else:
+            _pass(
+                "DATA_ORIGIN",
+                f"data_origin={manifest.get('data_origin')!r}, snapshot_integrity_verified=True, "
+                f"official_origin_independently_verified={official_origin_independently_verified!r}（絕不因 source_sha256s 非空就推論官方來源已獨立加密驗證）",
+            )
+
+    if not is_synthetic_bundle and not manifest_pinned_by_owner:
+        if allow_unpinned:
+            _warn(
+                "OWNER_MANIFEST_PIN",
+                "未同時鎖定 --expected-manifest-sha256 與 --expected-model-version；因顯式傳入 --allow-unpinned 僅作本機雜湊檢視，絕不可宣稱已通過正式部署信任鎖定。",
+            )
+        else:
+            _block(
+                "OWNER_MANIFEST_PIN",
+                "manifest_not_pinned_by_owner：正式模型預檢必須同時傳入負責人核准之 --expected-manifest-sha256 與 --expected-model-version，避免未鎖定 manifest 自述通過。",
+            )
 
     # 3. 42 維特徵規格與嚴格欄位順序驗證
     feat_schema = manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
@@ -345,28 +384,35 @@ def run_w6c_model_preflight(
     else:
         _pass("FEATURE_SCHEMA", f"{FEATURE_SCHEMA_VERSION}（{len(FEATURE_NAMES)} 維嚴格因果特徵順序完全一致）")
 
-    # 4. Frozen Split Manifest SHA256 與來源雜湊驗證
+    # 4. Frozen Split Manifest SHA256 與來源雜湊格式驗證
     bundle_split_sha = str(manifest.get("split_manifest_sha256") or "").strip().lower() or None
     if resolved_expected_split_sha:
-        if bundle_split_sha != resolved_expected_split_sha:
+        if not _is_valid_sha256_hex(bundle_split_sha) or bundle_split_sha != resolved_expected_split_sha:
             _fail(
                 "SPLIT_MANIFEST_SHA256",
                 f"split_manifest_sha256 不符（預期 {resolved_expected_split_sha}，實測 {bundle_split_sha}）",
             )
         else:
             _pass("SPLIT_MANIFEST_SHA256", f"split_manifest_sha256 與 Frozen Split Manifest 一致（{bundle_split_sha}）")
-    elif not is_synthetic_bundle and not bundle_split_sha:
-        _fail("SPLIT_MANIFEST_SHA256", "非合成正式模型封包缺少 split_manifest_sha256")
+    elif not is_synthetic_bundle:
+        if not _is_valid_sha256_hex(bundle_split_sha):
+            _fail("SPLIT_MANIFEST_SHA256", f"非合成正式模型封包之 split_manifest_sha256 非合法 64 位 SHA256（實測 {bundle_split_sha!r}）")
+        else:
+            _pass("SPLIT_MANIFEST_SHA256", f"split_manifest_sha256={bundle_split_sha}")
     else:
         _pass("SPLIT_MANIFEST_SHA256", f"split_manifest_sha256={bundle_split_sha}")
 
     source_shas = manifest.get("source_sha256s") if isinstance(manifest.get("source_sha256s"), list) else []
     if not source_shas:
         _fail("SOURCE_SHA256S", "manifest 缺少非空 source_sha256s")
+    elif not all(_is_valid_sha256_hex(s) for s in source_shas):
+        _fail("SOURCE_SHA256S", "source_sha256s 包含格式無效之非 64 位十六進位 SHA256")
     else:
-        _pass("SOURCE_SHA256S", f"包含 {len(source_shas)} 筆來源快照 SHA256")
+        _pass("SOURCE_SHA256S", f"包含 {len(source_shas)} 筆格式有效之來源快照 SHA256（僅代表快照雜湊格式，不等同官方來源獨立簽章驗證）")
 
-    # 5. 測站 × 時距覆蓋、Test 密封證據、所有 .joblib SHA256 與檔案體積統計
+    # 5. 測站 × 時距覆蓋、Test 密封證據、.joblib SHA256 與檔案體積統計（支援 full 與 selected_only 雙模式）
+    bundle_scope = str(manifest.get("bundle_scope") or "all_candidate_models")
+    effective_selected_only = bool(selected_only) or (bundle_scope == "selected_best_only")
     stations_map = manifest.get("stations") if isinstance(manifest.get("stations"), Mapping) else {}
     station_horizon_coverage: list[dict[str, Any]] = []
     base_resolved = bdir.resolve()
@@ -420,7 +466,12 @@ def run_w6c_model_preflight(
             pair_val_mae = None
             pair_val_skill = None
 
-            for m_name, m_meta in models_dict.items():
+            target_models = (
+                [(selected_best, models_dict[selected_best])]
+                if (effective_selected_only and selected_best in models_dict)
+                else list(models_dict.items())
+            )
+            for m_name, m_meta in target_models:
                 expected_file_count += 1
                 if not isinstance(m_meta, Mapping):
                     _fail("MODEL_ENTRY", f"測站 {sid}/{h_key}/{m_name} 模型項目非物件")
@@ -435,8 +486,8 @@ def run_w6c_model_preflight(
 
                 rel_file = str(m_meta.get("file") or "").strip()
                 exp_sha = str(m_meta.get("sha256") or "").strip().lower()
-                if not rel_file or not exp_sha:
-                    _fail("MODEL_FILE_METADATA", f"測站 {sid}/{h_key}/{m_name} 缺少 file 或 sha256")
+                if not rel_file or not _is_valid_sha256_hex(exp_sha):
+                    _fail("MODEL_FILE_METADATA", f"測站 {sid}/{h_key}/{m_name} 缺少 file 或非合法 64 位 sha256")
                     continue
                 # 防止路徑穿越
                 if "/" in rel_file or "\\" in rel_file or ".." in rel_file:
@@ -545,13 +596,30 @@ def run_w6c_model_preflight(
                 _block("VERIFY_LOAD_RUNTIME", "目前環境未安裝 scikit-learn／xgboost 等 ML 推論套件，無法執行 --verify-load。")
             else:
                 try:
-                    svc = PM25ForecastService.load(bdir)
+                    svc = PM25ForecastService.load(
+                        bdir,
+                        selected_only=effective_selected_only,
+                        expected_manifest_sha256=expected_manifest_sha256,
+                    )
                     loaded_count = len(svc._pipelines)
                     load_verified = True
-                    _pass("VERIFY_LOAD", f"PM25ForecastService.load() 成功反序列化 {loaded_count} 個內部受信任模型管線")
+                    _pass(
+                        "VERIFY_LOAD",
+                        f"PM25ForecastService.load(selected_only={effective_selected_only}) 成功反序列化 {loaded_count} 個內部受信任模型管線",
+                    )
                 except (ModelCompatibilityError, OSError, ValueError, RuntimeError) as exc:
                     load_verified = False
                     _fail("VERIFY_LOAD", f"PM25ForecastService.load() 載入失敗：{type(exc).__name__}")
+
+    file_integrity_verified = (
+        sha_mismatch_count == 0
+        and missing_file_count == 0
+        and test_excluded_violations == 0
+        and verified_file_count == expected_file_count
+        and expected_file_count > 0
+        and selected_best_models_ok == expected_pairs
+        and (is_synthetic_bundle or snapshot_integrity_flag)
+    )
 
     # 整體狀態優先序：failed > blocked > ready
     if has_failure:
@@ -559,10 +627,15 @@ def run_w6c_model_preflight(
         reason = "preflight_contract_or_integrity_failed"
     elif has_block:
         overall_status = "blocked"
-        reason = "preflight_blocked"
+        reason = "manifest_not_pinned_by_owner" if (not is_synthetic_bundle and not manifest_pinned_by_owner) else "preflight_blocked"
     else:
         overall_status = "ready"
-        reason = "verified_synthetic_test_bundle" if is_synthetic_bundle else "verified_trusted_w3_bundle"
+        if is_synthetic_bundle:
+            reason = "verified_synthetic_test_bundle"
+        elif manifest_pinned_by_owner:
+            reason = "verified_pinned_w3_bundle"
+        else:
+            reason = "unpinned_local_integrity_only_not_production_trusted"
 
     size_summary = {
         "bundle_manifest_bytes": manifest_bytes,
@@ -586,7 +659,11 @@ def run_w6c_model_preflight(
         "reason": reason,
         "model_artifact_present": True,
         "is_synthetic_bundle": is_synthetic_bundle,
+        "bundle_scope": "selected_best_only" if effective_selected_only else "all_candidate_models",
+        "file_integrity_verified": file_integrity_verified,
+        "manifest_pinned_by_owner": manifest_pinned_by_owner,
         "bundle_manifest_sha256": manifest_sha,
+        "parent_bundle_manifest_sha256": manifest.get("parent_bundle_manifest_sha256"),
         "model_version": model_version,
         "artifact_schema_version": schema_ver,
         "feature_schema_version": feat_ver,
@@ -594,8 +671,8 @@ def run_w6c_model_preflight(
         "split_manifest_sha256": bundle_split_sha,
         "source_sha256s": [str(s) for s in source_shas],
         "data_origin": manifest.get("data_origin"),
-        "snapshot_integrity_verified": manifest.get("snapshot_integrity_verified"),
-        "official_origin_independently_verified": manifest.get("official_origin_independently_verified"),
+        "snapshot_integrity_verified": snapshot_integrity_flag,
+        "official_origin_independently_verified": official_origin_independently_verified,
         "load_verified": load_verified,
         "manifest_runtime": dict(manifest_runtime),
         "current_runtime": current_runtime,
@@ -617,6 +694,10 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         f"- **Status**: **`{report['status']}`**（reason: `{report['reason']}`）",
         f"- **Model Artifact Present**: `{report['model_artifact_present']}`",
         f"- **Is Synthetic Bundle**: `{report.get('is_synthetic_bundle')}`",
+        f"- **Bundle Scope**: `{report.get('bundle_scope') or 'unknown'}`",
+        f"- **File Integrity Verified (SHA256 + Schema)**: `{report.get('file_integrity_verified')}`",
+        f"- **Manifest Pinned by Owner (SHA256 + Version)**: `{report.get('manifest_pinned_by_owner')}`",
+        f"- **Official Origin Independently Verified**: `{report.get('official_origin_independently_verified')}`",
         f"- **Model Version**: `{report.get('model_version') or 'unavailable'}`",
         f"- **Bundle Manifest SHA256**: `{report.get('bundle_manifest_sha256') or 'unavailable'}`",
         f"- **Frozen Split Manifest SHA256**: `{report.get('split_manifest_sha256') or 'unavailable'}`",
@@ -689,6 +770,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-model-version", default=None, help="選填：預期 model_version")
     parser.add_argument("--expected-split-manifest-sha256", default=None, help="選填：預期 Frozen Split Manifest SHA256")
     parser.add_argument("--split-manifest", default=None, help="選填：既有 Frozen Split Manifest 路徑（自動計算 SHA256 比對）")
+    parser.add_argument("--selected-only", action="store_true", help="僅驗證並載入各站×時距選定最佳模型（適用於精選 18 模型部署封包）")
+    parser.add_argument("--allow-unpinned", action="store_true", help="僅供本機唯讀檢視：允許未外部鎖定 Manifest SHA／版本（仍標記 manifest_pinned_by_owner=false）")
     parser.add_argument("--allow-synthetic", action="store_true", help="僅供離線契約測試：允許驗證合成模型封包（仍標記 is_synthetic_bundle=true）")
     parser.add_argument("--verify-load", action="store_true", help="於 SHA256 全部通過後呼叫 PM25ForecastService.load() 驗證反序列化")
     parser.add_argument("--json-out", default=None, help="選填：輸出 JSON 報告路徑")
@@ -704,6 +787,8 @@ def main(argv: list[str] | None = None) -> int:
             expected_model_version=args.expected_model_version,
             expected_split_manifest_sha256=args.expected_split_manifest_sha256,
             split_manifest_path=args.split_manifest,
+            selected_only=args.selected_only,
+            allow_unpinned=args.allow_unpinned,
             allow_synthetic=args.allow_synthetic,
             verify_load=args.verify_load,
         )

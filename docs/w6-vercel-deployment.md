@@ -12,7 +12,7 @@
 
 | 驗證項目 | 狀態 | 說明 |
 |---|---|---|
-| `synthetic_ci`（Python + Web + Playwright E2E） | **`passed`（本機與 GitHub Actions 通過）** | Python 100 項（含 W6 Vercel 部署 7 項 ＋ `test_w6a_cloud_smoke.py` 7 項 ＋ `test_w6b_live_moenv.py` 11 項 ＋ `test_w6c_ml_readiness.py` 9 項）、Vitest 22 項、Playwright E2E 4 組 |
+| `synthetic_ci`（Python + Web + Playwright E2E） | **`passed`（本機與 GitHub Actions 通過）** | Python 104 項（含 W6 Vercel 部署 7 項 ＋ `test_w6a_cloud_smoke.py` 7 項 ＋ `test_w6b_live_moenv.py` 11 項 ＋ `test_w6c_ml_readiness.py` 13 項）、Vitest 22 項、Playwright E2E 4 組 |
 | `vercel_backend_build`（`air-guard-ai-pm7m`） | **`passed`（Production READY）** | Python 3.12 / `uv` / `pyproject.toml` 建置成功（自動依賴最佳化完成，無須手動設定 `VERCEL_SUPPORT_LARGE_FUNCTIONS`），`GET /openapi.json` 與 `/docs` 皆 HTTP 200 |
 | `vercel_production_get_verified`（`https://air-guard-ai-mu.vercel.app`） | **`passed`（2026-12-09 實測 5/5）** | 透過正式前端同源網域實測 `GET /health`（demo＋live degraded）、`/stations`（臺中 6 站）、`/aqi`、`/history`（24 筆含 1 缺值 `partial`）全數通過 |
 | `vercel_production_post_verified`（`https://air-guard-ai-mu.vercel.app`） | **`passed`（2026-12-09 實測 4 POST ＋ 3 負向契約）** | 透過 `scripts/w6a_cloud_smoke.py` 實測 `POST /forecast`（1/3/6h）、`POST /activity/estimate`（1h 100% ＋ 2h 50% 不插值）、`POST /agent/query`（Rule-only + `verify_output=true` + 7 tools）及 422/503 負向契約全數通過 |
@@ -83,11 +83,11 @@ flowchart LR
    - `maxDuration: 30`（秒）：位於 Vercel Hobby（上限 300s）與 Pro 安全區間，並留有足夠餘裕給 10 秒工具逾時與 Agent 編排。
    - **刻意不設定 `functions["api/index.py"].memory`**：Vercel 官方文件明確規定 **Fluid Compute 啟用時不支援在 `vercel.json` 設定 `memory`**（否則建置期會產生警告或錯誤）；CPU／記憶體改由 Vercel Dashboard（**Settings → Functions → Function CPU / Memory**）管理，Hobby 方案採預設配置（2 GB / 1 vCPU）。
    - `pyproject.toml` 的 `[tool.vercel].entrypoint` 採官方 `module:variable` 格式（`api.index:app`，搭配 `api/__init__.py` 與 `api/index.py`）；**根目錄 `vercel.json` 刻意不設定 `rewrites`**，由 Vercel FastAPI Backend Framework 原生將所有請求原始路徑直接送入 FastAPI ASGI router。
-3. **Vercel Python 建置體積實測與平台行為（已移除過期環境變數建議）**：
-   - 因本專案遵循單一 `requirements.lock.txt` 與 `pyproject.toml` 完整相容原則，Vercel 使用 `uv` 讀取 `pyproject.toml` 時會安裝完整 ML 套件（Lazy Import 僅降低執行期冷啟動延遲與 RAM，**無法縮減**建置包體積）。
-   - 2026-12-08 於 `air-guard-ai-pm7m` 實測 Build Logs：`Bundle size (490.58 MB) exceeds the standard size; optimizing dependencies.` 並由 Vercel Fluid Compute 平台自動完成最佳化、成功進入 `READY`。
-   - **重要更正（移除無效環境變數）**：先前初版文件曾建議手動加入 `VERCEL_SUPPORT_LARGE_FUNCTIONS=1`，但實測於 Vercel Dashboard 新增時遭平台判定為無效環境變數；現行 Vercel Fluid Compute Python Runtime **不需**也**不應**設定該環境變數即可正常建置部署。
-   - **備援方案**：若未來因依賴增長而觸發 Vercel 封包大小限制，可另開精準 PR 將 ML 套件移至 `pyproject.toml` 的 `[project.optional-dependencies] ml`，並同步更新 CI 安裝指令為 `pip install -c requirements.lock.txt -e ".[ml]"`（不破壞現行單一安裝指令）。
+3. **Vercel Python 建置體積實測與 500 MB 超限修復（2026-12-21 已啟用 `[project.optional-dependencies].ml` 分離）**：
+   - 2026-12-08 於 `air-guard-ai-pm7m` 實測 Build Logs 為 `490.58 MB`；但 2026-12-21 於 PR #31（`6e38706`）因 PyPI 依賴微升，未含模型檔即膨脹至 **`511.78 MB`**，觸發 **`LAMBDA_SIZE_EXCEEDED`**（超過 500 MB 上限）。
+   - **已套用精準修復**：將 W3 ML 套件（`numpy`、`scipy`、`scikit-learn`、`joblib`、`xgboost`＋Linux `nvidia-nccl-cu12`）移至 `pyproject.toml` `[project.optional-dependencies].ml`，預設 `[project].dependencies` 僅保留核心 FastAPI／MOENV 執行期（`~16–25 MB`，距離 500 MB 上限具備 `>470 MB` 餘裕），並同步更新 CI 安裝指令為 `python -m pip install -c requirements.lock.txt -e ".[ml]"` 及於 `vercel.json` 排除 `scripts/**`。
+   - **重要更正（移除無效環境變數）**：現行 Vercel Fluid Compute Python Runtime **不需**也**不應**設定 `VERCEL_SUPPORT_LARGE_FUNCTIONS=1`。
+   - **W6c2 模型上線時之 ML 執行期策略**：見 [docs/w6c-live-ml-readiness.md](w6c-live-ml-readiness.md) §2.3（以 CPU-only `xgboost-cpu` 移除 Linux `nvidia-nccl-cu12` 約 300 MB GPU 依賴搭配精選 18 模型 `12.76 MiB`，或採獨立容器部署）。
 
 ### 4.3 真實雲端 404 根因紀錄與 Hotfix（Issue #21，2026-12-08）
 

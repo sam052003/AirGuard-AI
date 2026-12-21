@@ -24,7 +24,13 @@ from airguard.live_history import (
     evaluate_freshness_gate_on_oof_samples,
     fuse_hourly_pm25_observations,
 )
-from airguard.ml import PM25ForecastService, evaluate_station_ml, save_model_bundle
+from airguard.ml import (
+    ModelCompatibilityError,
+    PM25ForecastService,
+    evaluate_station_ml,
+    export_selected_model_bundle,
+    save_model_bundle,
+)
 from airguard.moenv import TW, UTC, parse_aqi
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -144,13 +150,23 @@ def _make_hourly_series(
     end_utc: datetime,
     hours: int = 48,
     source_id: str = "AQX_P_13",
-    retrieved_at_utc: datetime = FIXED_NOW_UTC,
+    retrieved_at_utc: datetime | None = None,
     base_val: float = 16.0,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     start = end_utc - timedelta(hours=hours - 1)
     for i in range(hours):
         dt = start + timedelta(hours=i)
+        if retrieved_at_utc is not None:
+            ret_dt = max(retrieved_at_utc, dt)
+        elif source_id == "AQX_P_432":
+            # 模擬每小時持久化快照：於觀測整點後 10 分鐘擷取入庫
+            ret_dt = dt + timedelta(minutes=10)
+        else:
+            # 模擬 AQX_P_13 每日批次於查詢前 1 小時取得
+            ret_dt = max(FIXED_NOW_UTC - timedelta(hours=1), dt)
+        pub_dt = dt if source_id == "AQX_P_432" else None
+        avail_dt = max(pub_dt, ret_dt) if pub_dt is not None else ret_dt
         rows.append(
             {
                 "source_id": source_id,
@@ -161,9 +177,9 @@ def _make_hourly_series(
                 "unit": "μg/m³",
                 "quality_flag": "ok",
                 "observed_at_utc": dt.isoformat(),
-                "published_at_utc": dt.isoformat() if source_id == "AQX_P_432" else None,
-                "retrieved_at_utc": retrieved_at_utc.isoformat(),
-                "available_at_utc": (dt + timedelta(minutes=10)).isoformat(),
+                "published_at_utc": pub_dt.isoformat() if pub_dt is not None else None,
+                "retrieved_at_utc": ret_dt.isoformat(),
+                "available_at_utc": avail_dt.isoformat(),
                 "averaging_window": "hourly",
             }
         )
@@ -373,7 +389,7 @@ class W6cModelReadinessTests(unittest.TestCase):
             "unit": "μg/m³",
             "quality_flag": "ok",
             "observed_at_utc": overlap_ts,
-            "retrieved_at_utc": FIXED_NOW_UTC.isoformat(),
+            "retrieved_at_utc": (FIXED_NOW_UTC - timedelta(hours=1)).isoformat(),
             "available_at_utc": (FIXED_NOW_UTC - timedelta(hours=1)).isoformat(),
             "averaging_window": "hourly",
         }
@@ -605,10 +621,11 @@ class W6cModelReadinessTests(unittest.TestCase):
             self.assertGreaterEqual(len(b_ag["forecasts"]), 2)
             self.assertEqual(b_ag["forecasts"][0]["model_version"], self.bundle_meta["model_version"])
 
-            # 4) W6c Live Smoke 離線驗證（允許合成測試版號做契約測試）
+            # 4) W6c Live Smoke 離線驗證（必須鎖定核准模型版本，並僅於測試顯式允許合成版號）
             w6c_rep = self.w6c_smoke.run_w6c_live_ml_smoke(
                 base_url="https://air-guard-ai-mu.vercel.app",
                 station_id=SYNTH_STATION_ID,
+                expected_model_version=self.bundle_meta["model_version"],
                 allow_synthetic_model_version=True,
                 requester=self._build_requester_for_app(api, self.w6c_smoke),
                 now_utc=FIXED_NOW_UTC,
@@ -669,6 +686,7 @@ class W6cModelReadinessTests(unittest.TestCase):
                 # W6c smoke 在未就緒時必回 blocked (exit 2) 且 ml_live_verified=False
                 w6c_blk = self.w6c_smoke.run_w6c_live_ml_smoke(
                     base_url="https://air-guard-ai-mu.vercel.app",
+                    expected_model_version="w3-v1-f25afb32-ffca6a0b",
                     requester=self._build_requester_for_app(api, self.w6c_smoke),
                     now_utc=FIXED_NOW_UTC,
                 )
@@ -715,7 +733,16 @@ class W6cModelReadinessTests(unittest.TestCase):
         with patch.object(self.w6c_smoke, "default_http_requester", side_effect=mixed_req):
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = self.w6c_smoke.main(["--base-url", "https://air-guard-ai-mu.vercel.app", "--format", "json"])
+                rc = self.w6c_smoke.main(
+                    [
+                        "--base-url",
+                        "https://air-guard-ai-mu.vercel.app",
+                        "--expected-model-version",
+                        "w3-v1-f25afb32-ffca6a0b",
+                        "--format",
+                        "json",
+                    ]
+                )
         self.assertEqual(rc, 1)
         rep = json.loads(buf.getvalue())
         self.assertEqual(rep["overall_outcome"], "failed")
@@ -772,6 +799,8 @@ class W6cModelReadinessTests(unittest.TestCase):
                             "https://air-guard-ai-mu.vercel.app",
                             "--station-id",
                             SYNTH_STATION_ID,
+                            "--expected-model-version",
+                            "w3-v1-f25afb32-ffca6a0b",
                             "--format",
                             "json",
                         ]
@@ -784,6 +813,375 @@ class W6cModelReadinessTests(unittest.TestCase):
         fc_case = next(c for c in rep["cases"] if c["case_id"] == "W6C_LIVE_FORECAST_1_3_6H")
         self.assertEqual(fc_case["outcome"], "degraded")
         self.assertEqual(fc_case["actual_http"], 503)
+
+    # ------------------------------------------------------------------
+    # 4. Round 1 Review Regression Tests (BLOCKER 2, BLOCKER 3, HIGH 4, HIGH 5)
+    # ------------------------------------------------------------------
+    def test_live_hourly_fusion_full_3x3_quality_cross_product_both_orders_no_assert(self):
+        """BLOCKER 2 回歸：涵蓋 ok/missing/invalid 全部 3×3 組合、正反輸入順序與同優先序衝突，絕不拋出 AssertionError。"""
+        ts = (FIXED_ORIGIN_UTC - timedelta(hours=3)).isoformat()
+        ret = (FIXED_NOW_UTC - timedelta(hours=1)).isoformat()
+
+        def _rec(src: str, flag: str, val: float | None):
+            return {
+                "source_id": src,
+                "station_id": "32",
+                "pollutant": "PM2.5",
+                "value_ug_m3": val,
+                "unit": "μg/m³",
+                "quality_flag": flag,
+                "observed_at_utc": ts,
+                "retrieved_at_utc": ret,
+                "available_at_utc": ret,
+                "averaging_window": "hourly",
+            }
+
+        # 跨優先序（AQX_P_13 高權威 vs AQX_P_432 低權威）全部 9 組 × 2 種輸入順序 = 18 組
+        cross_cases = [
+            (("ok", 20.0), ("ok", 20.0), "ok", 20.0, "AQX_P_13"),
+            (("ok", 20.0), ("ok", 35.0), "invalid", None, "AQX_P_13"),  # 顯著衝突 -> flag_invalid
+            (("ok", 20.0), ("missing", None), "ok", 20.0, "AQX_P_13"),
+            (("ok", 20.0), ("invalid", None), "ok", 20.0, "AQX_P_13"),  # BLOCKER 2 關鍵情境：低權威 invalid 不得崩潰或覆蓋高權威 ok
+            (("missing", None), ("ok", 18.0), "ok", 18.0, "AQX_P_432"),
+            (("missing", None), ("missing", None), "missing", None, "AQX_P_13"),
+            (("missing", None), ("invalid", None), "invalid", None, "AQX_P_432"),
+            (("invalid", None), ("ok", 18.0), "invalid", None, "AQX_P_13"),  # 高權威 QC invalid 必勝
+            (("invalid", None), ("missing", None), "invalid", None, "AQX_P_13"),
+            (("invalid", None), ("invalid", None), "invalid", None, "AQX_P_13"),
+        ]
+        for (f1, v1), (f2, v2), exp_flag, exp_val, exp_src in cross_cases:
+            r_high = _rec("AQX_P_13", f1, v1)
+            r_low = _rec("AQX_P_432", f2, v2)
+            for order_name, pair in (("high_first", [r_high, r_low]), ("low_first", [r_low, r_high])):
+                with self.subTest(case=f"{f1}_vs_{f2}_{order_name}"):
+                    out = fuse_hourly_pm25_observations(
+                        station_id="32",
+                        origin_at_utc=FIXED_ORIGIN_UTC,
+                        as_of_utc=FIXED_NOW_UTC,
+                        records=pair,
+                    )
+                    self.assertEqual(out["status"], "ok")
+                    self.assertEqual(len(out["observations"]), 1)
+                    obs = out["observations"][0]
+                    self.assertEqual(obs["quality_flag"], exp_flag)
+                    self.assertEqual(obs["value_ug_m3"], exp_val)
+                    self.assertEqual(obs["source_id"], exp_src)
+
+        # 同優先序（同來源 AQX_P_432）：ok vs invalid 兩順序皆必 fail-closed 為 invalid/null
+        for order_name, pair in (
+            ("same_ok_then_invalid", [_rec("AQX_P_432", "ok", 19.0), _rec("AQX_P_432", "invalid", None)]),
+            ("same_invalid_then_ok", [_rec("AQX_P_432", "invalid", None), _rec("AQX_P_432", "ok", 19.0)]),
+        ):
+            with self.subTest(case=order_name):
+                out = fuse_hourly_pm25_observations(
+                    station_id="32",
+                    origin_at_utc=FIXED_ORIGIN_UTC,
+                    as_of_utc=FIXED_NOW_UTC,
+                    records=pair,
+                )
+                self.assertEqual(out["status"], "ok")
+                self.assertEqual(out["observations"][0]["quality_flag"], "invalid")
+                self.assertIsNone(out["observations"][0]["value_ug_m3"])
+
+    def test_live_hourly_fusion_rejects_contradictory_availability_and_as_of_lookahead(self):
+        """BLOCKER 3 回歸：available_at_utc 早於 published_at/retrieved_at/observed_at 或未來可得時間必須 fail-closed。"""
+        as_of = datetime(2026, 12, 21, 15, 30, 0, tzinfo=UTC)
+        origin = datetime(2026, 12, 21, 15, 0, 0, tzinfo=UTC)
+        obs_ts = datetime(2026, 12, 21, 14, 0, 0, tzinfo=UTC)
+
+        # 情境 A（Review 原例）：published=16:00Z, retrieved=16:05Z，但呼叫端偽報 available=15:00Z <= as_of=15:30Z -> 必須 fail-closed 拒絕
+        contradictory_cases = [
+            (
+                "available_before_published_and_retrieved",
+                {
+                    "source_id": "AQX_P_432",
+                    "station_id": "32",
+                    "pollutant": "PM2.5",
+                    "value_ug_m3": 22.0,
+                    "unit": "μg/m³",
+                    "quality_flag": "ok",
+                    "observed_at_utc": obs_ts.isoformat(),
+                    "published_at_utc": datetime(2026, 12, 21, 16, 0, 0, tzinfo=UTC).isoformat(),
+                    "retrieved_at_utc": datetime(2026, 12, 21, 16, 5, 0, tzinfo=UTC).isoformat(),
+                    "available_at_utc": datetime(2026, 12, 21, 15, 0, 0, tzinfo=UTC).isoformat(),
+                    "averaging_window": "hourly",
+                },
+                "contradictory_availability_timestamp",
+            ),
+            (
+                "available_before_retrieved_only",
+                {
+                    "source_id": "AQX_P_13",
+                    "station_id": "32",
+                    "pollutant": "PM2.5",
+                    "value_ug_m3": 22.0,
+                    "unit": "μg/m³",
+                    "quality_flag": "ok",
+                    "observed_at_utc": obs_ts.isoformat(),
+                    "retrieved_at_utc": datetime(2026, 12, 21, 16, 0, 0, tzinfo=UTC).isoformat(),
+                    "available_at_utc": datetime(2026, 12, 21, 15, 0, 0, tzinfo=UTC).isoformat(),
+                    "averaging_window": "hourly",
+                },
+                "contradictory_availability_timestamp",
+            ),
+            (
+                "published_before_observed",
+                {
+                    "source_id": "AQX_P_432",
+                    "station_id": "32",
+                    "pollutant": "PM2.5",
+                    "value_ug_m3": 22.0,
+                    "unit": "μg/m³",
+                    "quality_flag": "ok",
+                    "observed_at_utc": obs_ts.isoformat(),
+                    "published_at_utc": datetime(2026, 12, 21, 13, 0, 0, tzinfo=UTC).isoformat(),
+                    "retrieved_at_utc": datetime(2026, 12, 21, 14, 5, 0, tzinfo=UTC).isoformat(),
+                    "averaging_window": "hourly",
+                },
+                "contradictory_provenance_timestamp",
+            ),
+        ]
+        for label, bad_rec, exp_reason in contradictory_cases:
+            with self.subTest(case=label):
+                res = fuse_hourly_pm25_observations(
+                    station_id="32",
+                    origin_at_utc=origin,
+                    as_of_utc=as_of,
+                    records=[bad_rec],
+                )
+                self.assertEqual(res["status"], "unavailable", msg=label)
+                self.assertEqual(res["reason"], exp_reason, msg=label)
+                self.assertEqual(res["observations"], [], msg=label)
+
+        # 情境 B：未給 available_at_utc，但 retrieved_at_utc > as_of_utc -> 物理排除不滲入 as-of
+        future_ret_rec = {
+            "source_id": "AQX_P_13",
+            "station_id": "32",
+            "pollutant": "PM2.5",
+            "value_ug_m3": 19.0,
+            "unit": "μg/m³",
+            "quality_flag": "ok",
+            "observed_at_utc": obs_ts.isoformat(),
+            "retrieved_at_utc": datetime(2026, 12, 21, 16, 0, 0, tzinfo=UTC).isoformat(),
+            "averaging_window": "hourly",
+        }
+        res_f = fuse_hourly_pm25_observations(
+            station_id="32",
+            origin_at_utc=origin,
+            as_of_utc=as_of,
+            records=[future_ret_rec],
+        )
+        self.assertEqual(res_f["status"], "unavailable")
+        self.assertEqual(res_f["audit"]["future_available_ignored"], 1)
+        self.assertEqual(res_f["observations"], [])
+
+    def test_selected_only_18_model_export_loader_and_preflight_without_unselected_files(self):
+        """HIGH 4 回歸：驗證精選 18 模型匯出、selected_only 載入器（缺非選定檔可正常載入，缺／竄改選定檔必失敗）與 manifest SHA 鎖定。"""
+        # 以既定合成測試封包衍生 6 站 × 3 時距 = 18 組精選模型（共 54 檔 -> 僅保留 18 檔）進行離線契約驗證
+        with tempfile.TemporaryDirectory() as tmp:
+            full_6st_dir = Path(tmp) / "full_54"
+            full_6st_dir.mkdir()
+            orig_manifest = json.loads((self.synth_bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+            six_sids = ("901", "902", "903", "904", "905", "906")
+            base_st = orig_manifest["stations"][SYNTH_STATION_ID]
+            new_stations: dict[str, Any] = {}
+            for sid in six_sids:
+                st_copy = json.loads(json.dumps(base_st))
+                st_copy["station_id"] = sid
+                st_copy["station_name"] = f"合成測試站{sid}"
+                for h_key, h_meta in st_copy["horizons"].items():
+                    for m_name, m_meta in h_meta["models"].items():
+                        src_file = self.synth_bundle_dir / m_meta["file"]
+                        new_fname = f"station_{sid}_{h_key}_{m_name}.joblib"
+                        (full_6st_dir / new_fname).write_bytes(src_file.read_bytes())
+                        m_meta["file"] = new_fname
+                new_stations[sid] = st_copy
+            full_manifest = dict(orig_manifest)
+            full_manifest["stations"] = new_stations
+            (full_6st_dir / "bundle_manifest.json").write_text(
+                json.dumps(full_manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+
+            # 1) 匯出僅含 18 檔最佳模型之最小封包
+            sel_18_dir = Path(tmp) / "selected_18"
+            exported = export_selected_model_bundle(full_6st_dir, sel_18_dir)
+            self.assertEqual(exported["selected_model_count"], 18)
+            joblib_files = sorted(p.name for p in sel_18_dir.glob("*.joblib"))
+            self.assertEqual(len(joblib_files), 18)
+
+            # 2) 標準 PM25ForecastService.load() 驗證鎖定 manifest SHA 並成功載入全部 18 個最佳模型
+            svc_18 = PM25ForecastService.load(
+                sel_18_dir,
+                expected_manifest_sha256=exported["bundle_manifest_sha256"],
+            )
+            self.assertEqual(len(svc_18._pipelines), 18)
+            self.assertTrue(svc_18.selected_only_loaded)
+            obs_901 = _make_hourly_series(station_id="901", end_utc=FIXED_ORIGIN_UTC, hours=24, source_id="AQX_P_432")
+            pred = svc_18.predict("901", FIXED_ORIGIN_UTC, obs_901, horizons=(1, 3, 6))
+            self.assertEqual(pred["status"], "ok")
+            self.assertEqual(len(pred["forecasts"]), 3)
+
+            # 3) 錯誤鎖定 manifest SHA 必遭拒絕
+            with self.assertRaises(ModelCompatibilityError):
+                PM25ForecastService.load(sel_18_dir, expected_manifest_sha256="0" * 64)
+
+            # 4) Preflight 對 18 檔精簡封包（含 --verify-load）通過
+            pre_18 = self.preflight.run_w6c_model_preflight(
+                bundle_dir=sel_18_dir,
+                expected_stations=six_sids,
+                expected_manifest_sha256=exported["bundle_manifest_sha256"],
+                expected_model_version=exported["model_version"],
+                allow_synthetic=True,
+                verify_load=True,
+            )
+            self.assertEqual(pre_18["status"], "ready", msg=json.dumps(pre_18, ensure_ascii=False))
+            self.assertEqual(pre_18["bundle_scope"], "selected_best_only")
+            self.assertTrue(pre_18["manifest_pinned_by_owner"])
+            self.assertTrue(pre_18["load_verified"])
+
+            # 5) 完整 54 檔 manifest 刪除 36 個非選定檔，仍可透過 selected_only=True 載入與預檢
+            for sid in six_sids:
+                for h_key, h_meta in new_stations[sid]["horizons"].items():
+                    best = h_meta["selected_best_ml_model"]
+                    for m_name, m_meta in h_meta["models"].items():
+                        if m_name != best:
+                            (full_6st_dir / m_meta["file"]).unlink()
+            self.assertEqual(len(list(full_6st_dir.glob("*.joblib"))), 18)
+            svc_sel_flag = PM25ForecastService.load(full_6st_dir, selected_only=True)
+            self.assertEqual(len(svc_sel_flag._pipelines), 18)
+
+            # 6) 任一選定最佳檔缺失或竄改皆必 fail-closed
+            tampered_sel = next(sel_18_dir.glob("*.joblib"))
+            tampered_sel.write_bytes(tampered_sel.read_bytes() + b"BAD")
+            with self.assertRaises(ModelCompatibilityError):
+                PM25ForecastService.load(sel_18_dir)
+
+    def test_w6c_smoke_requires_pinned_model_version_and_preflight_requires_owner_pin(self):
+        """HIGH 5 回歸：W6c Smoke 未鎖定核准版本必回 blocked；不符版本／錯誤站點／缺來源／缺 live header 必回 failed；Preflight 區分三層信任。"""
+        # 1) W6c Smoke 未提供 expected_model_version -> blocked (exit 2), ml_live_verified=False（絕不可 passed）
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc_unpinned = self.w6c_smoke.main(["--base-url", "https://air-guard-ai-mu.vercel.app", "--format", "json"])
+        self.assertEqual(rc_unpinned, 2)
+        rep_unpinned = json.loads(buf.getvalue())
+        self.assertEqual(rep_unpinned["overall_outcome"], "blocked")
+        self.assertFalse(rep_unpinned["ml_live_verified"])
+
+        # 2) W6c Smoke 遇到與鎖定版本不符之模型版本（即使不含 synthetic 字串）-> failed (exit 1)
+        p13_rows = _make_hourly_series(
+            station_id=SYNTH_STATION_ID,
+            end_utc=FIXED_ORIGIN_UTC - timedelta(hours=17),
+            hours=24,
+            source_id="AQX_P_13",
+        )
+        p432_rows = _make_hourly_series(
+            station_id=SYNTH_STATION_ID,
+            end_utc=FIXED_ORIGIN_UTC,
+            hours=17,
+            source_id="AQX_P_432",
+        )
+        fused = fuse_hourly_pm25_observations(
+            station_id=SYNTH_STATION_ID,
+            origin_at_utc=FIXED_ORIGIN_UTC,
+            as_of_utc=FIXED_NOW_UTC,
+            records=p13_rows + p432_rows,
+        )
+        provider = _FakeFusedLiveProvider(observations=fused["observations"], forecast_service=self.synth_forecast_service)
+        with patch.dict("os.environ", {"MOENV_API_KEY": "OFFLINE_TEST_KEY", "AIRGUARD_LLM_API_KEY": ""}, clear=False):
+            svc = AirGuardAPIService(
+                default_mode="synthetic_demo",
+                live_provider=provider,
+                model_bundle_dir=self.synth_bundle_dir,
+                env_file=Path("nonexistent.env"),
+                now_fn=lambda: FIXED_NOW_UTC,
+            )
+            api = create_app(service=svc, rate_limit_per_min=100)
+            rep_mismatch = self.w6c_smoke.run_w6c_live_ml_smoke(
+                base_url="https://air-guard-ai-mu.vercel.app",
+                station_id=SYNTH_STATION_ID,
+                expected_model_version="w3-v1-different-approved-ver",
+                allow_synthetic_model_version=True,
+                requester=self._build_requester_for_app(api, self.w6c_smoke),
+                now_utc=FIXED_NOW_UTC,
+            )
+        self.assertEqual(rep_mismatch["overall_outcome"], "failed")
+        self.assertFalse(rep_mismatch["ml_live_verified"])
+
+        # 2b) Agent 缺少 X-AirGuard-Data-Mode: live、錯測站或缺少官方來源時必回 failed（不可把缺漏 is_synthetic 誤當 False）
+        base_req = self._build_requester_for_app(api, self.w6c_smoke)
+        for bad_label, mutator in (
+            ("agent_missing_live_header", lambda r: r.headers.pop("x-airguard-data-mode", None)),
+            (
+                "agent_wrong_station_and_missing_sources",
+                lambda r: setattr(
+                    r,
+                    "body_text",
+                    json.dumps(
+                        {
+                            **json.loads(r.body_text),
+                            "sources": [],
+                            "official_aqi": {**json.loads(r.body_text)["official_aqi"], "station_id": "30"},
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+            ),
+        ):
+            with self.subTest(agent_neg=bad_label):
+                def _bad_agent_req(method: str, url: str, payload: Mapping[str, Any] | None, timeout: float):
+                    resp = base_req(method, url, payload, timeout)
+                    if "/api/v1/agent/query" in url:
+                        mutator(resp)
+                    return resp
+
+                rep_ag_bad = self.w6c_smoke.run_w6c_live_ml_smoke(
+                    base_url="https://air-guard-ai-mu.vercel.app",
+                    station_id=SYNTH_STATION_ID,
+                    expected_model_version=self.bundle_meta["model_version"],
+                    allow_synthetic_model_version=True,
+                    requester=_bad_agent_req,
+                    now_utc=FIXED_NOW_UTC,
+                )
+                self.assertEqual(rep_ag_bad["overall_outcome"], "failed", msg=bad_label)
+                self.assertFalse(rep_ag_bad["ml_live_verified"], msg=bad_label)
+
+        # 3) Preflight 對非合成封包若未外部鎖定 manifest SHA + model_version -> blocked (manifest_not_pinned_by_owner)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_prod = Path(tmp) / "unpinned_prod"
+            fake_prod.mkdir()
+            for f in self.synth_bundle_dir.iterdir():
+                (fake_prod / f.name).write_bytes(f.read_bytes())
+            man_p = fake_prod / "bundle_manifest.json"
+            man = json.loads(man_p.read_text(encoding="utf-8"))
+            man["data_origin"] = "local_snapshot_integrity_verified"
+            man["model_version"] = "w3-v1-aabbccdd-11223344"
+            man["snapshot_integrity_verified"] = True
+            man["official_origin_independently_verified"] = False
+            man["split_manifest_sha256"] = "a" * 64
+            man["source_sha256s"] = ["b" * 64]
+            man_p.write_text(json.dumps(man), encoding="utf-8")
+
+            rep_blk = self.preflight.run_w6c_model_preflight(
+                bundle_dir=fake_prod,
+                expected_stations=(SYNTH_STATION_ID,),
+                allow_unpinned=False,
+            )
+            self.assertEqual(rep_blk["status"], "blocked")
+            self.assertEqual(rep_blk["reason"], "manifest_not_pinned_by_owner")
+            self.assertFalse(rep_blk["manifest_pinned_by_owner"])
+            self.assertFalse(rep_blk["official_origin_independently_verified"])
+
+            # 帶入非法非 64 位 hex source_sha256s 或 snapshot_integrity_verified=False -> failed
+            man["source_sha256s"] = ["not-a-valid-sha256"]
+            man["snapshot_integrity_verified"] = False
+            man_p.write_text(json.dumps(man), encoding="utf-8")
+            rep_bad = self.preflight.run_w6c_model_preflight(
+                bundle_dir=fake_prod,
+                expected_stations=(SYNTH_STATION_ID,),
+                allow_unpinned=True,
+            )
+            self.assertEqual(rep_bad["status"], "failed")
+            self.assertFalse(rep_bad["file_integrity_verified"])
 
 
 if __name__ == "__main__":

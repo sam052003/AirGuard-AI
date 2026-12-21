@@ -16,7 +16,12 @@ on:
         default: "32"
         type: string
       expected_model_version:
-        description: "選填：預期正式 W3 模型版本（例：w3-v1-f25afb32-ffca6a0b）"
+        description: "必填：負責人核准之正式 W3 模型版本（例：w3-v1-f25afb32-ffca6a0b；未提供時將回 blocked，絕不判定通過）"
+        required: true
+        default: ""
+        type: string
+      expected_dataset_version:
+        description: "選填：負責人核准之 Frozen Split Manifest SHA256（與 forecast.dataset_version 比對）"
         required: false
         default: ""
         type: string
@@ -66,6 +71,7 @@ jobs:
           SMOKE_BASE_URL: ${{ inputs.base_url }}
           SMOKE_STATION_ID: ${{ inputs.station_id }}
           SMOKE_MODEL_VERSION: ${{ inputs.expected_model_version }}
+          SMOKE_DATASET_VERSION: ${{ inputs.expected_dataset_version }}
           SMOKE_TIMEOUT: ${{ inputs.timeout_sec }}
           SMOKE_COMMIT_SHA: ${{ inputs.commit_sha }}
           SMOKE_DEPLOYMENT_ID: ${{ inputs.deployment_id }}
@@ -81,6 +87,9 @@ jobs:
           )
           if [ -n "$SMOKE_MODEL_VERSION" ]; then
             ARGS+=(--expected-model-version "$SMOKE_MODEL_VERSION")
+          fi
+          if [ -n "$SMOKE_DATASET_VERSION" ]; then
+            ARGS+=(--expected-dataset-version "$SMOKE_DATASET_VERSION")
           fi
           if [ -n "$SMOKE_COMMIT_SHA" ]; then
             ARGS+=(--commit-sha "$SMOKE_COMMIT_SHA")

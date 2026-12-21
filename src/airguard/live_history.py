@@ -240,11 +240,11 @@ def fuse_hourly_pm25_observations(
             _reject("invalid_observed_timestamp", f"第 {idx} 筆紀錄：{exc}")
             continue
 
-        if obs_dt > origin_dt:
+        if obs_dt > origin_dt or obs_dt > as_of_dt:
             audit["future_observations_ignored"] += 1
             continue
 
-        # 驗證來源可得時間（available_at_utc / published_at_utc / retrieved_at_utc）
+        # 驗證來源可得時間（available_at_utc / published_at_utc / retrieved_at_utc）與因果一致性
         pub_dt: datetime | None = None
         if raw.get("published_at_utc") is not None:
             try:
@@ -261,19 +261,44 @@ def fuse_hourly_pm25_observations(
                 _reject("invalid_provenance_timestamp", f"第 {idx} 筆紀錄：{exc}")
                 continue
 
-        avail_dt: datetime | None = None
+        if pub_dt is not None and pub_dt < obs_dt:
+            _reject(
+                "contradictory_provenance_timestamp",
+                f"第 {idx} 筆紀錄 published_at_utc ({pub_dt.isoformat()}) 早於 observed_at_utc ({obs_dt.isoformat()})，拒絕矛盾時間戳",
+            )
+            continue
+        if ret_dt is not None and ret_dt < obs_dt:
+            _reject(
+                "contradictory_provenance_timestamp",
+                f"第 {idx} 筆紀錄 retrieved_at_utc ({ret_dt.isoformat()}) 早於 observed_at_utc ({obs_dt.isoformat()})，拒絕矛盾時間戳",
+            )
+            continue
+
+        explicit_avail_dt: datetime | None = None
         if raw.get("available_at_utc") is not None:
             try:
-                avail_dt = _parse_explicit_utc(raw.get("available_at_utc"), field_name="available_at_utc")
+                explicit_avail_dt = _parse_explicit_utc(raw.get("available_at_utc"), field_name="available_at_utc")
             except ValueError as exc:
                 _reject("invalid_provenance_timestamp", f"第 {idx} 筆紀錄：{exc}")
                 continue
-        elif pub_dt is not None and ret_dt is not None:
-            avail_dt = max(pub_dt, ret_dt)
-        elif ret_dt is not None:
-            avail_dt = ret_dt
-        elif pub_dt is not None:
-            avail_dt = pub_dt
+
+        # 反洩漏因果檢查：呼叫端提供之 available_at_utc 絕不可早於 observed_at_utc、published_at_utc 或 retrieved_at_utc
+        lower_bounds = [dt for dt in (obs_dt, pub_dt, ret_dt) if dt is not None]
+        min_verifiable_avail = max(lower_bounds) if lower_bounds else None
+        if explicit_avail_dt is not None:
+            if min_verifiable_avail is not None and explicit_avail_dt < min_verifiable_avail:
+                _reject(
+                    "contradictory_availability_timestamp",
+                    f"第 {idx} 筆紀錄 available_at_utc ({explicit_avail_dt.isoformat()}) 早於已知觀測／發布／擷取時間下界 ({min_verifiable_avail.isoformat()})，依 fail-closed 拒絕",
+                )
+                continue
+            avail_dt: datetime | None = explicit_avail_dt
+        else:
+            avail_dt = (
+                max(pub_dt, ret_dt)
+                if (pub_dt is not None and ret_dt is not None)
+                else (ret_dt if ret_dt is not None else pub_dt)
+            )
 
         if require_provenance_timestamp and (avail_dt is None or ret_dt is None):
             _reject(
@@ -282,7 +307,11 @@ def fuse_hourly_pm25_observations(
             )
             continue
 
-        if avail_dt is not None and avail_dt > as_of_dt:
+        if (
+            (avail_dt is not None and avail_dt > as_of_dt)
+            or (pub_dt is not None and pub_dt > as_of_dt)
+            or (ret_dt is not None and ret_dt > as_of_dt)
+        ):
             audit["future_available_ignored"] += 1
             continue
 
@@ -338,61 +367,141 @@ def fuse_hourly_pm25_observations(
         ex_pri = TRUSTED_HOURLY_SOURCE_PRIORITY[existing["source_id"]]
         ca_pri = TRUSTED_HOURLY_SOURCE_PRIORITY[candidate["source_id"]]
 
-        # 若已存在衝突標記，維持 invalid
+        # 若已存在衝突標記，維持 invalid（不允許後續低權威紀錄覆寫衝突降級）
         if existing["quality_flag"] == "invalid" and existing.get("_conflict_flagged"):
             continue
 
-        ex_flag = existing["quality_flag"]
-        ca_flag = candidate["quality_flag"]
+        # 正規化為高權威（high）與低權威（low），確保所有 3×3 (ok/missing/invalid) 組合皆與輸入順序無關
+        same_priority = ex_pri == ca_pri
+        if ex_pri <= ca_pri:
+            high, low = existing, candidate
+        else:
+            high, low = candidate, existing
 
-        # 規則 1：高權威來源判定 invalid（如官方 QC 剔除），不可被低權威快照推翻
-        if (ex_flag == "invalid" and ex_pri <= ca_pri) or (ca_flag == "invalid" and ca_pri <= ex_pri):
-            winner = existing if (ex_flag == "invalid" and ex_pri <= ca_pri) else candidate
-            loser = candidate if winner is existing else existing
-            if loser["quality_flag"] == "ok":
-                conflict_log.append(
-                    {
-                        "station_id": sid,
-                        "observed_at_utc": obs_dt.isoformat(),
-                        "resolution": "qc_override_to_invalid",
-                        "authoritative_source": winner["source_id"],
-                        "discarded_source": loser["source_id"],
-                        "discarded_value_ug_m3": loser["value_ug_m3"],
-                    }
-                )
-            else:
+        h_flag = high["quality_flag"]
+        l_flag = low["quality_flag"]
+
+        # 規則 1：同權威優先序之全部 3×3 組合（含同來源重複不同旗標）
+        if same_priority:
+            if h_flag == "invalid" and l_flag == "invalid":
                 dedup_log.append(
                     {
                         "station_id": sid,
                         "observed_at_utc": obs_dt.isoformat(),
-                        "resolution": "identical_invalid_kept_authoritative",
-                        "kept_source": winner["source_id"],
-                        "dropped_source": loser["source_id"],
+                        "resolution": "identical_invalid_same_priority",
+                        "kept_source": high["source_id"],
+                        "dropped_source": low["source_id"],
                     }
                 )
-            slots[obs_dt] = winner
-            continue
+                slots[obs_dt] = high
+                continue
+            if (h_flag == "invalid" and l_flag == "ok") or (h_flag == "ok" and l_flag == "invalid"):
+                ok_rec = low if h_flag == "invalid" else high
+                inv_rec = high if h_flag == "invalid" else low
+                conflict_log.append(
+                    {
+                        "station_id": sid,
+                        "observed_at_utc": obs_dt.isoformat(),
+                        "resolution": "conflict_same_priority_invalid_vs_ok",
+                        "source_id": inv_rec["source_id"],
+                        "discarded_value_ug_m3": ok_rec["value_ug_m3"],
+                    }
+                )
+                flagged = dict(inv_rec)
+                flagged["value_ug_m3"] = None
+                flagged["quality_flag"] = "invalid"
+                flagged["_conflict_flagged"] = True
+                slots[obs_dt] = flagged
+                continue
+            if (h_flag == "invalid" and l_flag == "missing") or (h_flag == "missing" and l_flag == "invalid"):
+                inv_rec = high if h_flag == "invalid" else low
+                miss_rec = low if h_flag == "invalid" else high
+                dedup_log.append(
+                    {
+                        "station_id": sid,
+                        "observed_at_utc": obs_dt.isoformat(),
+                        "resolution": "invalid_overrides_missing_same_priority",
+                        "kept_source": inv_rec["source_id"],
+                        "dropped_source": miss_rec["source_id"],
+                    }
+                )
+                slots[obs_dt] = inv_rec
+                continue
 
-        # 規則 2：同為 missing
-        if ex_flag == "missing" and ca_flag == "missing":
-            winner = existing if ex_pri <= ca_pri else candidate
-            loser = candidate if winner is existing else existing
+        # 規則 2：不同權威優先序含 invalid 之完整組合（絕不觸發 AssertionError）
+        if not same_priority:
+            if h_flag == "invalid":
+                # 高權威來源（如 AQX_P_13 官方 QC）判定 invalid，一律維持 invalid
+                if l_flag == "ok":
+                    conflict_log.append(
+                        {
+                            "station_id": sid,
+                            "observed_at_utc": obs_dt.isoformat(),
+                            "resolution": "qc_override_to_invalid",
+                            "authoritative_source": high["source_id"],
+                            "discarded_source": low["source_id"],
+                            "discarded_value_ug_m3": low["value_ug_m3"],
+                        }
+                    )
+                else:
+                    dedup_log.append(
+                        {
+                            "station_id": sid,
+                            "observed_at_utc": obs_dt.isoformat(),
+                            "resolution": "authoritative_invalid_kept",
+                            "kept_source": high["source_id"],
+                            "dropped_source": low["source_id"],
+                        }
+                    )
+                slots[obs_dt] = high
+                continue
+            if l_flag == "invalid":
+                if h_flag == "ok":
+                    # 高權威來源（如 AQX_P_13）QC 驗證有效，低權威即時快照為 invalid：
+                    # 保留高權威有效觀測且留存稽核紀錄，絕不拋出 AssertionError 或靜默覆蓋高權威有效值
+                    conflict_log.append(
+                        {
+                            "station_id": sid,
+                            "observed_at_utc": obs_dt.isoformat(),
+                            "resolution": "low_authority_invalid_ignored_for_authoritative_ok",
+                            "authoritative_source": high["source_id"],
+                            "authoritative_value_ug_m3": high["value_ug_m3"],
+                            "low_authority_source": low["source_id"],
+                        }
+                    )
+                    slots[obs_dt] = high
+                    continue
+                # h_flag == "missing" and l_flag == "invalid"：保留較嚴格之 invalid（value=None）並記錄稽核
+                conflict_log.append(
+                    {
+                        "station_id": sid,
+                        "observed_at_utc": obs_dt.isoformat(),
+                        "resolution": "low_authority_invalid_vs_authoritative_missing",
+                        "authoritative_source": high["source_id"],
+                        "low_authority_source": low["source_id"],
+                    }
+                )
+                slots[obs_dt] = low
+                continue
+
+        # 規則 3：同為 missing
+        if h_flag == "missing" and l_flag == "missing":
             dedup_log.append(
                 {
                     "station_id": sid,
                     "observed_at_utc": obs_dt.isoformat(),
                     "resolution": "identical_missing_kept_authoritative",
-                    "kept_source": winner["source_id"],
-                    "dropped_source": loser["source_id"],
+                    "kept_source": high["source_id"],
+                    "dropped_source": low["source_id"],
                 }
             )
-            slots[obs_dt] = winner
+            slots[obs_dt] = high
             continue
 
-        # 規則 3：一方 ok、另一方 missing -> 保留有效 ok
-        if (ex_flag == "ok" and ca_flag == "missing") or (ca_flag == "ok" and ex_flag == "missing"):
-            winner = existing if ex_flag == "ok" else candidate
-            loser = candidate if winner is existing else existing
+        # 規則 4：一方 ok、另一方 missing -> 保留有效 ok
+        if (h_flag == "ok" and l_flag == "missing") or (h_flag == "missing" and l_flag == "ok"):
+            winner = high if h_flag == "ok" else low
+            loser = low if winner is high else high
             dedup_log.append(
                 {
                     "station_id": sid,
@@ -406,56 +515,70 @@ def fuse_hourly_pm25_observations(
             slots[obs_dt] = winner
             continue
 
-        # 規則 4：兩方皆為 ok -> 檢查數值差異
-        assert existing["value_ug_m3"] is not None and candidate["value_ug_m3"] is not None
-        diff = abs(float(existing["value_ug_m3"]) - float(candidate["value_ug_m3"]))
+        # 規則 5：兩方皆為 ok -> 顯式防禦性檢查數值並比較差異（絕不使用 assert 處理外部資料）
+        h_val = high.get("value_ug_m3")
+        l_val = low.get("value_ug_m3")
+        if h_val is None or l_val is None:
+            flagged = dict(high)
+            flagged["value_ug_m3"] = None
+            flagged["quality_flag"] = "invalid"
+            flagged["_conflict_flagged"] = True
+            conflict_log.append(
+                {
+                    "station_id": sid,
+                    "observed_at_utc": obs_dt.isoformat(),
+                    "resolution": "unexpected_null_in_ok_flagged_invalid",
+                    "source_a": high["source_id"],
+                    "source_b": low["source_id"],
+                }
+            )
+            slots[obs_dt] = flagged
+            continue
+
+        diff = abs(float(h_val) - float(l_val))
         if diff <= tol:
-            winner = existing if ex_pri <= ca_pri else candidate
-            loser = candidate if winner is existing else existing
             dedup_log.append(
                 {
                     "station_id": sid,
                     "observed_at_utc": obs_dt.isoformat(),
                     "resolution": "consistent_ok_kept_authoritative",
-                    "kept_source": winner["source_id"],
-                    "dropped_source": loser["source_id"],
+                    "kept_source": high["source_id"],
+                    "dropped_source": low["source_id"],
                     "abs_diff_ug_m3": round(diff, 4),
                 }
             )
-            slots[obs_dt] = winner
+            slots[obs_dt] = high
             continue
 
         # 數值顯著衝突（diff > tolerance）
-        if on_conflict == "prefer_authoritative" and ex_pri != ca_pri:
-            winner = existing if ex_pri < ca_pri else candidate
-            loser = candidate if winner is existing else existing
+        if on_conflict == "prefer_authoritative" and not same_priority:
             conflict_log.append(
                 {
                     "station_id": sid,
                     "observed_at_utc": obs_dt.isoformat(),
                     "resolution": "conflict_preferred_authoritative",
-                    "kept_source": winner["source_id"],
-                    "kept_value_ug_m3": winner["value_ug_m3"],
-                    "dropped_source": loser["source_id"],
-                    "dropped_value_ug_m3": loser["value_ug_m3"],
+                    "kept_source": high["source_id"],
+                    "kept_value_ug_m3": high["value_ug_m3"],
+                    "dropped_source": low["source_id"],
+                    "dropped_value_ug_m3": low["value_ug_m3"],
                     "abs_diff_ug_m3": round(diff, 4),
                 }
             )
-            slots[obs_dt] = winner
+            slots[obs_dt] = high
         else:
             conflict_log.append(
                 {
                     "station_id": sid,
                     "observed_at_utc": obs_dt.isoformat(),
                     "resolution": "conflict_flagged_invalid",
-                    "source_a": existing["source_id"],
-                    "value_a_ug_m3": existing["value_ug_m3"],
-                    "source_b": candidate["source_id"],
-                    "value_b_ug_m3": candidate["value_ug_m3"],
+                    "source_a": high["source_id"],
+                    "value_a_ug_m3": high["value_ug_m3"],
+                    "source_b": low["source_id"],
+                    "value_b_ug_m3": low["value_ug_m3"],
                     "abs_diff_ug_m3": round(diff, 4),
                 }
             )
-            flagged = dict(existing if ex_pri <= ca_pri else candidate)
+            flagged = dict(high)
             flagged["value_ug_m3"] = None
             flagged["quality_flag"] = "invalid"
             flagged["_conflict_flagged"] = True
