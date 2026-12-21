@@ -3,7 +3,7 @@
 
 用途（供 W6c2 正式啟用可信任 W3 模型封包與新鮮逐時觀測管線後手動執行，與 W6b `w6b_no_model` 嚴格分流）：
 1. GET  /api/v1/health?mode=live（驗證 moenv_ready=true、model_bundle_ready=true、planner_mode=rule_only；若尚未就緒回 blocked，絕不偽報 passed）
-2. POST /api/v1/forecast（mode=live，1/3/6h：驗證非合成 model_version、UTC 整點對齊 origin、target=origin+h、is_official_aqi=false、error_reference；若因上游資料過期／不足回 503 則誠實分類為 degraded）
+2. POST /api/v1/forecast（mode=live，1/3/6h：驗證非合成 model_version、單站 canonical_series_sha256（dataset_version）、UTC 整點對齊 origin、target=origin+h、is_official_aqi=false、合法有限非負離線 Validation MAE（error_reference.mae_ug_m3，非信賴區間）；若因上游資料過期／不足回 503 則誠實分類為 degraded）
 3. POST /api/v1/activity/estimate（mode=live，1h 候選時段：有預測時驗證 100% 覆蓋；資料不足 503 時驗證 coverage_ratio=0 且 exposure=null）
 4. POST /api/v1/activity/estimate（mode=live，2h 候選時段：有預測時驗證 50% 覆蓋且 +2h 絕不內插補 0；資料不足 503 時安全降級）
 5. POST /api/v1/agent/query（mode=live：驗證 Rule-only、verification.passed=true、官方 AQI 與模型預測分離、具 tool_trace 與來源）
@@ -41,6 +41,11 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 UTC = timezone.utc
 TST = timezone(timedelta(hours=8))
+
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+VALIDATION_MAE_DISCLAIMER = (
+    "error_reference.mae_ug_m3 為離線 Validation MAE 參考值，非校準預測信賴區間，亦非線上實測誤差保證。"
+)
 
 DISALLOWED_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"})
 SECRET_LEAK_PATTERNS = (
@@ -156,6 +161,65 @@ def validate_timeout(timeout_sec: float) -> float:
     ):
         raise ValueError(f"timeout 必須介於 (0, {MAX_TIMEOUT_SEC}] 秒")
     return float(timeout_sec)
+
+
+def validate_optional_sha256_hex(raw: str | None, *, name: str) -> str | None:
+    text = (raw or "").strip().lower()
+    if not text:
+        return None
+    if not SHA256_HEX_RE.fullmatch(text):
+        raise ValueError(f"{name} 必須為 64 位十六進位 SHA256（實測：{raw!r}）")
+    return text
+
+
+def _validate_validation_error_reference(
+    err_ref: Any,
+    *,
+    label: str,
+    diagnostics: list[str],
+) -> float | None:
+    """嚴格驗證離線 Validation MAE 參考結構（絕不將缺失／null／NaN／字串／負數誤判通過，且明確區分非信賴區間）。"""
+    if not isinstance(err_ref, Mapping):
+        diagnostics.append(
+            f"{label} 缺少合法 error_reference 物件（必須提供離線 Validation MAE 參考值，且不得冒充為預測信賴區間）"
+        )
+        return None
+    if err_ref.get("is_confidence_interval") is True:
+        diagnostics.append(f"{label} error_reference 不可將離線 Validation MAE 標示為校準預測信賴區間")
+        return None
+    raw_mae = err_ref.get("mae_ug_m3")
+    if (
+        isinstance(raw_mae, bool)
+        or not isinstance(raw_mae, (int, float))
+        or not math.isfinite(float(raw_mae))
+        or float(raw_mae) < 0.0
+    ):
+        diagnostics.append(
+            f"{label} error_reference.mae_ug_m3 非合法有限非負數值：{raw_mae!r}（必須為離線 Validation MAE，不可缺失、null、NaN 或非數值）"
+        )
+        return None
+    if "rmse_ug_m3" in err_ref and err_ref["rmse_ug_m3"] is not None:
+        raw_rmse = err_ref["rmse_ug_m3"]
+        if (
+            isinstance(raw_rmse, bool)
+            or not isinstance(raw_rmse, (int, float))
+            or not math.isfinite(float(raw_rmse))
+            or float(raw_rmse) < 0.0
+        ):
+            diagnostics.append(f"{label} error_reference.rmse_ug_m3 非合法有限非負數值：{raw_rmse!r}")
+            return None
+    if "skill_mae_vs_persistence" in err_ref and err_ref["skill_mae_vs_persistence"] is not None:
+        raw_skill = err_ref["skill_mae_vs_persistence"]
+        if (
+            isinstance(raw_skill, bool)
+            or not isinstance(raw_skill, (int, float))
+            or not math.isfinite(float(raw_skill))
+        ):
+            diagnostics.append(
+                f"{label} error_reference.skill_mae_vs_persistence 非合法有限數值：{raw_skill!r}"
+            )
+            return None
+    return round(float(raw_mae), 6)
 
 
 def _contains_secret_leak(text: str) -> bool:
@@ -344,7 +408,7 @@ def run_w6c_live_ml_smoke(
     allow_custom_host: bool = False,
     station_id: str = DEFAULT_STATION_ID,
     expected_model_version: str | None = None,
-    expected_dataset_version: str | None = None,
+    expected_station_series_sha256: str | None = None,
     allow_synthetic_model_version: bool = False,
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
     requester: Callable[[str, str, Mapping[str, Any] | None, float], HttpResponseData] | None = None,
@@ -352,14 +416,16 @@ def run_w6c_live_ml_smoke(
     deployment_id: str | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """執行 W6c Production Live W3 ML 同源驗收（強制要求負責人鎖定 expected_model_version，絕不以非 synthetic 字串即判定通過）。"""
+    """執行 W6c Production Live W3 ML 同源驗收（強制要求負責人鎖定 expected_model_version，並可鎖定目標測站 canonical_series_sha256）。"""
     normalized_url = validate_base_url(base_url, allow_custom_host=allow_custom_host)
     sid = validate_station_id(station_id)
     eff_timeout = validate_timeout(timeout_sec)
     executed_dt = (now_utc or datetime.now(UTC)).astimezone(UTC)
     active_requester = requester if requester is not None else default_http_requester
     pinned_model_version = (expected_model_version or "").strip() or None
-    pinned_dataset_version = (expected_dataset_version or "").strip().lower() or None
+    pinned_station_series_sha256 = validate_optional_sha256_hex(
+        expected_station_series_sha256, name="expected_station_series_sha256"
+    )
 
     remaining_specs = [
         ("W6C_LIVE_FORECAST_1_3_6H", "POST", "/api/v1/forecast"),
@@ -374,6 +440,8 @@ def run_w6c_live_ml_smoke(
     moenv_ready_flag = False
     model_bundle_ready_flag = False
     observed_model_version: str | None = None
+    observed_station_series_sha256: str | None = None
+    validation_mae_reference_by_horizon: dict[str, float] = {}
     live_forecast_passed = False
     live_activity_passed = False
     live_agent_passed = False
@@ -394,7 +462,7 @@ def run_w6c_live_ml_smoke(
                 trace_id=None,
                 excerpt={"expected_model_version": None},
                 diagnostics=[
-                    "expected_model_version_not_pinned：必須明確傳入負責人核准之 --expected-model-version（及選填 --expected-dataset-version），不可僅憑版本不含 synthetic 即判定 ml_live_verified=true。"
+                    "expected_model_version_not_pinned：必須明確傳入負責人核准之 --expected-model-version（及選填目標測站 --expected-station-series-sha256），不可僅憑版本不含 synthetic 即判定 ml_live_verified=true。"
                 ],
             )
         )
@@ -407,7 +475,10 @@ def run_w6c_live_ml_smoke(
             "base_url": normalized_url,
             "station_id": sid,
             "expected_model_version": None,
-            "expected_dataset_version": pinned_dataset_version,
+            "expected_station_series_sha256": pinned_station_series_sha256,
+            "observed_station_series_sha256": None,
+            "validation_mae_reference_by_horizon": {},
+            "validation_mae_note": VALIDATION_MAE_DISCLAIMER,
             "commit_sha": commit_sha or None,
             "deployment_id": deployment_id or None,
             "moenv_ready": False,
@@ -553,10 +624,29 @@ def run_w6c_live_ml_smoke(
                                 d_fc.append(f"拒絕合成模型版本冒充正式 W3 模型：{mv!r}")
                             if mv != pinned_model_version:
                                 d_fc.append(f"model_version 與負責人核准鎖定值不符（預期 {pinned_model_version!r}，實測 {mv!r}）")
-                        if pinned_dataset_version:
-                            dv = str(item.get("dataset_version") or "").strip().lower()
-                            if dv != pinned_dataset_version:
-                                d_fc.append(f"dataset_version 與核准鎖定值不符（預期 {pinned_dataset_version!r}，實測 {dv!r}）")
+                        dv = str(item.get("dataset_version") or "").strip().lower()
+                        if not SHA256_HEX_RE.fullmatch(dv):
+                            d_fc.append(
+                                f"horizon={hh}h 之 dataset_version（測站 canonical_series_sha256）缺失或非合法 64 位 SHA256：{item.get('dataset_version')!r}"
+                            )
+                        else:
+                            if observed_station_series_sha256 is None:
+                                observed_station_series_sha256 = dv
+                            elif observed_station_series_sha256 != dv:
+                                d_fc.append(
+                                    f"同站各時距 dataset_version 不一致（{observed_station_series_sha256!r} vs {dv!r}）"
+                                )
+                            if pinned_station_series_sha256 and dv != pinned_station_series_sha256:
+                                d_fc.append(
+                                    f"dataset_version（測站 canonical_series_sha256）與核准鎖定值不符（預期 {pinned_station_series_sha256!r}，實測 {dv!r}；請勿誤填全域 Frozen Split Manifest SHA256）"
+                                )
+                        mae_val = _validate_validation_error_reference(
+                            item.get("error_reference"),
+                            label=f"forecast({hh}h)",
+                            diagnostics=d_fc,
+                        )
+                        if mae_val is not None and isinstance(hh, int):
+                            validation_mae_reference_by_horizon[f"{hh}h"] = mae_val
                         t_dt = _parse_iso_utc(item.get("target_at"))
                         if origin_dt is not None and isinstance(hh, int):
                             if t_dt is None or t_dt != origin_dt + timedelta(hours=hh):
@@ -603,6 +693,8 @@ def run_w6c_live_ml_smoke(
                             "origin_at_utc": b_fc.get("origin_at_utc"),
                             "observation_age_hours": b_fc.get("observation_age_hours"),
                             "model_version": observed_model_version,
+                            "station_series_sha256": observed_station_series_sha256,
+                            "validation_mae_ug_m3": dict(validation_mae_reference_by_horizon),
                         },
                         diagnostics=d_fc,
                     )
@@ -827,8 +919,19 @@ def run_w6c_live_ml_smoke(
                         d_ag.append(
                             f"Agent forecast model_version 與鎖定值不符（預期 {pinned_model_version!r}，實測 {afc.get('model_version')!r}）"
                         )
+                    if pinned_station_series_sha256:
+                        ag_dv = str(afc.get("dataset_version") or "").strip().lower()
+                        if ag_dv != pinned_station_series_sha256:
+                            d_ag.append(
+                                f"Agent forecast dataset_version（測站 canonical_series_sha256）與鎖定值不符（預期 {pinned_station_series_sha256!r}，實測 {ag_dv!r}）"
+                            )
                     if afc.get("horizon_hours") not in {1, 3, 6}:
                         d_ag.append(f"Agent forecast 含非允許時距：{afc.get('horizon_hours')!r}")
+                    _validate_validation_error_reference(
+                        afc.get("error_reference"),
+                        label=f"agent_forecast({afc.get('horizon_hours')}h)",
+                        diagnostics=d_ag,
+                    )
 
                 if r_ag.status_code == 200 and ag_status in {"ok", "partial"}:
                     for req_src in ("AQX_P_432", "AQX_P_13"):
@@ -975,6 +1078,12 @@ def run_w6c_live_ml_smoke(
     ml_live_verified = (
         pinned_model_version is not None
         and observed_model_version == pinned_model_version
+        and observed_station_series_sha256 is not None
+        and (
+            pinned_station_series_sha256 is None
+            or observed_station_series_sha256 == pinned_station_series_sha256
+        )
+        and set(validation_mae_reference_by_horizon.keys()) == {"1h", "3h", "6h"}
         and moenv_ready_flag
         and model_bundle_ready_flag
         and live_forecast_passed
@@ -992,7 +1101,10 @@ def run_w6c_live_ml_smoke(
         "base_url": normalized_url,
         "station_id": sid,
         "expected_model_version": pinned_model_version,
-        "expected_dataset_version": pinned_dataset_version,
+        "expected_station_series_sha256": pinned_station_series_sha256,
+        "observed_station_series_sha256": observed_station_series_sha256,
+        "validation_mae_reference_by_horizon": validation_mae_reference_by_horizon,
+        "validation_mae_note": VALIDATION_MAE_DISCLAIMER,
         "commit_sha": commit_sha or None,
         "deployment_id": deployment_id or None,
         "moenv_ready": moenv_ready_flag,
@@ -1014,6 +1126,12 @@ def run_w6c_live_ml_smoke(
 
 def render_markdown_report(report: Mapping[str, Any]) -> str:
     s = report["summary"]
+    mae_map = report.get("validation_mae_reference_by_horizon") or {}
+    mae_str = (
+        ", ".join(f"{k}: {v} μg/m³" for k, v in sorted(mae_map.items()))
+        if isinstance(mae_map, Mapping) and mae_map
+        else "unavailable"
+    )
     lines = [
         "# W6c Production Live W3 ML Smoke Report",
         "",
@@ -1022,7 +1140,11 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         f"- **Base URL**: `{report['base_url']}`",
         f"- **Target Station ID**: `{report['station_id']}`",
         f"- **Model Bundle Ready**: `{report['model_bundle_ready']}`",
+        f"- **Expected Model Version**: `{report.get('expected_model_version') or 'not_pinned'}`",
         f"- **Observed Model Version**: `{report.get('observed_model_version') or 'unavailable'}`",
+        f"- **Expected Station Series SHA256 (`canonical_series_sha256`)**: `{report.get('expected_station_series_sha256') or 'not_pinned'}`",
+        f"- **Observed Station Series SHA256 (`forecast.dataset_version`)**: `{report.get('observed_station_series_sha256') or 'unavailable'}`",
+        f"- **Offline Validation MAE Reference**（非預測信賴區間／非線上誤差保證）: `{mae_str}`",
         f"- **ML Live Verified**: **`{report['ml_live_verified']}`**",
         f"- **Overall Outcome**: **`{report['overall_outcome']}`**（{s['passed']} passed, {s['degraded']} degraded, {s['failed']} failed, {s['blocked']} blocked, {s['not_run']} not_run / {s['total']} total）",
     ]
@@ -1053,7 +1175,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-custom-host", action="store_true")
     parser.add_argument("--station-id", default=DEFAULT_STATION_ID)
     parser.add_argument("--expected-model-version", default=None, help="必填（未填回 blocked）：負責人核准之正式模型版本（例：w3-v1-f25afb32-ffca6a0b）")
-    parser.add_argument("--expected-dataset-version", default=None, help="選填：核准之 Frozen Split Manifest SHA256")
+    parser.add_argument(
+        "--expected-station-series-sha256",
+        default=None,
+        help="選填：核准之目標測站 canonical_series_sha256（64 位十六進位，比對 forecast.dataset_version；非全域 Frozen Split Manifest SHA256）",
+    )
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC)
     parser.add_argument("--commit-sha", default=None)
     parser.add_argument("--deployment-id", default=None)
@@ -1068,7 +1194,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_custom_host=args.allow_custom_host,
             station_id=args.station_id,
             expected_model_version=args.expected_model_version,
-            expected_dataset_version=args.expected_dataset_version,
+            expected_station_series_sha256=args.expected_station_series_sha256,
             timeout_sec=args.timeout,
             commit_sha=args.commit_sha,
             deployment_id=args.deployment_id,

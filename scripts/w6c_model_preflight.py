@@ -669,6 +669,16 @@ def run_w6c_model_preflight(
         "feature_schema_version": feat_ver,
         "feature_count": feat_count,
         "split_manifest_sha256": bundle_split_sha,
+        "station_canonical_series_sha256": {
+            str(sid): (
+                str(stations_map[sid].get("canonical_series_sha256")).strip().lower()
+                if isinstance(stations_map.get(sid), Mapping)
+                and stations_map[sid].get("canonical_series_sha256")
+                else None
+            )
+            for sid in expected_stations
+            if sid in stations_map
+        },
         "source_sha256s": [str(s) for s in source_shas],
         "data_origin": manifest.get("data_origin"),
         "snapshot_integrity_verified": snapshot_integrity_flag,

@@ -1073,12 +1073,14 @@ class W6cModelReadinessTests(unittest.TestCase):
             end_utc=FIXED_ORIGIN_UTC - timedelta(hours=17),
             hours=24,
             source_id="AQX_P_13",
+            base_val=16.0,
         )
         p432_rows = _make_hourly_series(
             station_id=SYNTH_STATION_ID,
             end_utc=FIXED_ORIGIN_UTC,
             hours=17,
             source_id="AQX_P_432",
+            base_val=18.0,
         )
         fused = fuse_hourly_pm25_observations(
             station_id=SYNTH_STATION_ID,
@@ -1182,6 +1184,174 @@ class W6cModelReadinessTests(unittest.TestCase):
             )
             self.assertEqual(rep_bad["status"], "failed")
             self.assertFalse(rep_bad["file_integrity_verified"])
+
+    # ------------------------------------------------------------------
+    # 5. Round 2 Review Regression Tests (P1 #1 Station Series SHA256 + P1 #2 Validation MAE)
+    # ------------------------------------------------------------------
+    def _build_fresh_live_app_for_smoke(self):
+        p13_rows = _make_hourly_series(
+            station_id=SYNTH_STATION_ID,
+            end_utc=FIXED_ORIGIN_UTC - timedelta(hours=17),
+            hours=24,
+            source_id="AQX_P_13",
+            base_val=16.0,
+        )
+        p432_rows = _make_hourly_series(
+            station_id=SYNTH_STATION_ID,
+            end_utc=FIXED_ORIGIN_UTC,
+            hours=17,
+            source_id="AQX_P_432",
+            base_val=18.0,
+        )
+        fused = fuse_hourly_pm25_observations(
+            station_id=SYNTH_STATION_ID,
+            origin_at_utc=FIXED_ORIGIN_UTC,
+            as_of_utc=FIXED_NOW_UTC,
+            records=p13_rows + p432_rows,
+        )
+        provider = _FakeFusedLiveProvider(
+            observations=fused["observations"],
+            forecast_service=self.synth_forecast_service,
+        )
+        svc = AirGuardAPIService(
+            default_mode="synthetic_demo",
+            live_provider=provider,
+            model_bundle_dir=self.synth_bundle_dir,
+            env_file=Path("nonexistent.env"),
+            now_fn=lambda: FIXED_NOW_UTC,
+        )
+        return create_app(service=svc, rate_limit_per_min=100)
+
+    def test_w6c_smoke_station_series_sha256_positive_and_negative(self):
+        """Round 2 P1 #1：expected_station_series_sha256 核對單站 canonical_series_sha256（非全域 Frozen Split SHA），涵蓋正例、錯 SHA、非 64-hex 與 Agent 不一致。"""
+        manifest = json.loads((self.synth_bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+        correct_station_sha = str(manifest["stations"][SYNTH_STATION_ID]["canonical_series_sha256"]).lower()
+        wrong_split_sha = "ffca6a0b446d7ea68298eef9f64c5fca0546f568ab92e47b5fdb368bb96c6b92"
+        self.assertNotEqual(correct_station_sha, wrong_split_sha)
+
+        # Preflight 亦須揭露 station_canonical_series_sha256 供負責人直接對照
+        pre = self.preflight.run_w6c_model_preflight(
+            bundle_dir=self.synth_bundle_dir,
+            expected_stations=(SYNTH_STATION_ID,),
+            allow_synthetic=True,
+        )
+        self.assertEqual(pre["station_canonical_series_sha256"][SYNTH_STATION_ID], correct_station_sha)
+
+        with patch.dict("os.environ", {"MOENV_API_KEY": "OFFLINE_TEST_KEY", "AIRGUARD_LLM_API_KEY": ""}, clear=False):
+            api = self._build_fresh_live_app_for_smoke()
+            base_req = self._build_requester_for_app(api, self.w6c_smoke)
+
+            # 1) 正例：傳入正確單站 canonical_series_sha256 -> 7/7 passed & ml_live_verified=True
+            rep_ok = self.w6c_smoke.run_w6c_live_ml_smoke(
+                base_url="https://air-guard-ai-mu.vercel.app",
+                station_id=SYNTH_STATION_ID,
+                expected_model_version=self.bundle_meta["model_version"],
+                expected_station_series_sha256=correct_station_sha,
+                allow_synthetic_model_version=True,
+                requester=base_req,
+                now_utc=FIXED_NOW_UTC,
+            )
+            self.assertEqual(rep_ok["overall_outcome"], "passed", msg=json.dumps(rep_ok, ensure_ascii=False))
+            self.assertTrue(rep_ok["ml_live_verified"])
+            self.assertEqual(rep_ok["expected_station_series_sha256"], correct_station_sha)
+            self.assertEqual(rep_ok["observed_station_series_sha256"], correct_station_sha)
+            self.assertEqual(set(rep_ok["validation_mae_reference_by_horizon"].keys()), {"1h", "3h", "6h"})
+            md_ok = self.w6c_smoke.render_markdown_report(rep_ok)
+            self.assertIn("canonical_series_sha256", md_ok)
+            self.assertIn("非預測信賴區間", md_ok)
+
+            # 2) 負例：誤填全域 Frozen Split Manifest SHA256 或不同單站 SHA -> failed & ml_live_verified=False
+            rep_wrong_sha = self.w6c_smoke.run_w6c_live_ml_smoke(
+                base_url="https://air-guard-ai-mu.vercel.app",
+                station_id=SYNTH_STATION_ID,
+                expected_model_version=self.bundle_meta["model_version"],
+                expected_station_series_sha256=wrong_split_sha,
+                allow_synthetic_model_version=True,
+                requester=base_req,
+                now_utc=FIXED_NOW_UTC,
+            )
+            self.assertEqual(rep_wrong_sha["overall_outcome"], "failed")
+            self.assertFalse(rep_wrong_sha["ml_live_verified"])
+            fc_case = next(c for c in rep_wrong_sha["cases"] if c["case_id"] == "W6C_LIVE_FORECAST_1_3_6H")
+            self.assertEqual(fc_case["outcome"], "failed")
+
+            # 3) 負例：傳入非法非 64 位十六進位字串 -> ValueError / CLI exit 1
+            with self.assertRaises(ValueError):
+                self.w6c_smoke.run_w6c_live_ml_smoke(
+                    base_url="https://air-guard-ai-mu.vercel.app",
+                    station_id=SYNTH_STATION_ID,
+                    expected_model_version=self.bundle_meta["model_version"],
+                    expected_station_series_sha256="not-a-sha256",
+                    allow_synthetic_model_version=True,
+                    requester=base_req,
+                    now_utc=FIXED_NOW_UTC,
+                )
+
+            # 4) 負例：/forecast 吻合但 /agent/query 回傳不同 dataset_version -> failed & ml_live_verified=False
+            def _agent_wrong_dv_req(method: str, url: str, payload: Mapping[str, Any] | None, timeout: float):
+                resp = base_req(method, url, payload, timeout)
+                if "/api/v1/agent/query" in url:
+                    body = json.loads(resp.body_text)
+                    if body.get("forecasts"):
+                        body["forecasts"][0]["dataset_version"] = "0" * 64
+                    resp.body_text = json.dumps(body, ensure_ascii=False)
+                return resp
+
+            rep_ag_dv = self.w6c_smoke.run_w6c_live_ml_smoke(
+                base_url="https://air-guard-ai-mu.vercel.app",
+                station_id=SYNTH_STATION_ID,
+                expected_model_version=self.bundle_meta["model_version"],
+                expected_station_series_sha256=correct_station_sha,
+                allow_synthetic_model_version=True,
+                requester=_agent_wrong_dv_req,
+                now_utc=FIXED_NOW_UTC,
+            )
+            self.assertEqual(rep_ag_dv["overall_outcome"], "failed")
+            self.assertFalse(rep_ag_dv["ml_live_verified"])
+
+    def test_w6c_smoke_rejects_missing_or_invalid_validation_mae(self):
+        """Round 2 P1 #2：1/3/6h 成功預測若缺少 error_reference 或 mae_ug_m3 為 null/NaN/字串/負數/布林或宣稱信賴區間，必回 failed 且 ml_live_verified=False。"""
+        with patch.dict("os.environ", {"MOENV_API_KEY": "OFFLINE_TEST_KEY", "AIRGUARD_LLM_API_KEY": ""}, clear=False):
+            api = self._build_fresh_live_app_for_smoke()
+            base_req = self._build_requester_for_app(api, self.w6c_smoke)
+
+            mutations: list[tuple[str, str, Any]] = [
+                ("forecast_missing_error_reference", "/api/v1/forecast", lambda b: b["forecasts"][1].pop("error_reference", None)),
+                ("forecast_null_error_reference", "/api/v1/forecast", lambda b: b["forecasts"][0].__setitem__("error_reference", None)),
+                ("forecast_null_mae", "/api/v1/forecast", lambda b: b["forecasts"][2]["error_reference"].__setitem__("mae_ug_m3", None)),
+                ("forecast_nan_mae", "/api/v1/forecast", lambda b: b["forecasts"][0]["error_reference"].__setitem__("mae_ug_m3", float("nan"))),
+                ("forecast_string_mae", "/api/v1/forecast", lambda b: b["forecasts"][0]["error_reference"].__setitem__("mae_ug_m3", "2.91")),
+                ("forecast_bool_mae", "/api/v1/forecast", lambda b: b["forecasts"][0]["error_reference"].__setitem__("mae_ug_m3", True)),
+                ("forecast_negative_mae", "/api/v1/forecast", lambda b: b["forecasts"][0]["error_reference"].__setitem__("mae_ug_m3", -0.1)),
+                (
+                    "forecast_mae_claimed_as_confidence_interval",
+                    "/api/v1/forecast",
+                    lambda b: b["forecasts"][0]["error_reference"].__setitem__("is_confidence_interval", True),
+                ),
+                ("agent_missing_error_reference", "/api/v1/agent/query", lambda b: b["forecasts"][0].__setitem__("error_reference", None)),
+            ]
+
+            for label, target_path, mutate_fn in mutations:
+                with self.subTest(mae_neg=label):
+                    def _mut_req(method: str, url: str, payload: Mapping[str, Any] | None, timeout: float):
+                        resp = base_req(method, url, payload, timeout)
+                        if target_path in url and resp.status_code == 200:
+                            body = json.loads(resp.body_text)
+                            if body.get("forecasts"):
+                                mutate_fn(body)
+                            resp.body_text = json.dumps(body, ensure_ascii=False, allow_nan=True)
+                        return resp
+
+                    rep = self.w6c_smoke.run_w6c_live_ml_smoke(
+                        base_url="https://air-guard-ai-mu.vercel.app",
+                        station_id=SYNTH_STATION_ID,
+                        expected_model_version=self.bundle_meta["model_version"],
+                        allow_synthetic_model_version=True,
+                        requester=_mut_req,
+                        now_utc=FIXED_NOW_UTC,
+                    )
+                    self.assertEqual(rep["overall_outcome"], "failed", msg=label)
+                    self.assertFalse(rep["ml_live_verified"], msg=label)
 
 
 if __name__ == "__main__":
