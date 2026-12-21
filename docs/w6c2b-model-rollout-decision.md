@@ -51,8 +51,8 @@
 
 | 指標層級 | 狀態 | 數值（Linux x86_64 Python 3.12） | 誠實邊界 |
 |---|---|---|---|
-| **A. 隔離 Linux venv 實測套件體積** | **CI 實測** | 核心 API `~16.64 MB` ＋ `[ml-cpu]`（`scipy`/`numpy`/`scikit-learn`/`xgboost-cpu==3.2.0`/`joblib`，**零 `nvidia-*`**）`~264.98 MB` ＋ 選配 `[postgres]`（`psycopg-binary==3.3.6`）＋ 後端程式碼 `src/airguard + api/`（`< 1 MB`），合計 **`~285–290 MiB`**（實際 CI 輸出見 `w6c2b-linux-py312-preview-ml-bundle-check.json` artifact） | 來自乾淨 `ubuntu-latest` Python 3.12 venv 實測，**不等於 Vercel Serverless Function 打包後體積** |
-| **B. 真實 W3 精選 18 模型體積** | **本機實測** | 磁碟壓縮 **`12.73 MiB`（`13.35 MB`）**／估算解壓 **`41.00 MiB`（`42.99 MB`）** | 合併指標 A 保守規劃總計約 **`~340–350 MB`**，低於 Vercel Standard **`500 MB`** 上限（`vercel_large_functions_5gb_beta_assumed=false`），但仍須經實際 Vercel 打包確認 |
+| **A. 隔離 Linux venv 實測套件體積** | **CI 實測** | `ubuntu-latest` Python 3.12 乾淨 venv 安裝 `[ml-cpu,postgres]`（核心 API ＋ `scipy`/`numpy`/`scikit-learn`/`xgboost-cpu==3.2.0`/`joblib` ＋ `psycopg-binary==3.3.6` ＋ `src/airguard + api/`，**`nvidia-* = 0.00 MiB`**）合計 **`302.95 MiB`**；合成 18 模型冷載 `41.01 ms`、單站平均推論 `13.45 ms`、Peak RSS `155.73 MiB`（見 CI `w6c2b-linux-py312-preview-ml-bundle-check.json` artifact） | 來自乾淨 `ubuntu-latest` Python 3.12 venv 實測，**不等於 Vercel Serverless Function 打包後體積** |
+| **B. 真實 W3 精選 18 模型體積** | **本機實測** | 磁碟壓縮 **`12.73 MiB`（`13.35 MB`）**／估算解壓 **`41.00 MiB`（`42.99 MB`）**；合併指標 A 保守規劃總計 **`315.68 MiB`**（磁碟）／**`343.95 MiB`（`360.66 MB` 解壓估算）**，距 Vercel Standard **`500 MB`** 上限餘裕 **`139.34 MB`**（`vercel_large_functions_5gb_beta_assumed=false`） | 規劃加總仍須經 W6c2b2 實際 Vercel Preview 打包確認 |
 | **C. 實際 Vercel 部署 ML Function 體積** | **`not_run`** | **待 W6c2b2 核准後於隔離 Preview 實測** | W6c2b1 不修改 Production 依賴、不假設 5 GB Large Functions Beta 已開啟 |
 
 > **Lite 啟動隔離驗證**：`scripts/w6c2b_preview_ml_bundle_check.py` 透過子行程遮蔽 `xgboost` 與 `psycopg`，實證現行 Lite FastAPI 在未安裝 ML 與 Postgres 套件下仍可正常啟動並回傳 `GET /api/v1/health` HTTP 200。

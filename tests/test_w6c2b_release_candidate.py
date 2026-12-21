@@ -405,13 +405,24 @@ class TestW6c2bPreviewBundleCheckAndNegativeMatrix(unittest.TestCase):
     def test_preview_bundle_check_honesty_lite_boot_and_fail_closed_limit(self) -> None:
         from scripts.w6c2b_preview_ml_bundle_check import run_preview_bundle_check
 
-        res = run_preview_bundle_check(run_synthetic_benchmark=False, check_lite_boot=True)
+        # 以高上限檢驗結構、誠實旗標與 Lite 啟動隔離（相容於含 nvidia-nccl-cu12 之 [ml] 開發環境）
+        res = run_preview_bundle_check(
+            run_synthetic_benchmark=False,
+            check_lite_boot=True,
+            max_standard_limit_mb=2000.0,
+        )
         self.assertEqual(res["status"], "passed", msg=res.get("diagnostics"))
         self.assertFalse(res["honesty_flags"]["is_vercel_deployed_bundle_measurement"])
         self.assertEqual(res["honesty_flags"]["vercel_real_ml_function_size_status"], "not_run")
         self.assertFalse(res["honesty_flags"]["vercel_large_functions_5gb_beta_assumed"])
         self.assertFalse(res["honesty_flags"]["production_settings_modified"])
         self.assertTrue(res["lite_boot_isolation_check"]["passed"])
+
+        # 若目前環境裝有 Linux GPU CUDA 依賴（[ml]），預設 500 MB 上限必須 fail-closed 攔截
+        if res["venv_dependencies_measured"]["nvidia_cuda_mib"] > 0.0:
+            default_res = run_preview_bundle_check(run_synthetic_benchmark=False, check_lite_boot=False)
+            self.assertEqual(default_res["status"], "failed")
+            self.assertFalse(default_res["vercel_500mb_capacity_projection"]["passes_500mb_projection"])
 
         # 超過容量上限必須 fail-closed
         over = run_preview_bundle_check(
