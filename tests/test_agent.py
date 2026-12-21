@@ -360,6 +360,7 @@ class AgentW4Tests(unittest.TestCase):
             live_provider = LiveW1W3ToolProvider(
                 client=_FakeMOENVClient(),  # type: ignore[arg-type]
                 model_bundle_dir=bundle_dir,
+                allow_synthetic_model_bundle=True,
             )
             agent = AirGuardAgent(live_provider, planner=RuleOnlyPlanner())
             resp = agent.run({

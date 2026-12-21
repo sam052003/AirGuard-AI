@@ -480,12 +480,24 @@ class AirGuardAgent:
         if tool_name == "get_pm25_history":
             state["history_fetched"] = True
             state["history_result"] = dict(res)
-            self._add_source(
-                state,
-                source_id="AQX_P_13",
-                source_url=res.get("source_url"),
-                retrieved_at_utc=str(res.get("retrieved_at_utc") or now_iso),
-            )
+            raw_hist_sources = res.get("sources")
+            if isinstance(raw_hist_sources, list):
+                for s_entry in raw_hist_sources:
+                    if isinstance(s_entry, Mapping) and s_entry.get("source_id"):
+                        self._add_source(
+                            state,
+                            source_id=str(s_entry["source_id"]),
+                            source_url=s_entry.get("source_url"),
+                            retrieved_at_utc=str(s_entry.get("retrieved_at_utc") or now_iso),
+                            published_at_utc=s_entry.get("published_at_utc"),
+                        )
+            elif res.get("source_id"):
+                self._add_source(
+                    state,
+                    source_id=str(res["source_id"]),
+                    source_url=res.get("source_url"),
+                    retrieved_at_utc=str(res.get("retrieved_at_utc") or now_iso),
+                )
             if res.get("status") != "ok":
                 reason = str(res.get("reason") or "pm25_history_unavailable")
                 state["limitations"].append(f"逐時 PM2.5 歷史資料不可用（{reason}），不生成模型預測值。")

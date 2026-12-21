@@ -43,6 +43,8 @@ UTC = timezone.utc
 TST = timezone(timedelta(hours=8))
 
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+TRUSTED_HOURLY_PM25_SOURCE_IDS = frozenset({"AQX_P_13", "AQX_P_488", "AQX_P_432"})
+OFFICIAL_MOENV_DATASET_PREFIX = "https://data.moenv.gov.tw/dataset/detail/"
 VALIDATION_MAE_DISCLAIMER = (
     "error_reference.mae_ug_m3 為離線 Validation MAE 參考值，非校準預測信賴區間，亦非線上實測誤差保證。"
 )
@@ -589,9 +591,24 @@ def run_w6c_live_ml_smoke(
                 if str(b_fc.get("station_id") or "").strip() != sid:
                     d_fc.append(f"forecast 頂層 station_id 預期 {sid!r}，實測 {b_fc.get('station_id')!r}")
                 fc_sources = b_fc.get("sources") if isinstance(b_fc.get("sources"), list) else []
-                fc_src_ids = {str(s.get("source_id")) for s in fc_sources if isinstance(s, Mapping) and s.get("source_id")}
-                if "AQX_P_13" not in fc_src_ids:
-                    d_fc.append(f"forecast sources 缺少 AQX_P_13（實測：{sorted(fc_src_ids)}）")
+                fc_src_ids: set[str] = set()
+                for s_item in fc_sources:
+                    if not isinstance(s_item, Mapping) or not s_item.get("source_id"):
+                        d_fc.append("forecast sources 包含非物件或缺少 source_id 之項目")
+                        continue
+                    s_id = str(s_item["source_id"]).strip()
+                    fc_src_ids.add(s_id)
+                    if s_id not in TRUSTED_HOURLY_PM25_SOURCE_IDS:
+                        d_fc.append(f"forecast sources 含非受信任逐時來源：{s_id!r}")
+                    s_url = str(s_item.get("source_url") or "").strip()
+                    if s_url != f"{OFFICIAL_MOENV_DATASET_PREFIX}{s_id}":
+                        d_fc.append(f"forecast source {s_id} 之 source_url 與官方來源不符：{s_url!r}")
+                    if _parse_iso_utc(s_item.get("retrieved_at_utc")) is None:
+                        d_fc.append(f"forecast source {s_id} 缺少含時區 retrieved_at_utc")
+                if r_fc.status_code == 200 and not (fc_src_ids & TRUSTED_HOURLY_PM25_SOURCE_IDS):
+                    d_fc.append(
+                        f"forecast sources 缺少有效官方逐時來源（需至少含 AQX_P_13 / AQX_P_488 / AQX_P_432 之一，實測：{sorted(fc_src_ids)}）"
+                    )
                 origin_dt = _parse_iso_utc(b_fc.get("origin_at_utc"))
                 if origin_dt is None or origin_dt.minute != 0 or origin_dt.second != 0:
                     d_fc.append(f"origin_at_utc 非合法整點 UTC：{b_fc.get('origin_at_utc')!r}")
@@ -934,9 +951,19 @@ def run_w6c_live_ml_smoke(
                     )
 
                 if r_ag.status_code == 200 and ag_status in {"ok", "partial"}:
-                    for req_src in ("AQX_P_432", "AQX_P_13"):
-                        if req_src not in ag_src_ids:
-                            d_ag.append(f"Agent sources 缺少 {req_src}（實測：{sorted(ag_src_ids)}）")
+                    if "AQX_P_432" not in ag_src_ids:
+                        d_ag.append(f"Agent sources 缺少 AQX_P_432（實測：{sorted(ag_src_ids)}）")
+                    if not (ag_src_ids & TRUSTED_HOURLY_PM25_SOURCE_IDS):
+                        d_ag.append(
+                            f"Agent sources 缺少受信任逐時 PM2.5 官方來源（實測：{sorted(ag_src_ids)}）"
+                        )
+                    for s_item in ag_sources:
+                        if not isinstance(s_item, Mapping) or not s_item.get("source_id"):
+                            continue
+                        s_id = str(s_item["source_id"]).strip()
+                        if s_id in TRUSTED_HOURLY_PM25_SOURCE_IDS:
+                            if _parse_iso_utc(s_item.get("retrieved_at_utc")) is None:
+                                d_ag.append(f"Agent source {s_id} 缺少含時區 retrieved_at_utc")
                 if r_ag.status_code == 200 and ag_status == "ok":
                     if ag_aqi is None:
                         d_ag.append(f"Agent 正例缺少 official_aqi（station_id={sid!r}）")
