@@ -1,6 +1,7 @@
 """W5｜AirGuard FastAPI 核心服務層（重用 W1–W4 既有資料、模型、規則與 Agent，絕不自寫第二套衝突規則）。"""
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
@@ -39,7 +40,9 @@ from ..agent.tools import (
     align_utc_hour_slot,
 )
 from ..baselines import ALLOWED_HORIZONS
+from ..hourly_store import HourlyStoreUnavailableError
 from ..moenv import DATASET_DETAIL_URL, UTC, DataError, FetchError, resolve_api_key, validate_station_id
+from ..postgres_store import create_hourly_store_from_env
 from .schemas import ActivityEstimateRequest, AgentQueryRequest, DataMode, ForecastRequest
 from .synthetic_demo import DEMO_AS_OF_UTC, build_synthetic_demo_provider
 
@@ -136,7 +139,17 @@ class AirGuardAPIService:
         self._expected_manifest_sha256 = expected_manifest_sha256
         self._expected_model_version = expected_model_version
         self._allow_synthetic_model_bundle = bool(allow_synthetic_model_bundle)
-        self._hourly_store = hourly_store
+        if hourly_store is not None:
+            self._hourly_store = hourly_store
+            self._hourly_store_meta: dict[str, Any] = {
+                "configured": True,
+                "backend": type(hourly_store).__name__,
+                "status": "injected",
+            }
+        else:
+            env_store, env_store_meta = create_hourly_store_from_env()
+            self._hourly_store = env_store
+            self._hourly_store_meta = env_store_meta
         self._forecast_service: PM25ForecastService | None = None
         self._model_bundle_dir = self._discover_model_bundle(model_bundle_dir)
         self._live_provider_override = live_provider
@@ -368,6 +381,9 @@ class AirGuardAPIService:
                 "model_rejection_reason": model_rejection_reason,
                 "linux_abi_verified": False,
                 "hourly_history_fresh_verified": False,
+                "hourly_store_configured": bool(self._hourly_store_meta.get("configured", False)),
+                "hourly_store_backend": str(self._hourly_store_meta.get("backend") or "none"),
+                "hourly_store_status": str(self._hourly_store_meta.get("status") or "not_configured"),
                 "ml_live_verified": False,
                 "llm_ready": llm_ready,
                 "planner_mode": planner_mode,
@@ -677,13 +693,19 @@ class AirGuardAPIService:
                 }
             ]
             try:
+                range_kwargs: dict[str, Any] = {
+                    "station_id": sid,
+                    "start_at_utc": eff_start,
+                    "end_at_utc": eff_end,
+                    "timeout_sec": self._history_range_timeout_sec,
+                }
+                try:
+                    if "as_of_utc" in inspect.signature(range_fn).parameters:
+                        range_kwargs["as_of_utc"] = as_of_utc
+                except (TypeError, ValueError):
+                    pass
                 res = self._tool_executor.run_with_deadline(
-                    lambda: range_fn(
-                        station_id=sid,
-                        start_at_utc=eff_start,
-                        end_at_utc=eff_end,
-                        timeout_sec=self._history_range_timeout_sec,
-                    ),
+                    lambda: range_fn(**range_kwargs),
                     timeout_sec=self._history_range_timeout_sec,
                     label=f"{tid}:history_range",
                 )
@@ -726,6 +748,27 @@ class AirGuardAPIService:
                     "observations": [],
                     "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
                     "sources": default_sources,
+                    "limitations": limitations,
+                    "trace_id": tid,
+                }
+            except HourlyStoreUnavailableError as exc:
+                limitations.append(
+                    f"逐時觀測持久資料庫目前無法存取（{exc.reason}），已安全降級且絕不洩露連線細節或補 0。"
+                )
+                return 503, {
+                    "status": "unavailable",
+                    "reason": exc.reason,
+                    "data_mode": resolved_mode,
+                    "is_synthetic": is_synthetic,
+                    "station_id": sid,
+                    "as_of_utc": as_of_utc.isoformat(),
+                    "requested_range": requested_range,
+                    "accessible_range": None,
+                    "averaging_window": "hourly",
+                    "unit": "μg/m³",
+                    "observations": [],
+                    "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                    "sources": [],
                     "limitations": limitations,
                     "trace_id": tid,
                 }

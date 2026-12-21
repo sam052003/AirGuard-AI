@@ -68,6 +68,12 @@ jobs:
           /tmp/airguard-ml-cpu-venv/bin/python scripts/w6c2_cpu_ml_probe.py \
             --require-no-nvidia-on-linux \
             --json-out probe-artifacts/w6c2-linux-py312-cpu-ml-probe.json
+      - name: Install optional [postgres] extra and run W6c2b1 preview bundle capacity & Lite boot check
+        run: |
+          /tmp/airguard-ml-cpu-venv/bin/python -m pip install -c requirements.lock.txt --no-cache-dir -e ".[ml-cpu,postgres]"
+          /tmp/airguard-ml-cpu-venv/bin/python scripts/w6c2b_preview_ml_bundle_check.py \
+            --require-no-nvidia-on-linux \
+            --json-out probe-artifacts/w6c2b-linux-py312-preview-ml-bundle-check.json
       - name: Upload Linux Python 3.12 CPU-only ML probe artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -75,3 +81,38 @@ jobs:
           name: w6c2-linux-py312-cpu-ml-probe
           path: probe-artifacts/
           retention-days: 14
+
+  postgres-store-tests:
+    name: postgres-store-tests (linux-py3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: airguard_test
+          POSTGRES_USER: airguard
+          POSTGRES_PASSWORD: airguard_ephemeral_ci_pw
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install AirGuard with locked [ml,postgres] constraints
+        run: python -m pip install -c requirements.lock.txt -e ".[ml,postgres]"
+      - name: Run real PostgreSQL 16 integration & SQLite parity tests
+        env:
+          AIRGUARD_TEST_POSTGRES_URL: postgresql://airguard:airguard_ephemeral_ci_pw@127.0.0.1:5432/airguard_test?sslmode=disable
+          AIRGUARD_POSTGRES_ALLOW_INSECURE_LOCAL: "1"
+        run: python -m unittest tests/test_w6c2b_postgres_integration.py -v

@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import median
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
+from urllib.parse import urlsplit, urlunsplit
 
 from .live_history import (
     ALLOWED_PM25_POLLUTANTS,
@@ -33,6 +34,118 @@ HOURLY_STORE_SCHEMA_VERSION = "w6c2.hourly_store.v1"
 DEFAULT_RETENTION_HOURS = 168
 MIN_VALID_HISTORY_24H = 6
 MAX_OBSERVATION_AGE_HOURS = 2
+FRESHNESS_POLICY_ID = "wall_clock_lte_2h_and_origin_lte_2h_and_valid24h_gte_6"
+
+
+class HourlyStoreUnavailableError(RuntimeError):
+    """逐時持久資料庫無法連線、驅動缺失或設定無效；訊息絕不洩露連線密碼或完整 DSN。"""
+
+    def __init__(self, reason: str, message: str | None = None) -> None:
+        self.reason = str(reason or "hourly_store_unavailable")
+        super().__init__(message or f"逐時觀測持久資料庫目前不可用（{self.reason}）")
+
+
+def redact_database_url(dsn: str | None) -> str:
+    """移除資料庫連線字串之帳號、密碼與查詢參數，供健康檢查與稽核安全輸出。"""
+    if not dsn or not isinstance(dsn, str):
+        return "<unset>"
+    text = dsn.strip()
+    if not text:
+        return "<unset>"
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return "<invalid_dsn>"
+    if not parsed.scheme:
+        return "<invalid_dsn>"
+    host = parsed.hostname or "<unknown-host>"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parsed.port}" if parsed.port else ""
+    netloc = f"***@{host}{port}" if (parsed.username or parsed.password) else f"{host}{port}"
+    path = parsed.path or ""
+    return urlunsplit((parsed.scheme.lower(), netloc, path, "", ""))
+
+
+def compute_freshness_sli_from_fused(
+    *,
+    station_id: str,
+    as_of_dt: datetime,
+    origin_dt: datetime,
+    window_hours: int,
+    fused: Mapping[str, Any],
+    min_observed_at_utc: str | None,
+    max_observed_at_utc: str | None,
+    stored_rows_for_station: int,
+) -> dict[str, Any]:
+    """SQLite 與 PostgreSQL 共用之確定性新鮮度／延遲／完整率 SLI 計算（零雙重規則漂移）。"""
+    obs = list(fused.get("observations") or [])
+    ok_rows = [r for r in obs if r.get("quality_flag") == "ok" and r.get("value_ug_m3") is not None]
+    missing_n = sum(1 for r in obs if r.get("quality_flag") == "missing")
+    invalid_n = sum(1 for r in obs if r.get("quality_flag") == "invalid")
+
+    latest_ok_dt: datetime | None = None
+    if ok_rows:
+        latest_ok_dt = max(_parse_explicit_utc(r["observed_at_utc"], field_name="observed_at_utc") for r in ok_rows)
+
+    freshness_lag_h = (
+        round((as_of_dt - latest_ok_dt).total_seconds() / 3600.0, 3)
+        if latest_ok_dt is not None
+        else None
+    )
+    origin_age_h = (
+        int(round((origin_dt - latest_ok_dt).total_seconds() / 3600.0))
+        if latest_ok_dt is not None
+        else None
+    )
+
+    delays_h: list[float] = []
+    for r in ok_rows:
+        if r.get("available_at_utc"):
+            o_dt = _parse_explicit_utc(r["observed_at_utc"], field_name="observed_at_utc")
+            a_dt = _parse_explicit_utc(r["available_at_utc"], field_name="available_at_utc")
+            delays_h.append(max(0.0, (a_dt - o_dt).total_seconds() / 3600.0))
+
+    retention_span_h: float | None = None
+    if min_observed_at_utc and max_observed_at_utc:
+        min_d = _parse_explicit_utc(min_observed_at_utc, field_name="min_ts")
+        max_d = _parse_explicit_utc(max_observed_at_utc, field_name="max_ts")
+        retention_span_h = round((max_d - min_d).total_seconds() / 3600.0, 2)
+
+    valid_24h = len(ok_rows)
+    wall_clock_fresh = (
+        freshness_lag_h is not None
+        and 0.0 <= freshness_lag_h <= float(MAX_OBSERVATION_AGE_HOURS) + 1e-6
+    )
+    origin_slot_fresh = (
+        origin_age_h is not None
+        and 0 <= origin_age_h <= MAX_OBSERVATION_AGE_HOURS
+    )
+    eligible = bool(wall_clock_fresh and origin_slot_fresh and valid_24h >= MIN_VALID_HISTORY_24H)
+
+    return {
+        "schema_version": HOURLY_STORE_SCHEMA_VERSION,
+        "freshness_policy": FRESHNESS_POLICY_ID,
+        "station_id": station_id,
+        "as_of_utc": as_of_dt.isoformat(),
+        "origin_at_utc": origin_dt.isoformat(),
+        "window_hours": window_hours,
+        "latest_valid_observed_at_utc": latest_ok_dt.isoformat() if latest_ok_dt is not None else None,
+        "freshness_lag_hours": freshness_lag_h,
+        "origin_observation_age_hours": origin_age_h,
+        "wall_clock_fresh": wall_clock_fresh,
+        "origin_slot_fresh": origin_slot_fresh,
+        "availability_delay_hours_median": round(median(delays_h), 3) if delays_h else None,
+        "valid_count": valid_24h,
+        "missing_count": missing_n,
+        "invalid_count": invalid_n,
+        "completeness_ratio": round(valid_24h / window_hours, 4),
+        "error_or_invalid_ratio": round(invalid_n / window_hours, 4),
+        "conflict_count": len(fused.get("conflict_log") or []),
+        "eligible_for_w3_ml": eligible,
+        "retention_span_hours": retention_span_h,
+        "stored_rows_for_station": int(stored_rows_for_station),
+    }
 
 
 @runtime_checkable
@@ -499,35 +612,6 @@ class SQLiteHourlyObservationStore:
             as_of_utc=as_of_dt,
             hours=win_h,
         )
-        obs = list(fused.get("observations") or [])
-        ok_rows = [r for r in obs if r.get("quality_flag") == "ok" and r.get("value_ug_m3") is not None]
-        missing_n = sum(1 for r in obs if r.get("quality_flag") == "missing")
-        invalid_n = sum(1 for r in obs if r.get("quality_flag") == "invalid")
-
-        latest_ok_dt: datetime | None = None
-        if ok_rows:
-            latest_ok_dt = max(_parse_explicit_utc(r["observed_at_utc"], field_name="observed_at_utc") for r in ok_rows)
-
-        freshness_lag_h = (
-            round((as_of_dt - latest_ok_dt).total_seconds() / 3600.0, 3)
-            if latest_ok_dt is not None
-            else None
-        )
-        origin_age_h = (
-            int(round((origin_dt - latest_ok_dt).total_seconds() / 3600.0))
-            if latest_ok_dt is not None
-            else None
-        )
-
-        # 發布／取得延遲（available_at_utc - observed_at_utc）
-        delays_h: list[float] = []
-        for r in ok_rows:
-            if r.get("available_at_utc"):
-                o_dt = _parse_explicit_utc(r["observed_at_utc"], field_name="observed_at_utc")
-                a_dt = _parse_explicit_utc(r["available_at_utc"], field_name="available_at_utc")
-                delays_h.append(max(0.0, (a_dt - o_dt).total_seconds() / 3600.0))
-
-        # 總留存時間跨度
         span_row = self._conn.execute(
             """
             SELECT MIN(observed_at_utc) AS min_ts, MAX(observed_at_utc) AS max_ts, COUNT(1) AS total_rows
@@ -536,48 +620,16 @@ class SQLiteHourlyObservationStore:
             """,
             (sid, as_of_dt.isoformat()),
         ).fetchone()
-        retention_span_h: float | None = None
-        if span_row and span_row["min_ts"] and span_row["max_ts"]:
-            min_d = _parse_explicit_utc(span_row["min_ts"], field_name="min_ts")
-            max_d = _parse_explicit_utc(span_row["max_ts"], field_name="max_ts")
-            retention_span_h = round((max_d - min_d).total_seconds() / 3600.0, 2)
-
-        valid_24h = len(ok_rows)
-        # 統一嚴格牆鐘新鮮度政策（與 ToolRegistry／API 推論一致）：
-        # 須同時滿足真實伺服器牆鐘延遲 <= 2.0h、整點相對年齡 0..2h 且過去 24h 有效觀測 >= 6 筆
-        wall_clock_fresh = (
-            freshness_lag_h is not None
-            and 0.0 <= freshness_lag_h <= float(MAX_OBSERVATION_AGE_HOURS) + 1e-6
+        return compute_freshness_sli_from_fused(
+            station_id=sid,
+            as_of_dt=as_of_dt,
+            origin_dt=origin_dt,
+            window_hours=win_h,
+            fused=fused,
+            min_observed_at_utc=str(span_row["min_ts"]) if (span_row and span_row["min_ts"]) else None,
+            max_observed_at_utc=str(span_row["max_ts"]) if (span_row and span_row["max_ts"]) else None,
+            stored_rows_for_station=int(span_row["total_rows"]) if span_row else 0,
         )
-        origin_slot_fresh = (
-            origin_age_h is not None
-            and 0 <= origin_age_h <= MAX_OBSERVATION_AGE_HOURS
-        )
-        eligible = bool(wall_clock_fresh and origin_slot_fresh and valid_24h >= MIN_VALID_HISTORY_24H)
-
-        return {
-            "schema_version": HOURLY_STORE_SCHEMA_VERSION,
-            "freshness_policy": "wall_clock_lte_2h_and_origin_lte_2h_and_valid24h_gte_6",
-            "station_id": sid,
-            "as_of_utc": as_of_dt.isoformat(),
-            "origin_at_utc": origin_dt.isoformat(),
-            "window_hours": win_h,
-            "latest_valid_observed_at_utc": latest_ok_dt.isoformat() if latest_ok_dt is not None else None,
-            "freshness_lag_hours": freshness_lag_h,
-            "origin_observation_age_hours": origin_age_h,
-            "wall_clock_fresh": wall_clock_fresh,
-            "origin_slot_fresh": origin_slot_fresh,
-            "availability_delay_hours_median": round(median(delays_h), 3) if delays_h else None,
-            "valid_count": valid_24h,
-            "missing_count": missing_n,
-            "invalid_count": invalid_n,
-            "completeness_ratio": round(valid_24h / win_h, 4),
-            "error_or_invalid_ratio": round(invalid_n / win_h, 4),
-            "conflict_count": len(fused.get("conflict_log") or []),
-            "eligible_for_w3_ml": eligible,
-            "retention_span_hours": retention_span_h,
-            "stored_rows_for_station": int(span_row["total_rows"]) if span_row else 0,
-        }
 
     def prune_older_than(self, cutoff_utc: datetime) -> int:
         cutoff_dt = _parse_explicit_utc(cutoff_utc, field_name="cutoff_utc")

@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""W6c2b1｜單次執行官方 `AQX_P_432` 逐時 PM2.5 收集與 `AQX_P_13` 回補 CLI（無自動排程）。
+
+支援模式：
+- `--mode collect-once --input-json <path>`：離線 Fixture 驗證 `AQX_P_432` 逐時 PM2.5 收集。
+- `--mode backfill-p13 --input-json <path>`：離線 Fixture 驗證 `AQX_P_13` 日更歷史回補。
+- `--mode collect-once --live`：手動單次呼叫環境部正式 `AQX_P_432`（需由負責人於本機／受控環境設定 `MOENV_API_KEY`，CI 絕不自動執行）。
+
+嚴格限制：
+- 絕不啟動背景排程、Cron 或任何未經授權的長期收集服務。
+- 絕不於 stdout／stderr 輸出 API Key 或資料庫連線密碼。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from airguard.hourly_collector import (  # noqa: E402
+    DEFAULT_MAX_P432_SNAPSHOT_AGE_HOURS,
+    backfill_aqx_p13_payload_once,
+    collect_aqx_p432_live_once,
+    collect_aqx_p432_payload_once,
+    make_store_from_cli_args,
+)
+from airguard.hourly_store import HourlyStoreUnavailableError  # noqa: E402
+from airguard.moenv import DataError, FetchError  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="AirGuard W6c2b1｜單次執行官方 AQX_P_432 逐時 PM2.5 收集／AQX_P_13 回補工具（無排程）"
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("collect-once", "backfill-p13"),
+        default="collect-once",
+        help="collect-once：單次收集 AQX_P_432 逐時 PM2.5；backfill-p13：單次回補 AQX_P_13 日更歷史",
+    )
+    parser.add_argument("--sqlite-path", default=None, help="本機／CI 離線 SQLite 路徑（不可作 Production 持久庫）")
+    parser.add_argument(
+        "--postgres-dsn-env",
+        default=None,
+        help="由指定環境變數讀取 PostgreSQL DSN（避免將密碼寫入命令列參數）",
+    )
+    parser.add_argument(
+        "--allow-insecure-local-postgres",
+        action="store_true",
+        help="僅供本機／GitHub Actions 暫時性 127.0.0.1 Postgres 容器測試停用 TLS",
+    )
+    parser.add_argument("--input-json", default=None, help="離線 JSON Fixture 路徑（預設與 CI 模式）")
+    parser.add_argument("--live", action="store_true", help="明確請求單次呼叫環境部正式 API（需設定 MOENV_API_KEY）")
+    parser.add_argument("--retrieved-at-utc", default=None, help="離線測試用之明確含時區取得時間 ISO-8601")
+    parser.add_argument(
+        "--stations",
+        default=None,
+        help="逗號分隔測站 ID（預設臺中六站 28,29,30,31,32,88）",
+    )
+    parser.add_argument(
+        "--max-snapshot-age-hours",
+        type=float,
+        default=DEFAULT_MAX_P432_SNAPSHOT_AGE_HOURS,
+        help="AQX_P_432 快照最大允許延遲小時數（預設 2.0；負值表示停用此上限）",
+    )
+    parser.add_argument(
+        "--prune-retention-hours",
+        type=int,
+        default=None,
+        help="選填：清理超過 N 小時之舊觀測（須 >= 168）",
+    )
+    parser.add_argument("--json-out", default=None, help="選填：將摘要 JSON 寫入指定檔案")
+    args = parser.parse_args(argv)
+
+    if bool(args.input_json) == bool(args.live):
+        print("ERROR: 必須且僅能擇一指定 --input-json（離線）或 --live（手動單次官方 API）", file=sys.stderr)
+        return 2
+    if args.mode == "backfill-p13" and args.live:
+        print("ERROR: backfill-p13 僅支援透過已下載驗證之 --input-json 離線批次寫入", file=sys.stderr)
+        return 2
+
+    postgres_dsn: str | None = None
+    if args.postgres_dsn_env:
+        postgres_dsn = str(os.environ.get(args.postgres_dsn_env) or "").strip()
+        if not postgres_dsn:
+            print(f"ERROR: 環境變數 {args.postgres_dsn_env} 未設定或為空", file=sys.stderr)
+            return 2
+
+    station_list = [s.strip() for s in args.stations.split(",") if s.strip()] if args.stations else None
+    max_age = None if args.max_snapshot_age_hours < 0 else float(args.max_snapshot_age_hours)
+
+    store = None
+    try:
+        store = make_store_from_cli_args(
+            sqlite_path=args.sqlite_path,
+            postgres_dsn=postgres_dsn,
+            allow_insecure_local_postgres=bool(args.allow_insecure_local_postgres),
+        )
+        if args.mode == "collect-once":
+            if args.live:
+                report = collect_aqx_p432_live_once(
+                    store,
+                    station_ids=station_list,
+                    max_snapshot_age_hours=max_age,
+                    prune_retention_hours=args.prune_retention_hours,
+                )
+            else:
+                payload = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
+                report = collect_aqx_p432_payload_once(
+                    payload,
+                    store,
+                    retrieved_at_utc=args.retrieved_at_utc,
+                    station_ids=station_list,
+                    max_snapshot_age_hours=max_age,
+                    prune_retention_hours=args.prune_retention_hours,
+                    is_live_api=False,
+                )
+        else:
+            payload = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
+            report = backfill_aqx_p13_payload_once(
+                payload,
+                store,
+                retrieved_at_utc=args.retrieved_at_utc,
+                station_ids=station_list,
+                prune_retention_hours=args.prune_retention_hours,
+                is_live_api=False,
+            )
+    except (HourlyStoreUnavailableError, DataError, FetchError, ValueError, OSError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if store is not None and hasattr(store, "close"):
+            try:
+                store.close()
+            except Exception:
+                pass
+
+    text = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.json_out:
+        out_p = Path(args.json_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(text + "\n", encoding="utf-8")
+    print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
