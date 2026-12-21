@@ -2,15 +2,17 @@
 
 ## 1. W1–W5 Python 依賴與單一鎖檔策略
 
-W1–W5 共用根目錄單一 pip constraints 鎖檔 [`requirements.lock.txt`](../requirements.lock.txt) 並在 [`pyproject.toml`](../pyproject.toml) 聲明相容版本範圍；本機安裝與 GitHub Actions CI（Python 3.11／3.12）統一執行：
+W1–W6 共用根目錄單一 pip constraints 鎖檔 [`requirements.lock.txt`](../requirements.lock.txt) 並在 [`pyproject.toml`](../pyproject.toml) 聲明相容版本範圍；為避免 Vercel Serverless 建置超出 500 MB 上限（`xgboost` 於 Linux 會附帶 `~300+ MB` `nvidia-nccl-cu12`），`pyproject.toml` 預設 `[project].dependencies` 僅含輕量核心 API／MOENV 套件，W3 ML 套件置於 `[project.optional-dependencies].ml`。本機完整開發與 GitHub Actions CI（Python 3.11／3.12）統一執行：
 
 ```powershell
-# Windows PowerShell（優先使用 py）
-py -m pip install -c requirements.lock.txt -e .
+# Windows PowerShell（優先使用 py；完整 W1-W6 含 ML 測試）
+py -m pip install -c requirements.lock.txt -e ".[ml]"
 ```
 
 ```bash
-# Linux / GitHub Actions CI
+# Linux / GitHub Actions CI（完整 W1-W6 含 ML 測試）
+python -m pip install -c requirements.lock.txt -e ".[ml]"
+# 僅安裝輕量 API / MOENV 核心（Vercel Serverless Lite 建置）
 python -m pip install -c requirements.lock.txt -e .
 ```
 

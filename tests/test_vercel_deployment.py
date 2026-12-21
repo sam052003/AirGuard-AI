@@ -160,12 +160,21 @@ class VercelDeploymentTests(unittest.TestCase):
         self.assertLessEqual(fn_cfg["maxDuration"], 300)
 
         exclude_pattern = str(fn_cfg.get("excludeFiles") or "")
-        for must_exclude in ("app/**", "docs/**", "tests/**", "experiments/**", "data/**", "models/**"):
+        for must_exclude in ("app/**", "docs/**", "tests/**", "scripts/**", "experiments/**", "data/**", "models/**"):
             self.assertIn(must_exclude, exclude_pattern)
 
         # Vercel FastAPI Backend Framework 採原生 ASGI 路由；禁止以內部 rewrite 將 /api/v1/* 改寫至 /api/index.py（否則線上全部 404）
         rewrites = cfg.get("rewrites") or []
         self.assertEqual(rewrites, [])
+
+        # 防止 Vercel Python Lambda 再次觸發 500 MB LAMBDA_SIZE_EXCEEDED：
+        # 預設 [project].dependencies 僅保留輕量 FastAPI/MOENV 核心，重型 ML 套件置於 [project.optional-dependencies].ml
+        pyproject = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
+        core_deps = [str(d).lower() for d in pyproject.get("project", {}).get("dependencies", [])]
+        ml_deps = [str(d).lower() for d in pyproject.get("project", {}).get("optional-dependencies", {}).get("ml", [])]
+        for heavy in ("xgboost", "scipy", "scikit-learn", "numpy", "joblib"):
+            self.assertFalse(any(d.startswith(heavy) for d in core_deps), f"核心 Vercel 依賴不可直接包含重型套件：{heavy}")
+            self.assertTrue(any(d.startswith(heavy) for d in ml_deps), f"optional-dependencies.ml 應保留 W3 套件：{heavy}")
 
     def test_vercel_native_fastapi_routing_never_rewrites_api_v1_to_index_py(self):
         """回歸防護（Issue #21）：驗證 vercel.json 不含會改壞 FastAPI 路徑的 rewrite，且原生 ASGI 路由正確服務 /openapi.json、/docs 與 /api/v1/*。"""

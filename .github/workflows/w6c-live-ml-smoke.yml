@@ -1,0 +1,122 @@
+name: W6c Live W3 ML Smoke (Manual Production Verification)
+
+# 僅允許手動觸發（workflow_dispatch）：嚴禁於 Push / PR / 排程自動對 Production 與環境部 API 發送請求。
+# 不使用任何 GitHub Secrets；僅供 W6c2 經專案負責人授權部署可信任 W3 模型與新鮮逐時資料管線後手動驗證。
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "受控正式前端 HTTPS 網址（預設 https://air-guard-ai-mu.vercel.app）"
+        required: false
+        default: "https://air-guard-ai-mu.vercel.app"
+        type: string
+      station_id:
+        description: "受測臺中官方測站 ID（預設 32 西屯）"
+        required: false
+        default: "32"
+        type: string
+      expected_model_version:
+        description: "必填：負責人核准之正式 W3 模型版本（例：w3-v1-f25afb32-ffca6a0b；未提供時將回 blocked，絕不判定通過）"
+        required: true
+        default: ""
+        type: string
+      expected_station_series_sha256:
+        description: "選填：核准之目標測站 canonical_series_sha256（64 位十六進位，比對 forecast.dataset_version；非全域 Frozen Split Manifest SHA256）"
+        required: false
+        default: ""
+        type: string
+      timeout_sec:
+        description: "單次 HTTP 請求逾時秒數（上限 60）"
+        required: false
+        default: "25"
+        type: string
+      commit_sha:
+        description: "選填：已確認之部署 Commit SHA（僅供報告標記）"
+        required: false
+        default: ""
+        type: string
+      deployment_id:
+        description: "選填：已確認之 Vercel Deployment ID（僅供報告標記）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: w6c-live-ml-smoke-manual
+  cancel-in-progress: false
+
+jobs:
+  live-ml-smoke:
+    name: w6c-production-live-ml-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Run zero-key W6c Live W3 ML smoke test
+        id: smoke
+        continue-on-error: true
+        env:
+          SMOKE_BASE_URL: ${{ inputs.base_url }}
+          SMOKE_STATION_ID: ${{ inputs.station_id }}
+          SMOKE_MODEL_VERSION: ${{ inputs.expected_model_version }}
+          SMOKE_STATION_SERIES_SHA256: ${{ inputs.expected_station_series_sha256 }}
+          SMOKE_TIMEOUT: ${{ inputs.timeout_sec }}
+          SMOKE_COMMIT_SHA: ${{ inputs.commit_sha }}
+          SMOKE_DEPLOYMENT_ID: ${{ inputs.deployment_id }}
+        run: |
+          mkdir -p smoke-artifacts
+          ARGS=(
+            --base-url "$SMOKE_BASE_URL"
+            --station-id "$SMOKE_STATION_ID"
+            --timeout "$SMOKE_TIMEOUT"
+            --json-out smoke-artifacts/w6c-live-ml-smoke.json
+            --md-out smoke-artifacts/w6c-live-ml-smoke.md
+            --format markdown
+          )
+          if [ -n "$SMOKE_MODEL_VERSION" ]; then
+            ARGS+=(--expected-model-version "$SMOKE_MODEL_VERSION")
+          fi
+          if [ -n "$SMOKE_STATION_SERIES_SHA256" ]; then
+            ARGS+=(--expected-station-series-sha256 "$SMOKE_STATION_SERIES_SHA256")
+          fi
+          if [ -n "$SMOKE_COMMIT_SHA" ]; then
+            ARGS+=(--commit-sha "$SMOKE_COMMIT_SHA")
+          fi
+          if [ -n "$SMOKE_DEPLOYMENT_ID" ]; then
+            ARGS+=(--deployment-id "$SMOKE_DEPLOYMENT_ID")
+          fi
+          set +e
+          python scripts/w6c_live_ml_smoke.py "${ARGS[@]}"
+          EXIT_CODE=$?
+          set -e
+          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+          if [ -f smoke-artifacts/w6c-live-ml-smoke.md ]; then
+            cat smoke-artifacts/w6c-live-ml-smoke.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$EXIT_CODE"
+
+      - name: Upload W6c Live ML smoke report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: w6c-live-ml-smoke-report
+          path: smoke-artifacts/
+          retention-days: 14
+
+      - name: Enforce smoke result
+        if: steps.smoke.outputs.exit_code != '0'
+        run: |
+          echo "W6c Live ML smoke exited with code ${{ steps.smoke.outputs.exit_code }} (3=degraded stale/sparse observations, 2=blocked model not ready or SSO protection, 1=contract failed)."
+          exit "${{ steps.smoke.outputs.exit_code }}"

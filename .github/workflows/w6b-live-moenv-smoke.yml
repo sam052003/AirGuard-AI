@@ -10,6 +10,14 @@ on:
         required: false
         default: "https://air-guard-ai-mu.vercel.app"
         type: string
+      profile:
+        description: "驗收分流：w6b_no_model（歷史 6 案例含無模型 503 守衛）或 moenv_only（W6c2 部署模型後僅驗 MOENV 4 案例）"
+        required: false
+        default: "w6b_no_model"
+        type: choice
+        options:
+          - w6b_no_model
+          - moenv_only
       station_id:
         description: "受測臺中官方測站 ID（預設 32 西屯）"
         required: false
@@ -59,6 +67,7 @@ jobs:
         continue-on-error: true
         env:
           SMOKE_BASE_URL: ${{ inputs.base_url }}
+          SMOKE_PROFILE: ${{ inputs.profile }}
           SMOKE_STATION_ID: ${{ inputs.station_id }}
           SMOKE_TIMEOUT: ${{ inputs.timeout_sec }}
           SMOKE_COMMIT_SHA: ${{ inputs.commit_sha }}
@@ -67,6 +76,7 @@ jobs:
           mkdir -p smoke-artifacts
           ARGS=(
             --base-url "$SMOKE_BASE_URL"
+            --profile "${SMOKE_PROFILE:-w6b_no_model}"
             --station-id "$SMOKE_STATION_ID"
             --timeout "$SMOKE_TIMEOUT"
             --json-out smoke-artifacts/w6b-live-moenv-smoke.json

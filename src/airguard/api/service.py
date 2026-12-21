@@ -175,7 +175,13 @@ class AirGuardAPIService:
                     self._forecast_service = None
                 else:
                     try:
-                        self._forecast_service = PM25ForecastService.load(self._model_bundle_dir)
+                        pinned_sha = os.environ.get("AIRGUARD_MODEL_MANIFEST_SHA256", "").strip() or None
+                        load_mode = os.environ.get("AIRGUARD_MODEL_LOAD_MODE", "").strip().lower()
+                        self._forecast_service = PM25ForecastService.load(
+                            self._model_bundle_dir,
+                            selected_only=(load_mode == "selected_only"),
+                            expected_manifest_sha256=pinned_sha,
+                        )
                     except (ModelCompatibilityError, OSError, ValueError):
                         self._forecast_service = None
             self._bundle_checked = True
