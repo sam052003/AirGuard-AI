@@ -12,6 +12,7 @@
 # - xgboost (Apache-2.0): XGBRegressor gradient boosted trees
 # - xgboost-cpu (Apache-2.0): Linux CPU-only wheel for [ml-cpu] extra (avoids Linux nvidia-nccl-cu12 GPU dependency)
 # - nvidia-nccl-cu12 (NVIDIA Proprietary / redistribution wheel): Linux-only runtime requirement declared by xgboost 3.2.0
+# - psycopg / psycopg-binary (LGPL-3.0-or-later): optional [postgres] extra for W6c2b durable PostgreSQL hourly store (NOT installed in Lite Vercel runtime)
 # - fastapi (MIT), starlette (BSD-3-Clause), pydantic (MIT), pydantic-core (MIT): W5 HTTP API & schema validation
 # - uvicorn (BSD-3-Clause), click (BSD-3-Clause), h11 (MIT): W5 ASGI web server
 # - httpx (BSD-3-Clause), httpcore (BSD-3-Clause), anyio (MIT), certifi (MPL-2.0), idna (BSD-3-Clause): FastAPI TestClient & HTTP transport
@@ -46,3 +47,5 @@ typing-inspection==0.4.4
 opentelemetry-api==1.45.0
 exceptiongroup==1.3.1; python_version < "3.11"
 colorama==0.4.6; platform_system == "Windows"
+psycopg==3.3.6
+psycopg-binary==3.3.6

@@ -19,7 +19,8 @@ import threading
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence
 
 from ..baselines import ALLOWED_HORIZONS, _require_aware_utc
-from ..live_history import build_sources_from_hourly_observations
+from ..hourly_store import HourlyStoreUnavailableError
+from ..live_history import build_sources_from_hourly_observations, fuse_hourly_pm25_observations
 from ..moenv import (
     DATASET_DETAIL_URL,
     UTC,
@@ -705,6 +706,18 @@ class LiveW1W3ToolProvider:
                 "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
                 "retrieved_at_utc": fetched["provenance"].get("retrieved_at_utc", now_iso),
             }
+        except HourlyStoreUnavailableError as exc:
+            return {
+                "status": "unavailable",
+                "reason": exc.reason,
+                "observations": [],
+                "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                "source_id": None,
+                "source_url": None,
+                "retrieved_at_utc": now_iso,
+                "sources": [],
+                "source_breakdown": {},
+            }
         except (ValueError, DataError, FetchError, OSError) as exc:
             return {
                 "status": "unavailable",
@@ -724,13 +737,46 @@ class LiveW1W3ToolProvider:
         end_at_utc: datetime,
         max_pages: int = 5,
         timeout_sec: float | None = None,
+        as_of_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """透過受控分頁查詢 MOENV AQX_P_13 指定 UTC 時間區間；若查詢區間超出可取得分頁範圍，明確回報 historical_range_not_supported。"""
+        """透過逐時持久儲存或受控分頁查詢指定 UTC 時間區間；超出可取得範圍時明確回報 historical_range_not_supported。"""
         now_iso = datetime.now(UTC).isoformat()
         try:
             sid = validate_station_id(station_id)
             start_dt = _require_aware_utc(start_at_utc, name="start_at_utc")
             end_dt = _require_aware_utc(end_at_utc, name="end_at_utc")
+            if self._hourly_store is not None:
+                ref_dt = _require_aware_utc(as_of_utc, name="as_of_utc") if as_of_utc is not None else datetime.now(UTC)
+                raw_rows = self._hourly_store.query_observations(
+                    sid,
+                    start_at_utc=start_dt,
+                    end_at_utc=end_dt,
+                    as_of_utc=ref_dt,
+                )
+                fused = fuse_hourly_pm25_observations(
+                    station_id=sid,
+                    origin_at_utc=end_dt,
+                    as_of_utc=ref_dt,
+                    records=raw_rows,
+                    require_provenance_timestamp=True,
+                )
+                obs = list(fused.get("observations") or [])
+                actual_sources, source_breakdown = build_sources_from_hourly_observations(
+                    obs, default_retrieved_at_utc=now_iso
+                )
+                primary_src = actual_sources[0] if actual_sources else None
+                return {
+                    "status": "ok" if obs else "unavailable",
+                    "reason": None if obs else str(fused.get("reason") or "pm25_history_unavailable"),
+                    "observations": obs,
+                    "quality": fused.get("quality") or quality_summary(obs),
+                    "accessible_range": fused.get("accessible_range"),
+                    "source_id": primary_src["source_id"] if primary_src else None,
+                    "source_url": primary_src["source_url"] if primary_src else None,
+                    "retrieved_at_utc": primary_src["retrieved_at_utc"] if primary_src else now_iso,
+                    "sources": actual_sources,
+                    "source_breakdown": source_breakdown,
+                }
             eff_timeout = self._resolve_effective_timeout(timeout_sec)
             client = self._get_client()
             fetched = self._call_client_method(
@@ -793,6 +839,19 @@ class LiveW1W3ToolProvider:
                 "source_id": "AQX_P_13",
                 "source_url": f"{DATASET_DETAIL_URL}/AQX_P_13",
                 "retrieved_at_utc": retrieved_iso,
+            }
+        except HourlyStoreUnavailableError as exc:
+            return {
+                "status": "unavailable",
+                "reason": exc.reason,
+                "observations": [],
+                "quality": {"slots": 0, "ok": 0, "missing": 0, "invalid": 0, "valid_ratio": None},
+                "accessible_range": None,
+                "source_id": None,
+                "source_url": None,
+                "retrieved_at_utc": now_iso,
+                "sources": [],
+                "source_breakdown": {},
             }
         except (ValueError, DataError, FetchError, OSError) as exc:
             return {

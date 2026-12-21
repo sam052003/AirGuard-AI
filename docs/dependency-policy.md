@@ -14,6 +14,8 @@ py -m pip install -c requirements.lock.txt -e ".[ml]"
 python -m pip install -c requirements.lock.txt -e ".[ml]"
 # Linux CPU-only ML 執行期（使用官方 xgboost-cpu==3.2.0 輪子，移除 Linux nvidia-nccl-cu12）
 python -m pip install -c requirements.lock.txt -e ".[ml-cpu]"
+# 選配 PostgreSQL 持久化 Adapter（W6c2b1；Lite Vercel Runtime 不安裝）
+python -m pip install -c requirements.lock.txt -e ".[ml,postgres]"
 # 僅安裝輕量 API / MOENV 核心（Vercel Serverless Lite 建置）
 python -m pip install -c requirements.lock.txt -e .
 ```
@@ -35,6 +37,7 @@ python -m pip install -c requirements.lock.txt -e .
 | `starlette` / `pydantic` / `pydantic-core` | 間接依賴（`fastapi`） | — | `1.7.0` / `2.13.5` / `2.46.5` | BSD-3-Clause / MIT | FastAPI 底層請求處理與嚴格輸入 Schema 驗證（`extra="forbid"`） |
 | `threadpoolctl` | 間接依賴（`scikit-learn`） | — | `3.8.0` | BSD-3-Clause | BLAS／OpenMP 執行緒控制 |
 | `nvidia-nccl-cu12` | 間接依賴（Linux `xgboost`） | — | `2.32.7; platform_system == "Linux"` | NVIDIA Redistribution | `xgboost==3.2.0` 於 Linux 輪子聲明之執行期相依；Windows 不安裝 |
+| `psycopg` / `psycopg-binary` | 選配依賴（`[postgres]`） | `>=3.2.0,<4.0.0` | `3.3.6` | LGPL-3.0-or-later | W6c2b1 PostgreSQL 逐時持久化 Adapter 驅動（模組採延遲匯入，Lite Vercel Runtime 預設不安裝） |
 
 > **未引入重型非必要套件**：核心執行期依賴刻意不引入 PyTorch、TensorFlow、LightGBM、SHAP（屬 P1）或 `pandas`，避免 CI 體積膨脹與多餘授權風險。
 
