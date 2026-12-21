@@ -36,6 +36,8 @@ from typing import Any, Callable, Mapping
 DEFAULT_BASE_URL = "https://air-guard-ai-mu.vercel.app"
 CONTROLLED_ALLOWED_HOSTS = frozenset({"air-guard-ai-mu.vercel.app"})
 REQUIRED_OFFICIAL_SOURCES = ("AQX_P_07", "AQX_P_432", "AQX_P_13")
+ALLOWED_W6B_PROFILES = ("w6b_no_model", "moenv_only")
+DEFAULT_W6B_PROFILE = "w6b_no_model"
 DEFAULT_STATION_ID = "32"
 DEFAULT_TIMEOUT_SEC = 20.0
 MAX_TIMEOUT_SEC = 60.0
@@ -441,6 +443,7 @@ def run_w6b_live_moenv_smoke(
     *,
     base_url: str = DEFAULT_BASE_URL,
     allow_custom_host: bool = False,
+    profile: str = DEFAULT_W6B_PROFILE,
     station_id: str = DEFAULT_STATION_ID,
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
     requester: Callable[[str, str, Mapping[str, Any] | None, float], HttpResponseData] | None = None,
@@ -448,7 +451,10 @@ def run_w6b_live_moenv_smoke(
     deployment_id: str | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """執行 W6b Production Live MOENV 同源驗收（明確區分 Key 已設定 vs 上游資料實際驗證成功）。"""
+    """執行 W6b Production Live MOENV 同源驗收（支援 w6b_no_model 歷史 6 案例與 moenv_only 4 案例分流）。"""
+    if profile not in ALLOWED_W6B_PROFILES:
+        raise ValueError(f"不支援的 profile：{profile!r}（僅允許 {ALLOWED_W6B_PROFILES}）")
+    include_no_model_guards = profile == "w6b_no_model"
     normalized_url = validate_base_url(base_url, allow_custom_host=allow_custom_host)
     sid = validate_station_id(station_id)
     eff_timeout = validate_timeout(timeout_sec)
@@ -460,9 +466,14 @@ def run_w6b_live_moenv_smoke(
         ("LIVE_STATIONS_TAICHUNG", "GET", f"/api/v1/stations?{stations_qs}"),
         ("LIVE_AQI_STATION", "GET", f"/api/v1/aqi?station_id={sid}&population_group=general&mode=live"),
         ("LIVE_HISTORY_STATION", "GET", f"/api/v1/history?station_id={sid}&hours=24&mode=live"),
-        ("LIVE_FORECAST_GUARD", "POST", "/api/v1/forecast"),
-        ("LIVE_ACTIVITY_NO_FAKE_FUTURE_GUARD", "POST", "/api/v1/activity/estimate"),
     ]
+    if include_no_model_guards:
+        remaining_specs.extend(
+            [
+                ("LIVE_FORECAST_GUARD", "POST", "/api/v1/forecast"),
+                ("LIVE_ACTIVITY_NO_FAKE_FUTURE_GUARD", "POST", "/api/v1/activity/estimate"),
+            ]
+        )
 
     cases: list[LiveCaseResult] = []
     moenv_key_configured = False
@@ -519,8 +530,8 @@ def run_w6b_live_moenv_smoke(
 
         if planner_mode != "rule_only":
             diag.append(f"W6b 未啟用外部 LLM，planner_mode 預期 rule_only，實測 {planner_mode!r}")
-        if model_ready is not False:
-            diag.append(f"W6b 未部署真實 W3 模型封包，model_bundle_ready 預期 false，實測 {model_ready!r}")
+        if include_no_model_guards and model_ready is not False:
+            diag.append(f"W6b(w6b_no_model) 未部署真實 W3 模型封包，model_bundle_ready 預期 false，實測 {model_ready!r}")
 
         excerpt = {
             "status": body.get("status"),
@@ -1069,111 +1080,112 @@ def run_w6b_live_moenv_smoke(
                     )
                 )
 
-            # 5. POST /api/v1/forecast (mode=live → W6b 無模型封包必回 503，絕不混用合成預測)
-            fc_path = remaining_specs[3][2]
-            r_fc, b_fc, e_fc = _fetch_and_parse(
-                case_id="LIVE_FORECAST_GUARD",
-                method="POST",
-                path=fc_path,
-                payload={"station_id": sid, "horizons": [1, 3, 6], "mode": "live"},
-                base_url=normalized_url,
-                timeout_sec=eff_timeout,
-                requester=active_requester,
-            )
-            if e_fc is not None:
-                cases.append(e_fc)
-            else:
-                assert b_fc is not None
-                d_fc: list[str] = []
-                mode, is_syn, trace_id, cache_ctrl = _check_live_envelope(r_fc, b_fc, d_fc)
-                if r_fc.status_code != 503:
-                    d_fc.append(f"W6b 無模型封包時 /forecast(live) 必回 503，實測 {r_fc.status_code}")
-                if b_fc.get("status") != "unavailable":
-                    d_fc.append(f"status 預期 unavailable，實測 {b_fc.get('status')!r}")
-                if b_fc.get("forecasts") != []:
-                    d_fc.append("無驗證模型時 forecasts 必須為空陣列（絕不混用合成預測）")
-                cases.append(
-                    LiveCaseResult(
-                        case_id="LIVE_FORECAST_GUARD",
-                        method="POST",
-                        path=fc_path,
-                        actual_http=r_fc.status_code,
-                        outcome="passed" if not d_fc else "failed",
-                        elapsed_ms=r_fc.elapsed_ms,
-                        data_mode=mode,
-                        is_synthetic=is_syn,
-                        source_id="w3_forecast_guard",
-                        freshness_or_lag="no_live_model_bundle_safe_503",
-                        trace_id=trace_id,
-                        cache_control=cache_ctrl,
-                        excerpt={
-                            "status": b_fc.get("status"),
-                            "reason": b_fc.get("reason"),
-                            "forecasts_count": len(b_fc.get("forecasts") or []),
-                        },
-                        diagnostics=d_fc,
-                    )
+            if include_no_model_guards:
+                # 5. POST /api/v1/forecast (mode=live → W6b 無模型封包必回 503，絕不混用合成預測)
+                fc_path = remaining_specs[3][2]
+                r_fc, b_fc, e_fc = _fetch_and_parse(
+                    case_id="LIVE_FORECAST_GUARD",
+                    method="POST",
+                    path=fc_path,
+                    payload={"station_id": sid, "horizons": [1, 3, 6], "mode": "live"},
+                    base_url=normalized_url,
+                    timeout_sec=eff_timeout,
+                    requester=active_requester,
                 )
+                if e_fc is not None:
+                    cases.append(e_fc)
+                else:
+                    assert b_fc is not None
+                    d_fc: list[str] = []
+                    mode, is_syn, trace_id, cache_ctrl = _check_live_envelope(r_fc, b_fc, d_fc)
+                    if r_fc.status_code != 503:
+                        d_fc.append(f"W6b 無模型封包時 /forecast(live) 必回 503，實測 {r_fc.status_code}")
+                    if b_fc.get("status") != "unavailable":
+                        d_fc.append(f"status 預期 unavailable，實測 {b_fc.get('status')!r}")
+                    if b_fc.get("forecasts") != []:
+                        d_fc.append("無驗證模型時 forecasts 必須為空陣列（絕不混用合成預測）")
+                    cases.append(
+                        LiveCaseResult(
+                            case_id="LIVE_FORECAST_GUARD",
+                            method="POST",
+                            path=fc_path,
+                            actual_http=r_fc.status_code,
+                            outcome="passed" if not d_fc else "failed",
+                            elapsed_ms=r_fc.elapsed_ms,
+                            data_mode=mode,
+                            is_synthetic=is_syn,
+                            source_id="w3_forecast_guard",
+                            freshness_or_lag="no_live_model_bundle_safe_503",
+                            trace_id=trace_id,
+                            cache_control=cache_ctrl,
+                            excerpt={
+                                "status": b_fc.get("status"),
+                                "reason": b_fc.get("reason"),
+                                "forecasts_count": len(b_fc.get("forecasts") or []),
+                            },
+                            diagnostics=d_fc,
+                        )
+                    )
 
-            # 6. POST /api/v1/activity/estimate (mode=live → 必回 503、0% 覆蓋、絕不拿當下 AQI/歷史代未來)
-            act_path = remaining_specs[4][2]
-            r_act, b_act, e_act = _fetch_and_parse(
-                case_id="LIVE_ACTIVITY_NO_FAKE_FUTURE_GUARD",
-                method="POST",
-                path=act_path,
-                payload={
-                    "station_id": sid,
-                    "activity_type": "jogging",
-                    "population_group": "general",
-                    "candidate_horizons": [1, 3],
-                    "duration_hours": 1.0,
-                    "mode": "live",
-                },
-                base_url=normalized_url,
-                timeout_sec=eff_timeout,
-                requester=active_requester,
-            )
-            if e_act is not None:
-                cases.append(e_act)
-            else:
-                assert b_act is not None
-                d_act: list[str] = []
-                mode, is_syn, trace_id, cache_ctrl = _check_live_envelope(r_act, b_act, d_act)
-                if r_act.status_code != 503:
-                    d_act.append(f"W6b 無模型封包時 /activity/estimate(live) 必回 503，實測 {r_act.status_code}")
-                if b_act.get("status") != "unavailable":
-                    d_act.append(f"status 預期 unavailable，實測 {b_act.get('status')!r}")
-                exp = b_act.get("exposure_estimate") if isinstance(b_act.get("exposure_estimate"), Mapping) else {}
-                if exp.get("coverage_ratio") != 0.0:
-                    d_act.append(f"coverage_ratio 必須為 0.0（實測 {exp.get('coverage_ratio')!r}）")
-                if exp.get("verified_future_coverage_ratio") not in {0.0, None}:
-                    d_act.append(f"verified_future_coverage_ratio 必須為 0.0（實測 {exp.get('verified_future_coverage_ratio')!r}）")
-                if exp.get("exposure_index_ug_h_m3") is not None:
-                    d_act.append("無驗證未來預測時 exposure_index_ug_h_m3 必須為 null（禁止以當下或歷史數值冒充未來）")
-                cases.append(
-                    LiveCaseResult(
-                        case_id="LIVE_ACTIVITY_NO_FAKE_FUTURE_GUARD",
-                        method="POST",
-                        path=act_path,
-                        actual_http=r_act.status_code,
-                        outcome="passed" if not d_act else "failed",
-                        elapsed_ms=r_act.elapsed_ms,
-                        data_mode=mode,
-                        is_synthetic=is_syn,
-                        source_id="activity_no_fake_future_guard",
-                        freshness_or_lag="future_coverage_0pct_safe_503",
-                        trace_id=trace_id,
-                        cache_control=cache_ctrl,
-                        excerpt={
-                            "status": b_act.get("status"),
-                            "reason": b_act.get("reason"),
-                            "coverage_ratio": exp.get("coverage_ratio"),
-                            "verified_future_coverage_ratio": exp.get("verified_future_coverage_ratio"),
-                            "exposure_index_ug_h_m3": exp.get("exposure_index_ug_h_m3"),
-                        },
-                        diagnostics=d_act,
-                    )
+                # 6. POST /api/v1/activity/estimate (mode=live → 必回 503、0% 覆蓋、絕不拿當下 AQI/歷史代未來)
+                act_path = remaining_specs[4][2]
+                r_act, b_act, e_act = _fetch_and_parse(
+                    case_id="LIVE_ACTIVITY_NO_FAKE_FUTURE_GUARD",
+                    method="POST",
+                    path=act_path,
+                    payload={
+                        "station_id": sid,
+                        "activity_type": "jogging",
+                        "population_group": "general",
+                        "candidate_horizons": [1, 3],
+                        "duration_hours": 1.0,
+                        "mode": "live",
+                    },
+                    base_url=normalized_url,
+                    timeout_sec=eff_timeout,
+                    requester=active_requester,
                 )
+                if e_act is not None:
+                    cases.append(e_act)
+                else:
+                    assert b_act is not None
+                    d_act: list[str] = []
+                    mode, is_syn, trace_id, cache_ctrl = _check_live_envelope(r_act, b_act, d_act)
+                    if r_act.status_code != 503:
+                        d_act.append(f"W6b 無模型封包時 /activity/estimate(live) 必回 503，實測 {r_act.status_code}")
+                    if b_act.get("status") != "unavailable":
+                        d_act.append(f"status 預期 unavailable，實測 {b_act.get('status')!r}")
+                    exp = b_act.get("exposure_estimate") if isinstance(b_act.get("exposure_estimate"), Mapping) else {}
+                    if exp.get("coverage_ratio") != 0.0:
+                        d_act.append(f"coverage_ratio 必須為 0.0（實測 {exp.get('coverage_ratio')!r}）")
+                    if exp.get("verified_future_coverage_ratio") not in {0.0, None}:
+                        d_act.append(f"verified_future_coverage_ratio 必須為 0.0（實測 {exp.get('verified_future_coverage_ratio')!r}）")
+                    if exp.get("exposure_index_ug_h_m3") is not None:
+                        d_act.append("無驗證未來預測時 exposure_index_ug_h_m3 必須為 null（禁止以當下或歷史數值冒充未來）")
+                    cases.append(
+                        LiveCaseResult(
+                            case_id="LIVE_ACTIVITY_NO_FAKE_FUTURE_GUARD",
+                            method="POST",
+                            path=act_path,
+                            actual_http=r_act.status_code,
+                            outcome="passed" if not d_act else "failed",
+                            elapsed_ms=r_act.elapsed_ms,
+                            data_mode=mode,
+                            is_synthetic=is_syn,
+                            source_id="activity_no_fake_future_guard",
+                            freshness_or_lag="future_coverage_0pct_safe_503",
+                            trace_id=trace_id,
+                            cache_control=cache_ctrl,
+                            excerpt={
+                                "status": b_act.get("status"),
+                                "reason": b_act.get("reason"),
+                                "coverage_ratio": exp.get("coverage_ratio"),
+                                "verified_future_coverage_ratio": exp.get("verified_future_coverage_ratio"),
+                                "exposure_index_ug_h_m3": exp.get("exposure_index_ug_h_m3"),
+                            },
+                            diagnostics=d_act,
+                        )
+                    )
 
     passed_n = sum(1 for c in cases if c.outcome == "passed")
     degraded_n = sum(1 for c in cases if c.outcome == "degraded")
@@ -1205,13 +1217,18 @@ def run_w6b_live_moenv_smoke(
 
     return {
         "schema_version": "w6b.live_moenv_smoke.v1",
+        "profile": profile,
         "executed_at_utc": executed_dt.isoformat(),
         "executed_at_tst": executed_dt.astimezone(TST).isoformat(),
         "base_url": normalized_url,
         "station_id": sid,
         "commit_sha": commit_sha or None,
         "deployment_id": deployment_id or None,
-        "data_mode_tested": "live (MOENV AQX_P_07/432/13 + no-model W3 forecast/activity guard)",
+        "data_mode_tested": (
+            "live (MOENV AQX_P_07/432/13 + no-model W3 forecast/activity guard)"
+            if include_no_model_guards
+            else "live (MOENV AQX_P_07/432/13 only; W3 ML verified via w6c_live_ml_smoke)"
+        ),
         "moenv_key_configured": moenv_key_configured,
         "official_sources_verified": official_sources_verified,
         "live_upstream_data_verified": live_upstream_data_verified,
@@ -1297,6 +1314,12 @@ def main(argv: list[str] | None = None) -> int:
         description="AirGuard AI W6b Production Live MOENV 同源驗收腳本（零金鑰輸入）"
     )
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help=f"受控正式前端 HTTPS 網址（預設 {DEFAULT_BASE_URL}）")
+    parser.add_argument(
+        "--profile",
+        choices=ALLOWED_W6B_PROFILES,
+        default=DEFAULT_W6B_PROFILE,
+        help="驗收模式：w6b_no_model（預設 6 案例，含無模型 503 守衛）或 moenv_only（4 案例，供 W6c2 上線 W3 模型後重驗 MOENV 上游）",
+    )
     parser.add_argument("--allow-custom-host", action="store_true", help="允許非預設白名單之公開 HTTPS 網域（仍嚴禁 HTTP／私網／本機）")
     parser.add_argument("--station-id", default=DEFAULT_STATION_ID, help="受測官方測站 ID（預設 32 西屯）")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC, help="單次 HTTP 請求逾時秒數（預設 20.0）")
@@ -1311,6 +1334,7 @@ def main(argv: list[str] | None = None) -> int:
         report = run_w6b_live_moenv_smoke(
             base_url=args.base_url,
             allow_custom_host=args.allow_custom_host,
+            profile=args.profile,
             station_id=args.station_id,
             timeout_sec=args.timeout,
             commit_sha=args.commit_sha,

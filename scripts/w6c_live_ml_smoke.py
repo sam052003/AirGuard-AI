@@ -1,0 +1,975 @@
+#!/usr/bin/env python3
+"""W6c｜AirGuard AI Production Live W3 ML 模型專用同源雲端驗收腳本（零金鑰輸入、唯讀低流量、僅使用 Python 標準庫）。
+
+用途（供 W6c2 正式啟用可信任 W3 模型封包與新鮮逐時觀測管線後手動執行，與 W6b `w6b_no_model` 嚴格分流）：
+1. GET  /api/v1/health?mode=live（驗證 moenv_ready=true、model_bundle_ready=true、planner_mode=rule_only；若尚未就緒回 blocked，絕不偽報 passed）
+2. POST /api/v1/forecast（mode=live，1/3/6h：驗證非合成 model_version、UTC 整點對齊 origin、target=origin+h、is_official_aqi=false、error_reference；若因上游資料過期／不足回 503 則誠實分類為 degraded）
+3. POST /api/v1/activity/estimate（mode=live，1h 候選時段：有預測時驗證 100% 覆蓋；資料不足 503 時驗證 coverage_ratio=0 且 exposure=null）
+4. POST /api/v1/activity/estimate（mode=live，2h 候選時段：有預測時驗證 50% 覆蓋且 +2h 絕不內插補 0；資料不足 503 時安全降級）
+5. POST /api/v1/agent/query（mode=live：驗證 Rule-only、verification.passed=true、官方 AQI 與模型預測分離、具 tool_trace 與來源）
+6. POST /api/v1/forecast（mode=live，負向契約：[2, 7] 超時距／非支援時點必回 HTTP 422 out_of_horizon）
+7. POST /api/v1/activity/estimate（mode=live，負向契約：source_preference=official_observed_pm25 必回 HTTP 422 拒絕冒充未來）
+
+安全邊界：
+- 零金鑰輸入、不讀取 `.env`、預設僅允許受控正式前端網域 `air-guard-ai-mu.vercel.app`。
+- 結果優先序：`failed`（exit 1）＞ `blocked`（exit 2）＞ `degraded`（exit 3）＞ `passed`（exit 0）。
+- `ml_live_verified` 僅在 `model_bundle_ready=true`、非合成正式模型完成 1/3/6h 預測與活動／Agent 驗證且零 `failed`/`blocked`/`degraded` 時為 `true`。
+"""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import math
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+DEFAULT_BASE_URL = "https://air-guard-ai-mu.vercel.app"
+CONTROLLED_ALLOWED_HOSTS = frozenset({"air-guard-ai-mu.vercel.app"})
+DEFAULT_STATION_ID = "32"
+DEFAULT_TIMEOUT_SEC = 25.0
+MAX_TIMEOUT_SEC = 60.0
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+UTC = timezone.utc
+TST = timezone(timedelta(hours=8))
+
+DISALLOWED_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"})
+SECRET_LEAK_PATTERNS = (
+    re.compile(r"sk-[A-Za-z0-9_-]{12,}"),
+    re.compile(r"MOENV_API_KEY\s*=\s*\S+", re.IGNORECASE),
+    re.compile(r"AIRGUARD_LLM_API_KEY\s*=\s*\S+", re.IGNORECASE),
+    re.compile(r"[?&]api_key=[^&\s\"']+", re.IGNORECASE),
+    re.compile(r"Bearer\s+[A-Za-z0-9._-]{16,}", re.IGNORECASE),
+    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+)
+SSO_HTML_MARKERS = (
+    "vercel authentication",
+    "sso",
+    "deployment protection",
+    "authenticate to continue",
+    "/_vercel/sso-api",
+)
+DEGRADED_FORECAST_REASONS = frozenset(
+    {
+        "stale_observations",
+        "insufficient_recent_history",
+        "no_recent_valid_observations",
+        "pm25_history_unavailable",
+        "historical_range_not_supported",
+    }
+)
+
+
+@dataclass
+class HttpResponseData:
+    status_code: int
+    headers: dict[str, str]
+    body_text: str
+    elapsed_ms: float
+    error: str | None = None
+
+
+@dataclass
+class W6cCaseResult:
+    case_id: str
+    method: str
+    path: str
+    actual_http: int | None
+    outcome: str  # "passed" | "degraded" | "failed" | "blocked" | "not_run"
+    elapsed_ms: float
+    data_mode: str | None
+    is_synthetic: bool | None
+    model_version: str | None
+    trace_id: str | None
+    excerpt: dict[str, Any]
+    diagnostics: list[str]
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def validate_base_url(raw_url: str, *, allow_custom_host: bool = False) -> str:
+    text = (raw_url or "").strip()
+    if not text:
+        raise ValueError("base_url 不可為空")
+    parsed = urllib.parse.urlsplit(text)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"base_url 必須使用 https://（收到 {parsed.scheme!r}）")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("base_url 不可包含帳密、查詢字串或片段識別符")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("base_url 缺少合法主機名稱")
+    if (
+        host in DISALLOWED_HOSTNAMES
+        or host.endswith(".local")
+        or host.endswith(".localhost")
+        or host.endswith(".internal")
+    ):
+        raise ValueError(f"禁止指向本機或內部網域：{host}")
+    try:
+        ip_obj = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    ):
+        raise ValueError(f"禁止指向非公開 IP：{host}")
+    if not allow_custom_host and host not in CONTROLLED_ALLOWED_HOSTS:
+        raise ValueError(
+            f"主機 {host!r} 不在 W6c 受控正式前端白名單 {sorted(CONTROLLED_ALLOWED_HOSTS)} 內；"
+            "若為合法公開測試網域請明確傳入 --allow-custom-host"
+        )
+    return f"https://{parsed.netloc}{parsed.path.rstrip('/')}"
+
+
+def validate_station_id(raw_station_id: str) -> str:
+    sid = str(raw_station_id or "").strip()
+    if not re.fullmatch(r"[0-9]{1,6}", sid):
+        raise ValueError(f"station_id 格式無效：{raw_station_id!r}")
+    return sid
+
+
+def validate_timeout(timeout_sec: float) -> float:
+    if (
+        isinstance(timeout_sec, bool)
+        or not isinstance(timeout_sec, (int, float))
+        or not math.isfinite(float(timeout_sec))
+        or float(timeout_sec) <= 0.0
+        or float(timeout_sec) > MAX_TIMEOUT_SEC
+    ):
+        raise ValueError(f"timeout 必須介於 (0, {MAX_TIMEOUT_SEC}] 秒")
+    return float(timeout_sec)
+
+
+def _contains_secret_leak(text: str) -> bool:
+    return any(pat.search(text) for pat in SECRET_LEAK_PATTERNS)
+
+
+def sanitize_redirect_location(location: str | None) -> str:
+    if not location or not isinstance(location, str):
+        return "redirect_suppressed"
+    raw = location.strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n")):
+        return "redirect_suppressed"
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return "redirect_suppressed"
+    clean_path = parsed.path.split(";", 1)[0]
+    if _contains_secret_leak(clean_path):
+        return "redirect_suppressed"
+    scheme = (parsed.scheme or "").lower()
+    if scheme in {"http", "https"}:
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return "redirect_suppressed"
+        try:
+            port = parsed.port
+        except ValueError:
+            return "redirect_suppressed"
+        host_port = f"{host}:{port}" if port is not None else host
+        sanitized = f"{scheme}://{host_port}{clean_path}"
+    elif not scheme and not parsed.netloc and clean_path.startswith("/"):
+        sanitized = clean_path
+    else:
+        return "redirect_suppressed"
+    if _contains_secret_leak(sanitized):
+        return "redirect_suppressed"
+    return sanitized[:120]
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+def default_http_requester(
+    method: str,
+    url: str,
+    payload: Mapping[str, Any] | None,
+    timeout_sec: float,
+) -> HttpResponseData:
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "AirGuard-AI-W6c-Live-ML-Smoke/1.0",
+    }
+    data: bytes | None = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url=url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    t0 = time.perf_counter()
+    try:
+        with opener.open(req, timeout=timeout_sec) as resp:
+            raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                return HttpResponseData(int(resp.status), resp_headers, "", elapsed, error="response_exceeded_max_bytes")
+            return HttpResponseData(int(resp.status), resp_headers, raw_bytes.decode("utf-8", errors="replace"), elapsed)
+    except urllib.error.HTTPError as exc:
+        elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+        try:
+            text = exc.read(MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
+        except Exception:
+            text = ""
+        resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        code = int(exc.code)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return HttpResponseData(code, resp_headers, text, elapsed)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+        return HttpResponseData(0, {}, "", elapsed, error=f"network_error:{type(exc).__name__}")
+
+
+def _detect_deployment_block(resp: HttpResponseData) -> str | None:
+    if resp.status_code in {401, 403}:
+        return f"HTTP {resp.status_code}（疑似 Vercel Deployment Protection / SSO 權限阻擋）"
+    if resp.status_code in {301, 302, 303, 307, 308}:
+        safe_loc = sanitize_redirect_location(resp.headers.get("location"))
+        return f"HTTP {resp.status_code} 非預期重導向（redirect_target={safe_loc}，已剝除 query/fragment/帳密）"
+    ctype = resp.headers.get("content-type", "").lower()
+    lower_body = resp.body_text[:2000].lower()
+    if "text/html" in ctype and any(marker in lower_body for marker in SSO_HTML_MARKERS):
+        return "收到 HTML 驗證頁面（疑似 Vercel Deployment Protection / SSO 阻擋）"
+    return None
+
+
+def _check_live_envelope(
+    resp: HttpResponseData,
+    body: Mapping[str, Any],
+    diagnostics: list[str],
+) -> tuple[str | None, bool | None, str | None]:
+    cache_control = resp.headers.get("cache-control")
+    if not cache_control or "no-store" not in cache_control.lower():
+        diagnostics.append(f"缺少 Cache-Control: no-store（實測：{cache_control!r}）")
+    trace_id = body.get("trace_id") or resp.headers.get("x-airguard-trace-id")
+    if not isinstance(trace_id, str) or not trace_id.strip():
+        diagnostics.append("缺少非空 trace_id")
+        trace_id = None
+    body_mode = body.get("data_mode")
+    header_mode = resp.headers.get("x-airguard-data-mode")
+    eff_mode = str(body_mode) if body_mode is not None else (str(header_mode) if header_mode else None)
+    if eff_mode != "live":
+        diagnostics.append(f"Live 端點 data_mode 必須為 'live'（實測：{eff_mode!r}）")
+    if header_mode is not None and str(header_mode) != "live":
+        diagnostics.append(f"Header X-AirGuard-Data-Mode 必須為 'live'（實測：{header_mode!r}）")
+    is_syn = body.get("is_synthetic")
+    if is_syn is not False:
+        diagnostics.append(f"Live 模式 is_synthetic 必須為 false（實測：{is_syn!r}）")
+    header_blob = "\n".join(f"{k}: {v}" for k, v in resp.headers.items())
+    if _contains_secret_leak(resp.body_text) or _contains_secret_leak(header_blob):
+        diagnostics.append("回應主體或標頭偵測到疑似金鑰或授權 URL 洩漏！")
+    return eff_mode, is_syn if isinstance(is_syn, bool) else None, trace_id
+
+
+def _skipped_case(case_id: str, method: str, path: str, reason: str) -> W6cCaseResult:
+    return W6cCaseResult(case_id, method, path, None, "not_run", 0.0, None, None, None, None, {}, [reason])
+
+
+def _fetch_and_parse(
+    *,
+    case_id: str,
+    method: str,
+    path: str,
+    payload: Mapping[str, Any] | None,
+    base_url: str,
+    timeout_sec: float,
+    requester: Callable[[str, str, Mapping[str, Any] | None, float], HttpResponseData],
+) -> tuple[HttpResponseData, Mapping[str, Any] | None, W6cCaseResult | None]:
+    resp = requester(method, f"{base_url}{path}", payload, timeout_sec)
+    if resp.error:
+        return resp, None, W6cCaseResult(case_id, method, path, resp.status_code or None, "failed", resp.elapsed_ms, None, None, None, None, {}, [resp.error])
+    blocked_reason = _detect_deployment_block(resp)
+    if blocked_reason is not None:
+        safe_redirect = sanitize_redirect_location(resp.headers.get("location")) if resp.headers.get("location") else None
+        return resp, None, W6cCaseResult(
+            case_id,
+            method,
+            path,
+            resp.status_code,
+            "blocked",
+            resp.elapsed_ms,
+            resp.headers.get("x-airguard-data-mode"),
+            None,
+            None,
+            resp.headers.get("x-airguard-trace-id"),
+            {"redirect_target": safe_redirect} if safe_redirect else {},
+            [blocked_reason],
+        )
+    try:
+        parsed = json.loads(resp.body_text)
+    except json.JSONDecodeError as exc:
+        return resp, None, W6cCaseResult(case_id, method, path, resp.status_code, "failed", resp.elapsed_ms, None, None, None, None, {}, [f"回應非合法 JSON：{exc.msg}"])
+    if not isinstance(parsed, Mapping):
+        return resp, None, W6cCaseResult(case_id, method, path, resp.status_code, "failed", resp.elapsed_ms, None, None, None, None, {}, ["JSON 根節點非物件"])
+    return resp, parsed, None
+
+
+def run_w6c_live_ml_smoke(
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    allow_custom_host: bool = False,
+    station_id: str = DEFAULT_STATION_ID,
+    expected_model_version: str | None = None,
+    allow_synthetic_model_version: bool = False,
+    timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    requester: Callable[[str, str, Mapping[str, Any] | None, float], HttpResponseData] | None = None,
+    commit_sha: str | None = None,
+    deployment_id: str | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """執行 W6c Production Live W3 ML 同源驗收（區分 blocked 未掛模型 / degraded 缺新鮮資料 / passed 真正實測通過 / failed 契約錯誤）。"""
+    normalized_url = validate_base_url(base_url, allow_custom_host=allow_custom_host)
+    sid = validate_station_id(station_id)
+    eff_timeout = validate_timeout(timeout_sec)
+    executed_dt = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    active_requester = requester if requester is not None else default_http_requester
+
+    remaining_specs = [
+        ("W6C_LIVE_FORECAST_1_3_6H", "POST", "/api/v1/forecast"),
+        ("W6C_LIVE_ACTIVITY_1H", "POST", "/api/v1/activity/estimate"),
+        ("W6C_LIVE_ACTIVITY_2H_NO_INTERP", "POST", "/api/v1/activity/estimate"),
+        ("W6C_LIVE_AGENT_QUERY", "POST", "/api/v1/agent/query"),
+        ("W6C_NEG_UNSUPPORTED_HORIZON", "POST", "/api/v1/forecast"),
+        ("W6C_NEG_NO_FAKE_FUTURE_SOURCE", "POST", "/api/v1/activity/estimate"),
+    ]
+
+    cases: list[W6cCaseResult] = []
+    moenv_ready_flag = False
+    model_bundle_ready_flag = False
+    observed_model_version: str | None = None
+    live_forecast_passed = False
+    live_activity_passed = False
+    live_agent_passed = False
+
+    # 1. GET /api/v1/health?mode=live
+    r_h, b_h, e_h = _fetch_and_parse(
+        case_id="W6C_LIVE_HEALTH",
+        method="GET",
+        path="/api/v1/health?mode=live",
+        payload=None,
+        base_url=normalized_url,
+        timeout_sec=eff_timeout,
+        requester=active_requester,
+    )
+    if e_h is not None:
+        cases.append(e_h)
+        for cid, mth, pth in remaining_specs:
+            cases.append(_skipped_case(cid, mth, pth, "前導 W6C_LIVE_HEALTH 受阻或失敗"))
+    else:
+        assert b_h is not None
+        d_h: list[str] = []
+        mode, is_syn, trace_id = _check_live_envelope(r_h, b_h, d_h)
+        if r_h.status_code != 200:
+            d_h.append(f"HTTP 預期 200，實測 {r_h.status_code}")
+        readiness = b_h.get("readiness") if isinstance(b_h.get("readiness"), Mapping) else {}
+        moenv_ready = readiness.get("moenv_ready") is True
+        model_ready = readiness.get("model_bundle_ready") is True
+        planner_mode = readiness.get("planner_mode")
+        if planner_mode != "rule_only":
+            d_h.append(f"W6c 未啟用外部 LLM，planner_mode 預期 rule_only，實測 {planner_mode!r}")
+
+        if d_h:
+            h_outcome = "failed"
+        elif not moenv_ready:
+            h_outcome = "blocked"
+            d_h.append("moenv_api_key_not_configured：後端未設定 MOENV_API_KEY")
+        elif not model_ready:
+            h_outcome = "blocked"
+            d_h.append("model_bundle_not_ready：後端尚未部署可信任 W3 模型封包（W6c2 前屬預期阻擋，絕不偽報 passed）")
+        else:
+            moenv_ready_flag = True
+            model_bundle_ready_flag = True
+            h_outcome = "passed"
+
+        cases.append(
+            W6cCaseResult(
+                case_id="W6C_LIVE_HEALTH",
+                method="GET",
+                path="/api/v1/health?mode=live",
+                actual_http=r_h.status_code,
+                outcome=h_outcome,
+                elapsed_ms=r_h.elapsed_ms,
+                data_mode=mode,
+                is_synthetic=is_syn,
+                model_version=None,
+                trace_id=trace_id,
+                excerpt={
+                    "status": b_h.get("status"),
+                    "moenv_ready": moenv_ready,
+                    "model_bundle_ready": model_ready,
+                    "planner_mode": planner_mode,
+                },
+                diagnostics=d_h,
+            )
+        )
+
+        if h_outcome != "passed":
+            skip_msg = "skipped_precondition_not_ready（後端尚未掛載可信任 W3 模型封包或 MOENV 金鑰）"
+            for cid, mth, pth in remaining_specs:
+                cases.append(_skipped_case(cid, mth, pth, skip_msg))
+        else:
+            # 2. POST /api/v1/forecast (1/3/6h live)
+            r_fc, b_fc, e_fc = _fetch_and_parse(
+                case_id="W6C_LIVE_FORECAST_1_3_6H",
+                method="POST",
+                path="/api/v1/forecast",
+                payload={"station_id": sid, "horizons": [1, 3, 6], "mode": "live"},
+                base_url=normalized_url,
+                timeout_sec=eff_timeout,
+                requester=active_requester,
+            )
+            if e_fc is not None:
+                cases.append(e_fc)
+            else:
+                assert b_fc is not None
+                d_fc: list[str] = []
+                mode, is_syn, trace_id = _check_live_envelope(r_fc, b_fc, d_fc)
+                fc_status = b_fc.get("status")
+                fc_reason = str(b_fc.get("reason") or "")
+                forecasts = b_fc.get("forecasts") if isinstance(b_fc.get("forecasts"), list) else []
+                origin_dt = _parse_iso_utc(b_fc.get("origin_at_utc"))
+                if origin_dt is None or origin_dt.minute != 0 or origin_dt.second != 0:
+                    d_fc.append(f"origin_at_utc 非合法整點 UTC：{b_fc.get('origin_at_utc')!r}")
+
+                if r_fc.status_code == 200 and fc_status in {"ok", "partial"}:
+                    seen_h: set[int] = set()
+                    for item in forecasts:
+                        if not isinstance(item, Mapping):
+                            d_fc.append("forecasts 包含非物件項目")
+                            continue
+                        hh = item.get("horizon_hours")
+                        if hh not in {1, 3, 6}:
+                            d_fc.append(f"非允許預測時距：{hh!r}")
+                        else:
+                            seen_h.add(int(hh))
+                        if item.get("is_official_aqi") is not False:
+                            d_fc.append("模型預測 is_official_aqi 必須為 false")
+                        if item.get("unit") != "μg/m³":
+                            d_fc.append(f"unit 預期 μg/m³，實測 {item.get('unit')!r}")
+                        mv = str(item.get("model_version") or "").strip()
+                        if not mv or mv == "unknown":
+                            d_fc.append("forecast 缺少有效 model_version")
+                        else:
+                            observed_model_version = mv
+                            if not allow_synthetic_model_version and "synthetic" in mv.lower():
+                                d_fc.append(f"拒絕合成模型版本冒充正式 W3 模型：{mv!r}")
+                            if expected_model_version and mv != expected_model_version:
+                                d_fc.append(f"model_version 預期 {expected_model_version!r}，實測 {mv!r}")
+                        t_dt = _parse_iso_utc(item.get("target_at"))
+                        if origin_dt is not None and isinstance(hh, int):
+                            if t_dt is None or t_dt != origin_dt + timedelta(hours=hh):
+                                d_fc.append(f"horizon={hh}h 之 target_at ({item.get('target_at')!r}) 不等於 origin + {hh}h")
+                        val = item.get("pm25_ug_m3")
+                        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0.0:
+                            d_fc.append(f"pm25_ug_m3 非合法非負數值：{val!r}")
+                    if seen_h != {1, 3, 6}:
+                        d_fc.append(f"1/3/6h 預測不齊全（實測：{sorted(seen_h)}）")
+
+                    fc_outcome = "failed" if d_fc else ("passed" if fc_status == "ok" else "degraded")
+                    if fc_outcome == "passed":
+                        live_forecast_passed = True
+                    elif fc_outcome == "degraded":
+                        d_fc.append("預測回傳 partial（例如缺 lag_0h 延遲警示），標記 degraded")
+                elif r_fc.status_code == 503 and fc_status == "unavailable" and fc_reason in DEGRADED_FORECAST_REASONS:
+                    if forecasts != []:
+                        d_fc.append("503 unavailable 時 forecasts 必須為空陣列")
+                    fc_outcome = "failed" if d_fc else "degraded"
+                    if fc_outcome == "degraded":
+                        d_fc.append(
+                            f"W3 模型已載入但即時觀測新鮮度／歷史不足（reason={fc_reason!r}, age_h={b_fc.get('observation_age_hours')}），誠實降級為 degraded"
+                        )
+                else:
+                    d_fc.append(f"非預期 forecast 回應：HTTP {r_fc.status_code} / status={fc_status!r} / reason={fc_reason!r}")
+                    fc_outcome = "failed"
+
+                cases.append(
+                    W6cCaseResult(
+                        case_id="W6C_LIVE_FORECAST_1_3_6H",
+                        method="POST",
+                        path="/api/v1/forecast",
+                        actual_http=r_fc.status_code,
+                        outcome=fc_outcome,
+                        elapsed_ms=r_fc.elapsed_ms,
+                        data_mode=mode,
+                        is_synthetic=is_syn,
+                        model_version=observed_model_version,
+                        trace_id=trace_id,
+                        excerpt={
+                            "status": fc_status,
+                            "reason": fc_reason or None,
+                            "forecasts_count": len(forecasts),
+                            "origin_at_utc": b_fc.get("origin_at_utc"),
+                            "observation_age_hours": b_fc.get("observation_age_hours"),
+                            "model_version": observed_model_version,
+                        },
+                        diagnostics=d_fc,
+                    )
+                )
+
+            # 3. POST /api/v1/activity/estimate (1h)
+            r_a1, b_a1, e_a1 = _fetch_and_parse(
+                case_id="W6C_LIVE_ACTIVITY_1H",
+                method="POST",
+                path="/api/v1/activity/estimate",
+                payload={
+                    "station_id": sid,
+                    "activity_type": "jogging",
+                    "population_group": "general",
+                    "candidate_horizons": [1, 3],
+                    "duration_hours": 1.0,
+                    "mode": "live",
+                },
+                base_url=normalized_url,
+                timeout_sec=eff_timeout,
+                requester=active_requester,
+            )
+            act1_passed = False
+            if e_a1 is not None:
+                cases.append(e_a1)
+            else:
+                assert b_a1 is not None
+                d_a1: list[str] = []
+                mode, is_syn, trace_id = _check_live_envelope(r_a1, b_a1, d_a1)
+                exp1 = b_a1.get("exposure_estimate") if isinstance(b_a1.get("exposure_estimate"), Mapping) else {}
+                a1_status = b_a1.get("status")
+                if r_a1.status_code == 200 and a1_status in {"ok", "partial"}:
+                    if exp1.get("coverage_ratio") != 1.0 or exp1.get("verified_future_coverage_ratio") != 1.0:
+                        d_a1.append(f"1h 活動預期 verified_future_coverage_ratio=1.0，實測 {exp1.get('verified_future_coverage_ratio')!r}")
+                    if exp1.get("exposure_index_ug_h_m3") is None:
+                        d_a1.append("1h 有驗證預測時 exposure_index_ug_h_m3 不可為 null")
+                    a1_outcome = "failed" if d_a1 else "passed"
+                    act1_passed = a1_outcome == "passed"
+                elif r_a1.status_code == 503 and a1_status == "unavailable":
+                    if exp1.get("coverage_ratio") != 0.0 or exp1.get("exposure_index_ug_h_m3") is not None:
+                        d_a1.append("503 降級時 coverage_ratio 必為 0.0 且 exposure_index 必為 null")
+                    a1_outcome = "failed" if d_a1 else "degraded"
+                    if a1_outcome == "degraded":
+                        d_a1.append(f"上游新鮮資料不足導致活動估算安全降級 503（reason={b_a1.get('reason')!r}）")
+                else:
+                    d_a1.append(f"非預期 1h activity 回應：HTTP {r_a1.status_code} / status={a1_status!r}")
+                    a1_outcome = "failed"
+                cases.append(
+                    W6cCaseResult(
+                        case_id="W6C_LIVE_ACTIVITY_1H",
+                        method="POST",
+                        path="/api/v1/activity/estimate",
+                        actual_http=r_a1.status_code,
+                        outcome=a1_outcome,
+                        elapsed_ms=r_a1.elapsed_ms,
+                        data_mode=mode,
+                        is_synthetic=is_syn,
+                        model_version=observed_model_version,
+                        trace_id=trace_id,
+                        excerpt={
+                            "status": a1_status,
+                            "coverage_ratio": exp1.get("coverage_ratio"),
+                            "exposure_index_ug_h_m3": exp1.get("exposure_index_ug_h_m3"),
+                        },
+                        diagnostics=d_a1,
+                    )
+                )
+
+            # 4. POST /api/v1/activity/estimate (2h -> 50% coverage, 絕不內插 +2h)
+            r_a2, b_a2, e_a2 = _fetch_and_parse(
+                case_id="W6C_LIVE_ACTIVITY_2H_NO_INTERP",
+                method="POST",
+                path="/api/v1/activity/estimate",
+                payload={
+                    "station_id": sid,
+                    "activity_type": "jogging",
+                    "population_group": "general",
+                    "candidate_horizons": [1, 3],
+                    "duration_hours": 2.0,
+                    "mode": "live",
+                },
+                base_url=normalized_url,
+                timeout_sec=eff_timeout,
+                requester=active_requester,
+            )
+            act2_passed = False
+            if e_a2 is not None:
+                cases.append(e_a2)
+            else:
+                assert b_a2 is not None
+                d_a2: list[str] = []
+                mode, is_syn, trace_id = _check_live_envelope(r_a2, b_a2, d_a2)
+                exp2 = b_a2.get("exposure_estimate") if isinstance(b_a2.get("exposure_estimate"), Mapping) else {}
+                a2_status = b_a2.get("status")
+                if r_a2.status_code == 200 and a2_status == "partial":
+                    if exp2.get("coverage_ratio") != 0.5 or exp2.get("verified_future_coverage_ratio") != 0.5:
+                        d_a2.append(f"2h 活動不得內插 +2h，coverage_ratio 必須為 0.5（實測 {exp2.get('coverage_ratio')!r}）")
+                    a2_outcome = "failed" if d_a2 else "passed"
+                    act2_passed = a2_outcome == "passed"
+                elif r_a2.status_code == 503 and a2_status == "unavailable":
+                    if exp2.get("coverage_ratio") != 0.0 or exp2.get("exposure_index_ug_h_m3") is not None:
+                        d_a2.append("503 降級時 coverage_ratio 必為 0.0 且 exposure_index 必為 null")
+                    a2_outcome = "failed" if d_a2 else "degraded"
+                    if a2_outcome == "degraded":
+                        d_a2.append(f"上游新鮮資料不足導致 2h 活動估算安全降級 503（reason={b_a2.get('reason')!r}）")
+                else:
+                    d_a2.append(f"非預期 2h activity 回應：HTTP {r_a2.status_code} / status={a2_status!r}")
+                    a2_outcome = "failed"
+                cases.append(
+                    W6cCaseResult(
+                        case_id="W6C_LIVE_ACTIVITY_2H_NO_INTERP",
+                        method="POST",
+                        path="/api/v1/activity/estimate",
+                        actual_http=r_a2.status_code,
+                        outcome=a2_outcome,
+                        elapsed_ms=r_a2.elapsed_ms,
+                        data_mode=mode,
+                        is_synthetic=is_syn,
+                        model_version=observed_model_version,
+                        trace_id=trace_id,
+                        excerpt={
+                            "status": a2_status,
+                            "coverage_ratio": exp2.get("coverage_ratio"),
+                            "exposure_index_ug_h_m3": exp2.get("exposure_index_ug_h_m3"),
+                        },
+                        diagnostics=d_a2,
+                    )
+                )
+            live_activity_passed = act1_passed and act2_passed
+
+            # 5. POST /api/v1/agent/query (mode=live)
+            r_ag, b_ag, e_ag = _fetch_and_parse(
+                case_id="W6C_LIVE_AGENT_QUERY",
+                method="POST",
+                path="/api/v1/agent/query",
+                payload={
+                    "query_text": "請問未來 1 小時和 3 小時哪個時段比較適合一般民眾慢跑 1 小時？",
+                    "station_id": sid,
+                    "city": "臺中市",
+                    "population_group": "general",
+                    "activity_type": "jogging",
+                    "timezone": "Asia/Taipei",
+                    "mode": "live",
+                },
+                base_url=normalized_url,
+                timeout_sec=eff_timeout,
+                requester=active_requester,
+            )
+            if e_ag is not None:
+                cases.append(e_ag)
+            else:
+                assert b_ag is not None
+                d_ag: list[str] = []
+                cache_control = r_ag.headers.get("cache-control")
+                if not cache_control or "no-store" not in cache_control.lower():
+                    d_ag.append(f"缺少 Cache-Control: no-store（實測：{cache_control!r}）")
+                trace_id = b_ag.get("trace_id") or r_ag.headers.get("x-airguard-trace-id")
+                if not isinstance(trace_id, str) or not trace_id.strip():
+                    d_ag.append("缺少非空 trace_id")
+                    trace_id = None
+                header_mode = r_ag.headers.get("x-airguard-data-mode")
+                mode = str(b_ag.get("data_mode") or header_mode or "") or None
+                if mode != "live":
+                    d_ag.append(f"Agent 回應 X-AirGuard-Data-Mode 必須為 'live'（實測：{mode!r}）")
+                is_syn = b_ag.get("is_synthetic") if isinstance(b_ag.get("is_synthetic"), bool) else False
+                if is_syn is True:
+                    d_ag.append("Live 模式 Agent 回應不可標示 is_synthetic=true")
+                if _contains_secret_leak(r_ag.body_text) or _contains_secret_leak(
+                    "\n".join(f"{k}: {v}" for k, v in r_ag.headers.items())
+                ):
+                    d_ag.append("Agent 回應偵測到疑似金鑰洩漏！")
+
+                ver = b_ag.get("verification") if isinstance(b_ag.get("verification"), Mapping) else {}
+                ag_status = b_ag.get("status")
+                if b_ag.get("planner_mode") != "rule_only":
+                    d_ag.append(f"planner_mode 預期 rule_only，實測 {b_ag.get('planner_mode')!r}")
+                if ver.get("passed") is not True:
+                    d_ag.append(f"Agent verification.passed 必須為 true（實測 {ver.get('passed')!r}）")
+                if not isinstance(b_ag.get("tool_trace"), list) or len(b_ag.get("tool_trace") or []) == 0:
+                    d_ag.append("缺少非空 tool_trace")
+                if d_ag:
+                    ag_outcome = "failed"
+                elif r_ag.status_code == 200 and ag_status == "ok" and len(b_ag.get("forecasts") or []) >= 2:
+                    ag_outcome = "passed"
+                    live_agent_passed = True
+                elif r_ag.status_code in {200, 503} and ag_status in {"partial", "unavailable"}:
+                    ag_outcome = "degraded"
+                    d_ag.append(f"Agent 因上游新鮮度或資料缺漏安全降級（status={ag_status!r}）")
+                else:
+                    ag_outcome = "failed"
+                    d_ag.append(f"非預期 Agent 回應：HTTP {r_ag.status_code} / status={ag_status!r}")
+                cases.append(
+                    W6cCaseResult(
+                        case_id="W6C_LIVE_AGENT_QUERY",
+                        method="POST",
+                        path="/api/v1/agent/query",
+                        actual_http=r_ag.status_code,
+                        outcome=ag_outcome,
+                        elapsed_ms=r_ag.elapsed_ms,
+                        data_mode=mode,
+                        is_synthetic=is_syn,
+                        model_version=observed_model_version,
+                        trace_id=trace_id,
+                        excerpt={
+                            "status": ag_status,
+                            "planner_mode": b_ag.get("planner_mode"),
+                            "verification_passed": ver.get("passed"),
+                            "forecasts_count": len(b_ag.get("forecasts") or []),
+                            "tools_called": len(b_ag.get("tool_trace") or []),
+                        },
+                        diagnostics=d_ag,
+                    )
+                )
+
+            # 6. Negative: POST /api/v1/forecast [2, 7] -> 422 out_of_horizon
+            r_n1, b_n1, e_n1 = _fetch_and_parse(
+                case_id="W6C_NEG_UNSUPPORTED_HORIZON",
+                method="POST",
+                path="/api/v1/forecast",
+                payload={"station_id": sid, "horizons": [2, 7], "mode": "live"},
+                base_url=normalized_url,
+                timeout_sec=eff_timeout,
+                requester=active_requester,
+            )
+            if e_n1 is not None:
+                cases.append(e_n1)
+            else:
+                assert b_n1 is not None
+                d_n1: list[str] = []
+                mode, is_syn, trace_id = _check_live_envelope(r_n1, b_n1, d_n1)
+                if r_n1.status_code != 422 or b_n1.get("status") != "out_of_horizon":
+                    d_n1.append(f"不支援時距 [2,7] 預期 HTTP 422 out_of_horizon，實測 {r_n1.status_code}/{b_n1.get('status')!r}")
+                cases.append(
+                    W6cCaseResult(
+                        case_id="W6C_NEG_UNSUPPORTED_HORIZON",
+                        method="POST",
+                        path="/api/v1/forecast",
+                        actual_http=r_n1.status_code,
+                        outcome="passed" if not d_n1 else "failed",
+                        elapsed_ms=r_n1.elapsed_ms,
+                        data_mode=mode,
+                        is_synthetic=is_syn,
+                        model_version=None,
+                        trace_id=trace_id,
+                        excerpt={"status": b_n1.get("status"), "reason": b_n1.get("reason")},
+                        diagnostics=d_n1,
+                    )
+                )
+
+            # 7. Negative: POST /api/v1/activity/estimate source_preference=official_observed_pm25 -> 422
+            r_n2, b_n2, e_n2 = _fetch_and_parse(
+                case_id="W6C_NEG_NO_FAKE_FUTURE_SOURCE",
+                method="POST",
+                path="/api/v1/activity/estimate",
+                payload={
+                    "station_id": sid,
+                    "activity_type": "jogging",
+                    "population_group": "general",
+                    "candidate_horizons": [1],
+                    "duration_hours": 1.0,
+                    "source_preference": "official_observed_pm25",
+                    "mode": "live",
+                },
+                base_url=normalized_url,
+                timeout_sec=eff_timeout,
+                requester=active_requester,
+            )
+            if e_n2 is not None:
+                cases.append(e_n2)
+            else:
+                assert b_n2 is not None
+                d_n2: list[str] = []
+                mode, is_syn, trace_id = _check_live_envelope(r_n2, b_n2, d_n2)
+                if r_n2.status_code != 422 or b_n2.get("reason") != "future_window_requires_verified_forecast":
+                    d_n2.append(
+                        f"禁止以當下觀測冒充未來，預期 HTTP 422 future_window_requires_verified_forecast，實測 {r_n2.status_code}/{b_n2.get('reason')!r}"
+                    )
+                cases.append(
+                    W6cCaseResult(
+                        case_id="W6C_NEG_NO_FAKE_FUTURE_SOURCE",
+                        method="POST",
+                        path="/api/v1/activity/estimate",
+                        actual_http=r_n2.status_code,
+                        outcome="passed" if not d_n2 else "failed",
+                        elapsed_ms=r_n2.elapsed_ms,
+                        data_mode=mode,
+                        is_synthetic=is_syn,
+                        model_version=None,
+                        trace_id=trace_id,
+                        excerpt={"status": b_n2.get("status"), "reason": b_n2.get("reason")},
+                        diagnostics=d_n2,
+                    )
+                )
+
+    passed_n = sum(1 for c in cases if c.outcome == "passed")
+    degraded_n = sum(1 for c in cases if c.outcome == "degraded")
+    failed_n = sum(1 for c in cases if c.outcome == "failed")
+    blocked_n = sum(1 for c in cases if c.outcome == "blocked")
+    not_run_n = sum(1 for c in cases if c.outcome == "not_run")
+
+    # 嚴格安全優先序：failed > blocked > degraded > passed > not_run
+    if failed_n > 0:
+        overall = "failed"
+    elif blocked_n > 0:
+        overall = "blocked"
+    elif degraded_n > 0:
+        overall = "degraded"
+    elif passed_n == len(cases):
+        overall = "passed"
+    else:
+        overall = "not_run"
+
+    ml_live_verified = (
+        moenv_ready_flag
+        and model_bundle_ready_flag
+        and live_forecast_passed
+        and live_activity_passed
+        and live_agent_passed
+        and failed_n == 0
+        and blocked_n == 0
+        and degraded_n == 0
+    )
+
+    return {
+        "schema_version": "w6c.live_ml_smoke.v1",
+        "executed_at_utc": executed_dt.isoformat(),
+        "executed_at_tst": executed_dt.astimezone(TST).isoformat(),
+        "base_url": normalized_url,
+        "station_id": sid,
+        "commit_sha": commit_sha or None,
+        "deployment_id": deployment_id or None,
+        "moenv_ready": moenv_ready_flag,
+        "model_bundle_ready": model_bundle_ready_flag,
+        "observed_model_version": observed_model_version,
+        "ml_live_verified": ml_live_verified,
+        "overall_outcome": overall,
+        "summary": {
+            "total": len(cases),
+            "passed": passed_n,
+            "degraded": degraded_n,
+            "failed": failed_n,
+            "blocked": blocked_n,
+            "not_run": not_run_n,
+        },
+        "cases": [asdict(c) for c in cases],
+    }
+
+
+def render_markdown_report(report: Mapping[str, Any]) -> str:
+    s = report["summary"]
+    lines = [
+        "# W6c Production Live W3 ML Smoke Report",
+        "",
+        f"- **Executed (UTC)**: `{report['executed_at_utc']}`",
+        f"- **Executed (Asia/Taipei)**: `{report['executed_at_tst']}`",
+        f"- **Base URL**: `{report['base_url']}`",
+        f"- **Target Station ID**: `{report['station_id']}`",
+        f"- **Model Bundle Ready**: `{report['model_bundle_ready']}`",
+        f"- **Observed Model Version**: `{report.get('observed_model_version') or 'unavailable'}`",
+        f"- **ML Live Verified**: **`{report['ml_live_verified']}`**",
+        f"- **Overall Outcome**: **`{report['overall_outcome']}`**（{s['passed']} passed, {s['degraded']} degraded, {s['failed']} failed, {s['blocked']} blocked, {s['not_run']} not_run / {s['total']} total）",
+    ]
+    if s.get("failed", 0) > 0 and s.get("blocked", 0) > 0:
+        lines.append("- **Priority Notice**: 同時出現 `failed` 與 `blocked`，依安全優先原則以 **`failed`（exit 1）** 呈現。")
+    lines.extend(
+        [
+            "",
+            "| Case ID | Method & Path | HTTP | Outcome | Model Version | `is_synthetic` | Trace ID | Excerpt / Diagnostics |",
+            "|---|---|---:|---|---|---|---|---|",
+        ]
+    )
+    for c in report["cases"]:
+        http_s = str(c["actual_http"]) if c["actual_http"] is not None else "-"
+        detail = "; ".join(c["diagnostics"]) if c["diagnostics"] else json.dumps(c["excerpt"], ensure_ascii=False)
+        detail = detail.replace("|", "\\|")
+        lines.append(
+            f"| `{c['case_id']}` | `{c['method']} {c['path']}` | `{http_s}` | **`{c['outcome']}`** | "
+            f"`{c['model_version'] or '-'}` | `{c['is_synthetic']}` | `{c['trace_id'] or '-'}` | `{detail}` |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="AirGuard AI W6c Production Live W3 ML 同源驗收腳本（零金鑰）")
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument("--allow-custom-host", action="store_true")
+    parser.add_argument("--station-id", default=DEFAULT_STATION_ID)
+    parser.add_argument("--expected-model-version", default=None)
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC)
+    parser.add_argument("--commit-sha", default=None)
+    parser.add_argument("--deployment-id", default=None)
+    parser.add_argument("--json-out", default=None)
+    parser.add_argument("--md-out", default=None)
+    parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    args = parser.parse_args(argv)
+
+    try:
+        report = run_w6c_live_ml_smoke(
+            base_url=args.base_url,
+            allow_custom_host=args.allow_custom_host,
+            station_id=args.station_id,
+            expected_model_version=args.expected_model_version,
+            timeout_sec=args.timeout,
+            commit_sha=args.commit_sha,
+            deployment_id=args.deployment_id,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json_out:
+        p = Path(args.json_out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    md_text = render_markdown_report(report)
+    if args.md_out:
+        p = Path(args.md_out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(md_text, encoding="utf-8")
+
+    if args.format == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(md_text)
+
+    outcome = report["overall_outcome"]
+    if outcome == "passed":
+        return 0
+    if outcome == "degraded":
+        return 3
+    if outcome == "blocked":
+        return 2
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
