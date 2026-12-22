@@ -37,6 +37,23 @@ from airguard.hourly_store import HourlyStoreUnavailableError  # noqa: E402
 from airguard.moenv import UTC, DataError, FetchError  # noqa: E402
 
 
+def _format_safe_cli_error(exc: Exception) -> str:
+    """僅輸出錯誤類別與固定安全錯誤碼，絕不將原始資料庫／系統例外字串（可能含主機、路徑或連線片段）印至 CI Logs。"""
+    if isinstance(exc, HourlyStoreUnavailableError):
+        return f"ERROR: HourlyStoreUnavailableError:{exc.reason}"
+    if isinstance(exc, FetchError):
+        return "ERROR: FetchError:upstream_fetch_failed"
+    if isinstance(exc, DataError):
+        return "ERROR: DataError:upstream_payload_invalid"
+    if isinstance(exc, json.JSONDecodeError):
+        return "ERROR: JSONDecodeError:invalid_json_input"
+    if isinstance(exc, OSError):
+        return "ERROR: OSError:io_or_network_error"
+    if isinstance(exc, ValueError):
+        return "ERROR: ValueError:invalid_cli_or_contract_argument"
+    return f"ERROR: {type(exc).__name__}:collector_execution_failed"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="AirGuard W6c2b1｜單次執行官方 AQX_P_432 逐時 PM2.5 收集／AQX_P_13 回補工具（無排程）"
@@ -107,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
                 expected_stations=station_list or ("28", "29", "30", "31", "32", "88"),
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
-            print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print(_format_safe_cli_error(exc), file=sys.stderr)
             return 1
         text = json.dumps(verdict, ensure_ascii=False, indent=2)
         if args.json_out:
@@ -147,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
             )
         except (HourlyStoreUnavailableError, ValueError, OSError) as exc:
-            print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print(_format_safe_cli_error(exc), file=sys.stderr)
             return 1
         finally:
             if store_42 is not None and hasattr(store_42, "close"):
@@ -223,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
                 is_live_api=False,
             )
     except (HourlyStoreUnavailableError, DataError, FetchError, ValueError, OSError, json.JSONDecodeError) as exc:
-        print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(_format_safe_cli_error(exc), file=sys.stderr)
         return 1
     finally:
         if store is not None and hasattr(store, "close"):

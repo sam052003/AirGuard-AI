@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ from airguard.hourly_collector import (  # noqa: E402
     assess_station_42_feature_readiness,
     backfill_aqx_p13_payload_once,
     collect_aqx_p432_payload_once,
+    compute_observation_prune_cutoff_utc,
 )
 from airguard.hourly_store import SQLiteHourlyObservationStore  # noqa: E402
 from airguard.ml import evaluate_station_ml, export_selected_model_bundle, save_model_bundle  # noqa: E402
@@ -453,6 +455,166 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
                 s = line.strip()
                 if not s.startswith("#"):
                     self.assertNotRegex(s, r"^schedule\s*:", msg=f"Active schedule found in {wf_file.name}")
+
+    def test_off_hour_1220_and_1259_retention_preserves_lag_168h_and_prunes_lag_169h_for_p432_and_p13(self) -> None:
+        """PR #51 Round 1 P1 回歸：12:20 UTC 與 12:59 UTC 非整點執行 168h 清理必保留 lag_168h、刪除 lag_169h，維持 ready_full_lags 與 as_of 因果邊界。"""
+        origin = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+        ret_1220 = datetime(2026, 12, 10, 12, 20, tzinfo=UTC)
+        ret_1259 = datetime(2026, 12, 10, 12, 59, 59, tzinfo=UTC)
+        expected_cutoff = origin - timedelta(hours=168)  # 2026-12-03T12:00:00+00:00
+
+        self.assertEqual(compute_observation_prune_cutoff_utc(ret_1220, 168), expected_cutoff)
+        self.assertEqual(compute_observation_prune_cutoff_utc(ret_1259, 168), expected_cutoff)
+
+        with SQLiteHourlyObservationStore(":memory:") as store:
+            # 佈置 6 站最近 7h（不含 origin 本身，留待 12:20 收集）＋ lag_12/24/48/168h ＋ 應被清理之 lag_169h/lag_170h
+            seed_rows: list[dict[str, Any]] = []
+            for sid in TAICHUNG_6_STATION_IDS:
+                for h_back in (1, 2, 3, 4, 5, 6, 7, 12, 24, 48, 168, 169, 170):
+                    obs = origin - timedelta(hours=h_back)
+                    seed_rows.append(
+                        {
+                            "source_id": "AQX_P_13",
+                            "station_id": sid,
+                            "pollutant": "PM2.5",
+                            "value_ug_m3": 21.5,
+                            "unit": "μg/m³",
+                            "quality_flag": "ok",
+                            "observed_at_utc": obs.isoformat(),
+                            "published_at_utc": obs.isoformat(),
+                            "retrieved_at_utc": (obs + timedelta(hours=1)).isoformat(),
+                            "available_at_utc": (obs + timedelta(hours=1)).isoformat(),
+                            "averaging_window": "hourly",
+                        }
+                    )
+            store.upsert_observations(seed_rows)
+
+            # 1) 於 12:20 UTC 執行 AQX_P_432 收集 + 168h 觀測清理 + 30d 稽核清理
+            res_1220 = collect_aqx_p432_payload_once(
+                _p432_snapshot(origin, base_val=23.0),
+                store,
+                retrieved_at_utc=ret_1220,
+                prune_retention_hours=168,
+                prune_audit_retention_days=30,
+            )
+            self.assertEqual(res_1220["observation_prune_cutoff_utc"], expected_cutoff.isoformat())
+            self.assertEqual(res_1220["pruned_rows"], 12)  # 6 站 × (lag_169h + lag_170h) = 12 列遭精確清理
+            self.assertEqual(res_1220["pruned_audit_rows"], 0)
+
+            # 驗證 lag_168h 存活、lag_169h 已清除，且六站穩定維持 ready_full_lags
+            for sid in TAICHUNG_6_STATION_IDS:
+                stored = store.query_observations(
+                    sid,
+                    start_at_utc=origin - timedelta(hours=200),
+                    end_at_utc=origin,
+                )
+                stored_ts = {r["observed_at_utc"] for r in stored}
+                self.assertIn((origin - timedelta(hours=168)).isoformat(), stored_ts)
+                self.assertNotIn((origin - timedelta(hours=169)).isoformat(), stored_ts)
+                self.assertNotIn((origin - timedelta(hours=170)).isoformat(), stored_ts)
+
+            v_1220 = assess_six_station_42_feature_readiness(store, as_of_utc=ret_1220)
+            self.assertEqual(v_1220["overall_status"], "ready_full_lags")
+            self.assertTrue(v_1220["all_stations_full_169h_lags_ready"])
+            self.assertEqual(v_1220["per_station"]["32"]["lags_present"], [0, 1, 3, 6, 12, 24, 48, 168])
+            self.assertFalse(v_1220["forward_fill_used"])
+            self.assertFalse(v_1220["missing_filled_with_zero"])
+
+            # 2) 再插入 6 站 lag_169h 舊資料與一筆晚於 12:20（12:25 才可得）之資料，驗證 12:59 UTC P13 回補清理與 as_of 因果邊界
+            late_avail_obs = origin - timedelta(hours=24)
+            store.upsert_observations(
+                [
+                    {
+                        "source_id": "AQX_P_13",
+                        "station_id": sid,
+                        "pollutant": "PM2.5",
+                        "value_ug_m3": 19.0,
+                        "unit": "μg/m³",
+                        "quality_flag": "ok",
+                        "observed_at_utc": (origin - timedelta(hours=169)).isoformat(),
+                        "published_at_utc": (origin - timedelta(hours=169)).isoformat(),
+                        "retrieved_at_utc": (origin - timedelta(hours=168)).isoformat(),
+                        "available_at_utc": (origin - timedelta(hours=168)).isoformat(),
+                        "averaging_window": "hourly",
+                    }
+                    for sid in TAICHUNG_6_STATION_IDS
+                ]
+            )
+            p13_payload = {
+                "records": [
+                    {
+                        "SiteId": "32",
+                        "SiteName": "西屯",
+                        "ItemEngName": "PM2.5",
+                        "ItemUnit": "μg/m3",
+                        "MonitorDate": "2026-12-09",
+                        "MonitorValue00": "25.0",
+                    }
+                ]
+            }
+            res_1259 = backfill_aqx_p13_payload_once(
+                p13_payload,
+                store,
+                retrieved_at_utc=ret_1259,
+                prune_retention_hours=168,
+                prune_audit_retention_days=30,
+            )
+            self.assertEqual(res_1259["observation_prune_cutoff_utc"], expected_cutoff.isoformat())
+            self.assertEqual(res_1259["pruned_rows"], 6)  # 僅刪除新補入之 6 站 lag_169h，lag_168h 全數留存
+
+            v_1259 = assess_six_station_42_feature_readiness(store, as_of_utc=ret_1259)
+            self.assertEqual(v_1259["overall_status"], "ready_full_lags")
+            self.assertTrue(v_1259["all_stations_full_169h_lags_ready"])
+
+            # 因果邊界回放：12:59 回補寫入的資料 available_at_utc=12:59:59Z，回放於 12:20Z 不可見
+            rows_at_1220 = store.query_observations(
+                "32",
+                start_at_utc=datetime(2026, 12, 8, 0, 0, tzinfo=UTC),
+                end_at_utc=late_avail_obs,
+                as_of_utc=ret_1220,
+            )
+            self.assertTrue(all(r["available_at_utc"] <= ret_1220.isoformat() for r in rows_at_1220))
+
+            # 3) 真正缺測（單站缺少 lag_168h）-> 必降為 ready_with_missing_long_lags，不補 0 不 forward-fill
+            store._conn.execute(
+                "DELETE FROM hourly_pm25_observations WHERE station_id = ? AND observed_at_utc = ?",
+                ("30", (origin - timedelta(hours=168)).isoformat()),
+            )
+            store._conn.commit()
+            v_gap = assess_six_station_42_feature_readiness(store, as_of_utc=ret_1259)
+            self.assertEqual(v_gap["overall_status"], "ready_with_missing_long_lags")
+            self.assertFalse(v_gap["all_stations_full_169h_lags_ready"])
+            self.assertEqual(v_gap["per_station"]["30"]["long_lags_missing"], [168])
+            self.assertFalse(v_gap["per_station"]["30"]["forward_fill_used"])
+            self.assertFalse(v_gap["per_station"]["30"]["missing_filled_with_zero"])
+
+    def test_cli_verify_42_features_sanitizes_db_error_output_never_leaks_dsn_or_host(self) -> None:
+        """PR #51 Round 1 P2 回歸：verify-42-features 發生資料庫錯誤時 stderr 僅含錯誤類別與安全代碼，絕不洩露密碼／主機／DSN。"""
+        secret_pw = "NeonCliSecretPw_334455"
+        secret_host = "ep-private-secret-9988.us-east-1.aws.neon.tech"
+        bad_dsn = f"postgresql://airguard_collector:{secret_pw}@{secret_host}:5432/airguard?sslmode=disable"
+        env = dict(os.environ)
+        env["TEST_G3_BAD_PG_DSN"] = bad_dsn
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "w6c2b_hourly_collector.py"),
+                "--mode",
+                "verify-42-features",
+                "--postgres-dsn-env",
+                "TEST_G3_BAD_PG_DSN",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        combined = proc.stdout + "\n" + proc.stderr
+        self.assertIn("ERROR: HourlyStoreUnavailableError:hourly_store_insecure_tls_rejected", proc.stderr)
+        self.assertNotIn(secret_pw, combined)
+        self.assertNotIn(secret_host, combined)
+        self.assertNotIn("airguard_collector", combined)
 
 
 if __name__ == "__main__":

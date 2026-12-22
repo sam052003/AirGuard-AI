@@ -65,6 +65,25 @@ DEFAULT_P13_INGEST_VERSION = "w6c2b.collector.p13.v1"
 DEFAULT_MAX_P432_SNAPSHOT_AGE_HOURS = float(MAX_OBSERVATION_AGE_HOURS)
 
 
+def compute_observation_prune_cutoff_utc(
+    retrieved_at_utc: datetime | str,
+    retention_hours: int = DEFAULT_RETENTION_HOURS,
+) -> datetime:
+    """以 UTC 整點下界計算逐時觀測留存清理界線：`floor_utc_hour(retrieved_at_utc) - retention_hours`。
+
+    不變條件：
+    - `w3.features.v1` 於整點預測起點 `origin = floor_utc_hour(retrieved_at_utc)` 需讀取 `[origin-168h, origin]` 共 169 槽（含 `lag_168h`）。
+    - 在非整點（例如 `12:20 UTC` 或 `12:59 UTC`）執行收集／回補搭配 `retention_hours=168` 時，
+      對齊整點可確保 `origin - 168h` 絕不被提前刪除，同時嚴格清理 `origin - 169h` 及更舊觀測以防止無界成長。
+    - 30 天稽核日誌留存（`prune_audit_older_than`）仍維持獨立日數計算。
+    """
+    if isinstance(retention_hours, bool) or not isinstance(retention_hours, int) or retention_hours < DEFAULT_RETENTION_HOURS:
+        raise ValueError(f"prune_retention_hours 不可低於 {DEFAULT_RETENTION_HOURS} 小時")
+    ret_dt = _parse_explicit_utc(retrieved_at_utc, field_name="retrieved_at_utc")
+    origin_floor = ret_dt.replace(minute=0, second=0, microsecond=0)
+    return origin_floor - timedelta(hours=int(retention_hours))
+
+
 def _normalize_target_stations(station_ids: Sequence[str] | None) -> tuple[str, ...]:
     if not station_ids:
         return TAICHUNG_6_STATION_IDS
@@ -240,11 +259,12 @@ def collect_aqx_p432_payload_once(
         max_valid_pm25_ug_m3=max_pm25,
     )
 
-    pruned_rows = (
-        store.prune_older_than(ret_dt - timedelta(hours=int(prune_retention_hours)))
+    obs_prune_cutoff = (
+        compute_observation_prune_cutoff_utc(ret_dt, int(prune_retention_hours))
         if prune_retention_hours is not None
-        else 0
+        else None
     )
+    pruned_rows = store.prune_older_than(obs_prune_cutoff) if obs_prune_cutoff is not None else 0
     pruned_audit_rows = (
         store.prune_audit_older_than(ret_dt - timedelta(days=int(prune_audit_retention_days)))
         if prune_audit_retention_days is not None
@@ -272,6 +292,7 @@ def collect_aqx_p432_payload_once(
         "rejected_pre_store_count": len(rejected_pre_store),
         "rejected_pre_store": rejected_pre_store,
         "upsert": upsert_res,
+        "observation_prune_cutoff_utc": obs_prune_cutoff.isoformat() if obs_prune_cutoff is not None else None,
         "pruned_rows": pruned_rows,
         "pruned_audit_rows": pruned_audit_rows,
         "per_station_freshness_sli": per_station_sli,
@@ -394,11 +415,12 @@ def backfill_aqx_p13_payload_once(
         max_valid_pm25_ug_m3=max_pm25,
     )
 
-    pruned_rows = (
-        store.prune_older_than(ret_dt - timedelta(hours=int(prune_retention_hours)))
+    obs_prune_cutoff = (
+        compute_observation_prune_cutoff_utc(ret_dt, int(prune_retention_hours))
         if prune_retention_hours is not None
-        else 0
+        else None
     )
+    pruned_rows = store.prune_older_than(obs_prune_cutoff) if obs_prune_cutoff is not None else 0
     pruned_audit_rows = (
         store.prune_audit_older_than(ret_dt - timedelta(days=int(prune_audit_retention_days)))
         if prune_audit_retention_days is not None
@@ -426,6 +448,7 @@ def backfill_aqx_p13_payload_once(
         "rejected_pre_store": rejected_pre_store,
         "intra_batch_duplicate_events": len(dup_log),
         "upsert": upsert_res,
+        "observation_prune_cutoff_utc": obs_prune_cutoff.isoformat() if obs_prune_cutoff is not None else None,
         "pruned_rows": pruned_rows,
         "pruned_audit_rows": pruned_audit_rows,
         "per_station_freshness_sli": per_station_sli,
@@ -891,6 +914,7 @@ __all__ = [
     "backfill_aqx_p13_payload_once",
     "collect_aqx_p432_live_once",
     "collect_aqx_p432_payload_once",
+    "compute_observation_prune_cutoff_utc",
     "evaluate_collector_readiness",
     "make_store_from_cli_args",
 ]

@@ -82,8 +82,10 @@
    - `HourlyObservationStore.get_fused_history()`（SQLite 與 PostgreSQL 同步）支援最高 **`W3_FULL_LAG_LOOKBACK_SLOTS = 169`** 槽（涵蓋 `[origin-168h, origin]` 含兩端點）。
    - `run_forecast()`、`estimate_activity()` 與 `RuleOnlyPlanner` 統一請求 `hours=168`（維持公開 API `1..168` 契約不變），`LiveW1W3ToolProvider.fetch_pm25_history()` 遇 `hours>=168` 且使用 `hourly_store` 時自動取滿 169 槽。
    - 若推論時 `lag_48h` 或 `lag_168h` 仍缺漏，`run_forecast()` 會在 `limitations` 透明揭露，絕不 forward-fill 或補 0。
-2. **留存與 `lag_168h` 邊界說明**：
-   - 收集器固定強制下限 `--prune-retention-hours 168` 與 `--prune-audit-retention-days 30`；因每小時收集常於 `:20 UTC` 執行，若須確保 `:00` 整點起點永遠保留 7 天前同一小時之 `lag_168h`（距 `:20` 約 `168.33h`），Owner 於 Phase 2 可選擇保留預設 `168`（嚴格 7 天滾動）或設為 `172`–`192`（留 4–24 小時緩衝，體積增量 `< 1 MB`）。
+2. **UTC 整點對齊之 168h 留存清理不變條件（保障 `lag_168h` 絕不提前刪除）**：
+   - `collect_aqx_p432_payload_once()`、`backfill_aqx_p13_payload_once()` 與 `w6c2_hourly_ingest.py` 統一透過 `compute_observation_prune_cutoff_utc()` 將觀測清理界線對齊 UTC 整點：**`floor_utc_hour(retrieved_at_utc) - timedelta(hours=prune_retention_hours)`**。
+   - 因此即使收集器於非整點（如 `12:20 UTC` 或 `12:59 UTC`）執行 `--prune-retention-hours 168`，清理界線仍為 `origin - 168h`（即 7 天前 `12:00 UTC`），完整保留 `[origin-168h, origin]` 全部 169 個時槽（`lag_168h` 必留存），並嚴格刪除 `origin - 169h` 及更舊觀測以防止儲存無界成長；30 天稽核留存（`--prune-audit-retention-days 30`）維持獨立計算。
+   - **明確區分部分就緒與完整 169 槽就緒**：`ready_with_missing_long_lags` 屬於 6–168h 期間的寬容部分特徵就緒（缺失之 `lag_48h`/`lag_168h` 維持 `NaN` 與缺值旗標，絕不 forward-fill 或補 0），唯有連續累積滿 7 天且留存不提前刪除 `lag_168h` 時，始能穩定維持 `ready_full_lags`（`all_stations_full_169h_lags_ready=true`）。
 3. **新增獨立 42 維特徵就緒驗證契約（`--mode verify-42-features`）**：
    - 呼叫 `assess_six_station_42_feature_readiness()`，直接自 SQLite／PostgreSQL 讀取 169 槽並呼叫真實 `extract_origin_features()`，輸出四級可觀察狀態：
      - **`failed`**（exit `1`）：任一站缺資料、最新觀測過期（牆鐘或整點年齡 `> 2.0h`）或契約異常。
