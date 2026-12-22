@@ -1,0 +1,193 @@
+# ==============================================================================
+# AirGuard AI W6-RealML-G1｜私有 W3 模型 Linux Python 3.12 Parity 驗證工作流「停用模板」
+# ==============================================================================
+# 嚴格聲明（NOT ACTIVE — 禁止放置於公開倉庫 sam052003/AirGuard-AI/.github/workflows/）：
+# 1. 本檔案刻意存放於 docs/templates/，不會被公開倉庫之 GitHub Actions 自動載入或觸發。
+# 2. 僅供專案負責人完成 Issue #45 全部五項（A–E）書面核准後，由負責人親自複製至
+#    「獨立建立之 Private GitHub Repository」的 `.github/workflows/real-w3-private-verify.yml`。
+# 3. 公開倉庫 sam052003/AirGuard-AI 保持 public；私有模型資產僅存於該獨立 Private Repo
+#    之 Private GitHub Release Assets，並於 7 天內手動刪除（詳見
+#    docs/real-w3-private-validation-runbook.md）。
+# 4. 安全設計原則：
+#    - 僅允許手動 workflow_dispatch（無 push / pull_request / pull_request_target / schedule / workflow_run）。
+#    - 最小權限 permissions: contents: read（零 write 權限）。
+#    - Checkout 公開倉庫 sam052003/AirGuard-AI 強制鎖定 40 位已審查 commit SHA（拒絕任意分支或未審查 PR）。
+#    - 禁止 set -x、禁止在 CLI 參數或 stdout 輸出 Token、禁止 actions/upload-artifact 與 actions/cache。
+#    - 先驗證 Private Repo 可見性、tar 安全與 18 檔 SHA256，通過後始載入 joblib 執行 Windows → Linux 比對。
+#    - 若負責人帳號／組織政策要求 Action full commit SHA pinning，請依 runbook 改以對應 40 位 SHA 替換 @v6。
+# ==============================================================================
+
+name: W6-RealML-G1 Private W3 Linux Py3.12 Parity (Template - Private Repo Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      public_repo_commit_sha:
+        description: "必填：公開倉庫 sam052003/AirGuard-AI 已審查之 40 位完整 commit SHA（預設 main 基準；禁止分支或 PR ref）"
+        type: string
+        required: true
+        default: "80173d80210c60b864b9d592d62e10190afc624b"
+      release_tag:
+        description: "必填：本 Private Repo 內存放短期受控資產之 Release Tag（例：w3-g1-parity-20261222）"
+        type: string
+        required: true
+      bundle_asset_name:
+        description: "選填：Private Release 內之精選 18 模型 tar.gz 檔名"
+        type: string
+        required: true
+        default: "w3_taichung6_selected18.tar.gz"
+      baseline_asset_name:
+        description: "選填：Private Release 內之最小化 Windows 原生基線 JSON 檔名"
+        type: string
+        required: true
+        default: "windows_baseline_minimal.json"
+      expected_source_manifest_sha256:
+        description: "必填：Owner 核准之原始 54 檔 bundle_manifest.json SHA256"
+        type: string
+        required: true
+        default: "c27baa8035daef0a770164596887211658200e2b498c1ff81d8f3dde696e5ced"
+      expected_selected_manifest_sha256:
+        description: "必填：Owner 核准之精選 18 檔 bundle_manifest.json SHA256"
+        type: string
+        required: true
+        default: "15fd40702bb1ef62b6d68026b8bcd314ad0abd9db8b759c37f4fcfd8c913e9fa"
+      expected_split_manifest_sha256:
+        description: "必填：Owner 核准之 W2 Frozen Split Manifest SHA256"
+        type: string
+        required: true
+        default: "ffca6a0b446d7ea68298eef9f64c5fca0546f568ab92e47b5fdb368bb96c6b92"
+      expected_model_version:
+        description: "必填：Owner 核准之 W3 模型版本"
+        type: string
+        required: true
+        default: "w3-v1-f25afb32-ffca6a0b"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airguard-real-w3-private-parity
+  cancel-in-progress: false
+
+jobs:
+  verify-real-w3-linux-py312-parity:
+    name: verify-real-w3-linux-py312-parity (CPU-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Validate pinned 40-char commit SHA before checkout (block arbitrary branches/PR refs)
+        env:
+          PUBLIC_COMMIT_SHA: ${{ inputs.public_repo_commit_sha }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$PUBLIC_COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: public_repo_commit_sha must be a 40-character lowercase hex commit SHA."
+            exit 1
+          fi
+
+      - name: Check out pinned audited commit from public repo sam052003/AirGuard-AI
+        uses: actions/checkout@v6
+        with:
+          repository: sam052003/AirGuard-AI
+          ref: ${{ inputs.public_repo_commit_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python 3.12 (no Actions cache)
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install locked CPU-only ML runtime ([ml-cpu], zero NVIDIA CUDA)
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/airguard-ml-cpu-venv
+          /tmp/airguard-ml-cpu-venv/bin/python -m pip install --upgrade pip
+          /tmp/airguard-ml-cpu-venv/bin/python -m pip install -c requirements.lock.txt --no-cache-dir -e ".[ml-cpu]"
+
+      - name: Fetch Private Release Assets via authenticated API and verify all SHA256 hashes BEFORE joblib load
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRIVATE_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          BUNDLE_ASSET_NAME: ${{ inputs.bundle_asset_name }}
+          BASELINE_ASSET_NAME: ${{ inputs.baseline_asset_name }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_manifest_sha256 }}
+          EXPECTED_SELECTED_SHA: ${{ inputs.expected_selected_manifest_sha256 }}
+          EXPECTED_SPLIT_SHA: ${{ inputs.expected_split_manifest_sha256 }}
+          EXPECTED_MODEL_VERSION: ${{ inputs.expected_model_version }}
+          WORK_DIR: ${{ runner.temp }}/airguard-private-w3
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$WORK_DIR"
+          /tmp/airguard-ml-cpu-venv/bin/python scripts/w6_realml_private_parity_gate.py \
+            --mode fetch-and-verify-assets \
+            --private-repo "$PRIVATE_REPO" \
+            --release-tag "$RELEASE_TAG" \
+            --bundle-asset-name "$BUNDLE_ASSET_NAME" \
+            --baseline-asset-name "$BASELINE_ASSET_NAME" \
+            --output-dir "$WORK_DIR" \
+            --expected-source-manifest-sha256 "$EXPECTED_SOURCE_SHA" \
+            --expected-selected-manifest-sha256 "$EXPECTED_SELECTED_SHA" \
+            --expected-split-manifest-sha256 "$EXPECTED_SPLIT_SHA" \
+            --expected-model-version "$EXPECTED_MODEL_VERSION" \
+            --token-env GITHUB_TOKEN \
+            --json-out "$WORK_DIR/preload_gate_summary.json"
+
+      - name: Run genuine Windows-to-Linux Python 3.12 ABI Parity (18 models, 6 stations x 1/3/6h, 42 features, CPU-only)
+        id: parity
+        continue-on-error: true
+        env:
+          BASELINE_ASSET_NAME: ${{ inputs.baseline_asset_name }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_manifest_sha256 }}
+          EXPECTED_SELECTED_SHA: ${{ inputs.expected_selected_manifest_sha256 }}
+          EXPECTED_MODEL_VERSION: ${{ inputs.expected_model_version }}
+          WORK_DIR: ${{ runner.temp }}/airguard-private-w3
+        run: |
+          set -euo pipefail
+          set +e
+          /tmp/airguard-ml-cpu-venv/bin/python scripts/w6c2b2a_real_w3_local_parity.py \
+            --mode verify-linux \
+            --require-linux-py312 \
+            --selected-bundle-dir "$WORK_DIR/selected_bundle" \
+            --baseline-json "$WORK_DIR/$BASELINE_ASSET_NAME" \
+            --expected-source-manifest-sha256 "$EXPECTED_SOURCE_SHA" \
+            --expected-selected-manifest-sha256 "$EXPECTED_SELECTED_SHA" \
+            --expected-model-version "$EXPECTED_MODEL_VERSION" \
+            --json-out "$WORK_DIR/parity_sanitized.json" \
+            > /dev/null
+          EXIT_CODE=$?
+          set -e
+          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+          exit "$EXIT_CODE"
+
+      - name: Verify allowlisted sanitized output (zero raw prediction vectors/paths/secrets) and write step summary
+        if: always()
+        env:
+          WORK_DIR: ${{ runner.temp }}/airguard-private-w3
+        run: |
+          set -euo pipefail
+          if [ -f "$WORK_DIR/parity_sanitized.json" ]; then
+            /tmp/airguard-ml-cpu-venv/bin/python scripts/w6_realml_private_parity_gate.py \
+              --mode verify-sanitized-output \
+              --report-json "$WORK_DIR/parity_sanitized.json" \
+              --md-out "$WORK_DIR/parity_summary.md"
+            cat "$WORK_DIR/parity_summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Parity report was not generated (pre-load gate or setup stopped before parity)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Clean up ephemeral runner workspace (remove downloaded models, baseline, and venv)
+        if: always()
+        env:
+          WORK_DIR: ${{ runner.temp }}/airguard-private-w3
+        run: |
+          set -euo pipefail
+          rm -rf "$WORK_DIR" /tmp/airguard-ml-cpu-venv
+
+      - name: Enforce parity exit code
+        if: steps.parity.outputs.exit_code != '0'
+        run: |
+          echo "Real W3 Linux Py3.12 parity did not pass (exit_code=${{ steps.parity.outputs.exit_code }}; 1=failed, 2=blocked). Stop and do NOT retrain or proceed to Canary."
+          exit "${{ steps.parity.outputs.exit_code }}"
