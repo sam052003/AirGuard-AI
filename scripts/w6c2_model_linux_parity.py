@@ -585,18 +585,24 @@ def run_verify_parity(
 
     actual_manifest_sha = _sha256_file(manifest_path)
     base_manifest_sha = str(baseline_report.get("selected_manifest_sha256") or "").strip().lower()
+    actual_parent_sha = str(manifest.get("parent_bundle_manifest_sha256") or "").strip().lower()
+    base_parent_sha = str(baseline_report.get("parent_bundle_manifest_sha256") or "").strip().lower()
     diagnostics: list[str] = []
     if pinned_sha is not None and actual_manifest_sha != pinned_sha:
-        diagnostics.append(f"bundle_manifest.json SHA256 與核准值不符（預期 {pinned_sha}，實測 {actual_manifest_sha}）")
+        diagnostics.append("selected_manifest_sha256_mismatch")
     if base_manifest_sha and actual_manifest_sha != base_manifest_sha:
-        diagnostics.append(f"bundle_manifest.json SHA256 與基線不符（基線 {base_manifest_sha}，實測 {actual_manifest_sha}）")
+        diagnostics.append("baseline_selected_manifest_sha256_mismatch")
+    if actual_parent_sha and base_parent_sha and actual_parent_sha != base_parent_sha:
+        diagnostics.append("parent_bundle_manifest_sha256_mismatch")
     if diagnostics:
         return {
             "schema_version": PARITY_SCHEMA_VERSION,
             "mode": "verify_parity",
             "executed_at_utc": executed_at_utc,
             "status": "failed",
-            "reason": "manifest_sha256_mismatch",
+            "reason": "parent_bundle_manifest_sha256_mismatch"
+            if diagnostics == ["parent_bundle_manifest_sha256_mismatch"]
+            else "manifest_sha256_mismatch",
             "is_synthetic_bundle": is_synth,
             "linux_py312_verified": False,
             "runtime": runtime,
@@ -612,18 +618,19 @@ def run_verify_parity(
             selected_only=True,
             expected_manifest_sha256=pinned_sha or actual_manifest_sha,
         )
-    except (ModelCompatibilityError, OSError, ValueError) as exc:
+    except Exception as exc:
         tracemalloc.stop()
+        err_code = f"model_load_failed:{type(exc).__name__}"
         return {
             "schema_version": PARITY_SCHEMA_VERSION,
             "mode": "verify_parity",
             "executed_at_utc": executed_at_utc,
             "status": "failed",
-            "reason": f"model_load_failed:{type(exc).__name__}",
+            "reason": err_code,
             "is_synthetic_bundle": is_synth,
             "linux_py312_verified": False,
             "runtime": runtime,
-            "diagnostics": [str(exc)],
+            "diagnostics": [err_code],
         }
     load_elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -804,7 +811,14 @@ def run_verify_parity(
         "is_synthetic_bundle": is_synth,
         "linux_py312_verified": linux_verified,
         "model_version": manifest.get("model_version"),
+        "parent_bundle_manifest_sha256": actual_parent_sha or None,
         "selected_manifest_sha256": actual_manifest_sha,
+        "split_manifest_sha256": manifest.get("split_manifest_sha256"),
+        "feature_schema_version": (
+            (manifest.get("feature_schema") or {}).get("feature_schema_version")
+            or (manifest.get("feature_schema") or {}).get("schema_version")
+            or (manifest.get("feature_schema") or {}).get("version")
+        ),
         "input_fixture_sha256": actual_input_sha,
         "tolerances": {"abs_tol_ug_m3": abs_tol_ug_m3, "rel_tol": rel_tol},
         "summary": {
@@ -872,8 +886,8 @@ def main(argv: list[str] | None = None) -> int:
                 allow_synthetic=args.allow_synthetic,
                 require_linux_py312=args.require_linux_py312,
             )
-    except (ValueError, OSError, json.JSONDecodeError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+    except Exception as exc:
+        print(f"ERROR: {type(exc).__name__}", file=sys.stderr)
         return 1
 
     text = json.dumps(report, ensure_ascii=False, indent=2)
