@@ -60,24 +60,33 @@ def _load_ml_inference_symbols() -> tuple[int, int, type[Exception], Any]:
     )
 
 
+_OFFICIAL_TAICHUNG_STATIONS: frozenset[str] = frozenset({"28", "29", "30", "31", "32", "88"})
+
+
 def resolve_trusted_forecast_service(
     model_bundle_dir: Path | str | None,
     *,
     expected_manifest_sha256: str | None = None,
+    expected_parent_manifest_sha256: str | None = None,
     expected_model_version: str | None = None,
     allow_synthetic_model_bundle: bool = False,
     load_mode: str | None = None,
+    require_taichung6_18: bool | None = None,
 ) -> tuple[Any | None, dict[str, Any]]:
     """單一信任根模型載入政策（供 AirGuardAPIService 與 LiveW1W3ToolProvider 共用，杜絕繞過）。
 
     規則：
     - 非合成封包強制要求負責人外部核准之 64 位 `AIRGUARD_MODEL_MANIFEST_SHA256`（缺失／格式錯／不符一律 fail-closed）。
+    - 若設定 `AIRGUARD_MODEL_PARENT_MANIFEST_SHA256`（或 `expected_parent_manifest_sha256`），強制雙重核對 `parent_bundle_manifest_sha256`。
+    - 若啟用 `require_taichung6_18`（或環境變數 `AIRGUARD_MODEL_REQUIRE_TAICHUNG6_18=1`），強制驗證臺中六站 × 1/3/6h 共 18 組完整載入與 42 維特徵契約。
     - 合成封包預設拒絕，僅允許離線測試明確傳入 `allow_synthetic_model_bundle=True`。
-    - 絕不於回傳原因中洩露本機絕對路徑或環境變數原值。
+    - 任何反序列化／ABI 例外皆安全降級（`model_runtime_incompatible`），絕不於回傳原因中洩露本機絕對路徑、堆疊或環境變數原值。
     """
     meta: dict[str, Any] = {
         "bundle_present": False,
         "manifest_pinned": False,
+        "parent_manifest_pinned": False,
+        "verified_taichung6_18": False,
         "is_synthetic_test": False,
         "ml_runtime_missing": False,
         "rejection_reason": None,
@@ -123,6 +132,16 @@ def resolve_trusted_forecast_service(
         meta["rejection_reason"] = "model_manifest_sha256_invalid_format"
         return None, meta
 
+    raw_parent_sha = (
+        expected_parent_manifest_sha256
+        if expected_parent_manifest_sha256 is not None
+        else os.environ.get("AIRGUARD_MODEL_PARENT_MANIFEST_SHA256", "")
+    )
+    pinned_parent_sha = raw_parent_sha.strip().lower() or None
+    if pinned_parent_sha is not None and not _SHA256_HEX_RE.fullmatch(pinned_parent_sha):
+        meta["rejection_reason"] = "model_parent_manifest_sha256_invalid_format"
+        return None, meta
+
     if is_synth_bundle:
         if not allow_synthetic_model_bundle:
             meta["rejection_reason"] = "model_bundle_untrusted"
@@ -140,6 +159,11 @@ def resolve_trusted_forecast_service(
     eff_load_mode = (
         load_mode if load_mode is not None else os.environ.get("AIRGUARD_MODEL_LOAD_MODE", "")
     ).strip().lower()
+    eff_req_t6 = (
+        bool(require_taichung6_18)
+        if require_taichung6_18 is not None
+        else os.environ.get("AIRGUARD_MODEL_REQUIRE_TAICHUNG6_18", "").strip().lower() in {"1", "true", "yes"}
+    )
 
     try:
         svc = forecast_service_cls.load(
@@ -147,17 +171,44 @@ def resolve_trusted_forecast_service(
             selected_only=(eff_load_mode == "selected_only"),
             expected_manifest_sha256=pinned_sha,
         )
-        if expected_mv is not None and str(svc.manifest.get("model_version") or "").strip() != expected_mv:
-            meta["rejection_reason"] = "model_bundle_untrusted"
-            return None, meta
-        meta["manifest_pinned"] = pinned_sha is not None
-        meta["is_synthetic_test"] = is_synth_bundle
-        meta["rejection_reason"] = None
-        return svc, meta
     except (model_compat_cls, OSError, ValueError):
         meta["manifest_pinned"] = False
         meta["rejection_reason"] = "model_bundle_untrusted"
         return None, meta
+    except Exception:
+        # 攔截跨版本 joblib 反序列化／ABI 例外（如 ModuleNotFoundError、AttributeError、EOFError），絕不回傳 500 或洩露路徑
+        meta["manifest_pinned"] = False
+        meta["rejection_reason"] = "model_runtime_incompatible"
+        return None, meta
+
+    if expected_mv is not None and str(svc.manifest.get("model_version") or "").strip() != expected_mv:
+        meta["rejection_reason"] = "model_bundle_untrusted"
+        return None, meta
+
+    if pinned_parent_sha is not None:
+        actual_parent = str(svc.manifest.get("parent_bundle_manifest_sha256") or "").strip().lower()
+        if actual_parent != pinned_parent_sha:
+            meta["rejection_reason"] = "model_bundle_untrusted"
+            return None, meta
+        meta["parent_manifest_pinned"] = True
+
+    # 核對臺中六站 × 1/3/6h = 18 組完整性（於非合成且啟用嚴格檢查時強制阻斷不完整封包）
+    stations_map = svc.manifest.get("stations") if isinstance(svc.manifest.get("stations"), Mapping) else {}
+    loaded_pairs = {(str(sid), int(h)) for (sid, h, _m) in getattr(svc, "_pipelines", {}).keys()}
+    expected_t6_pairs = {(sid, h) for sid in _OFFICIAL_TAICHUNG_STATIONS for h in ALLOWED_HORIZONS}
+    t6_complete = (
+        set(str(s) for s in stations_map.keys()) == _OFFICIAL_TAICHUNG_STATIONS
+        and expected_t6_pairs.issubset(loaded_pairs)
+    )
+    meta["verified_taichung6_18"] = bool(t6_complete and not is_synth_bundle)
+    if eff_req_t6 and not is_synth_bundle and not t6_complete:
+        meta["rejection_reason"] = "model_bundle_incomplete_taichung6"
+        return None, meta
+
+    meta["manifest_pinned"] = pinned_sha is not None
+    meta["is_synthetic_test"] = is_synth_bundle
+    meta["rejection_reason"] = None
+    return svc, meta
 
 
 class DataToolProvider(Protocol):

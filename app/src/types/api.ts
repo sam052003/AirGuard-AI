@@ -32,6 +32,14 @@ export interface HealthResponse {
   readiness: {
     moenv_ready: boolean;
     model_bundle_ready: boolean;
+    model_bundle_present?: boolean;
+    manifest_pinned?: boolean;
+    model_trust_status?: string;
+    model_rejection_reason?: string | null;
+    hourly_store_configured?: boolean;
+    hourly_store_backend?: string;
+    hourly_store_status?: string;
+    ml_live_verified?: boolean;
     llm_ready: boolean;
     planner_mode: "rule_only" | "llm_tool_calling";
     rule_version: string;

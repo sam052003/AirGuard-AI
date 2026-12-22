@@ -88,7 +88,8 @@ function extractBackendConfigError(
 }
 
 export function DashboardClient() {
-  const [mode, setMode] = useState<DataMode>("synthetic_demo");
+  // W6c2b2b-P1 Live-first：首次載入與重新整理一律預設正式模式（Live），絕不在 API 失敗時自動回退合成示範
+  const [mode, setMode] = useState<DataMode>("live");
   const [scenario, setScenario] = useState<DemoScenario>("normal");
   const [selectedStationId, setSelectedStationId] = useState<string>("32");
   const [populationGroup, setPopulationGroup] = useState<PopulationGroup>("general");
@@ -263,6 +264,20 @@ export function DashboardClient() {
   const safeForecast = matchesStationAndMode(forecastResponse, mode, selectedStationId);
   const safeActivity = matchesStationAndMode(activityResult, mode, selectedStationId);
 
+  const liveDataStatus =
+    mode === "live"
+      ? {
+          loading: stationsLoading || detailLoading,
+          stationsOk: !stationsLoading && stations.length > 0 && !stationsError,
+          aqiOk: !detailLoading && safeAqi !== null && safeAqi.status !== "unavailable" && safeAqi.official_aqi !== null,
+          historyOk:
+            !detailLoading &&
+            safeHistory !== null &&
+            safeHistory.status !== "unavailable" &&
+            safeHistory.observations.length > 0,
+        }
+      : null;
+
   return (
     <div className="min-h-screen bg-[#f5f7fa]">
       <ModeBanner
@@ -271,6 +286,7 @@ export function DashboardClient() {
         health={safeHealth}
         offline={offline}
         backendConfigError={backendConfigError}
+        liveDataStatus={liveDataStatus}
         onModeChange={(nextMode) => setMode(nextMode)}
         onScenarioChange={(nextScenario) => setScenario(nextScenario)}
       />
@@ -296,7 +312,16 @@ export function DashboardClient() {
             />
           </div>
           <div className="xl:col-span-6">
-            <ForecastCards forecastResponse={safeForecast} loading={detailLoading} />
+            <ForecastCards
+              forecastResponse={safeForecast}
+              loading={detailLoading}
+              mode={mode}
+              moenvReady={safeHealth?.readiness.moenv_ready}
+              modelBundleReady={safeHealth?.readiness.model_bundle_ready}
+              liveMonitoringOk={
+                liveDataStatus ? !liveDataStatus.loading && liveDataStatus.stationsOk && liveDataStatus.aqiOk && liveDataStatus.historyOk : undefined
+              }
+            />
           </div>
         </div>
 

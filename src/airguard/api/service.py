@@ -359,6 +359,12 @@ class AirGuardAPIService:
                     notes.append("正式模式載入非合成模型封包必須設定負責人核准之 AIRGUARD_MODEL_MANIFEST_SHA256，未鎖定前已安全降級為 unavailable。")
                 elif self._model_rejection_reason == "model_manifest_sha256_invalid_format":
                     notes.append("AIRGUARD_MODEL_MANIFEST_SHA256 格式不合法（須為 64 位十六進位），已安全降級為 unavailable。")
+                elif self._model_rejection_reason == "model_parent_manifest_sha256_invalid_format":
+                    notes.append("AIRGUARD_MODEL_PARENT_MANIFEST_SHA256 格式不合法（須為 64 位十六進位），已安全降級為 unavailable。")
+                elif self._model_rejection_reason == "model_bundle_incomplete_taichung6":
+                    notes.append("模型封包未完整涵蓋臺中六站 × 1/3/6h（18 組）契約，已安全降級為 unavailable。")
+                elif self._model_rejection_reason == "model_runtime_incompatible":
+                    notes.append("模型封包反序列化與目前執行期 ABI 不相容，已安全降級為 unavailable。")
                 elif self._model_rejection_reason == "model_bundle_untrusted":
                     notes.append("模型封包未通過 Manifest SHA256、檔案完整性或信任政策驗證，已安全降級為 unavailable。")
                 else:

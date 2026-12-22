@@ -200,6 +200,75 @@ describe("ModeBanner", () => {
     expect(screen.getByText(/Rule-only/)).toBeInTheDocument();
   });
 
+  it("shows honest Live Mode banner separating MOENV key config from actual dataset availability", () => {
+    const liveHealth: HealthResponse = {
+      ...SAMPLE_HEALTH,
+      data_mode: "live",
+      is_synthetic: false,
+      readiness: {
+        ...SAMPLE_HEALTH.readiness,
+        moenv_ready: true,
+        model_bundle_ready: false,
+        hourly_store_configured: false,
+      },
+    };
+    render(
+      <ModeBanner
+        mode="live"
+        scenario="normal"
+        health={liveHealth}
+        offline={false}
+        liveDataStatus={{ loading: false, stationsOk: true, aqiOk: true, historyOk: true }}
+        onModeChange={vi.fn()}
+        onScenarioChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("live-mode-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("live-moenv-config-badge")).toHaveTextContent(
+      "MOENV 金鑰／來源設定：已設定（個別資料依實際查詢結果判斷）",
+    );
+    expect(screen.getByTestId("live-moenv-config-badge")).not.toHaveTextContent("已就緒（AQX_P_07/432/13）");
+    expect(screen.getByTestId("live-ml-not-deployed-notice")).toHaveTextContent(
+      "官方監測正常、真實 ML 預測仍未部署",
+    );
+    expect(screen.getByTestId("live-hourly-store-badge")).toHaveTextContent(
+      "未設定（僅 AQX_P_13 官方日更歷史）",
+    );
+    expect(screen.queryByTestId("synthetic-demo-banner")).not.toBeInTheDocument();
+  });
+
+  it("never claims all MOENV datasets are healthy when moenv_ready=true but /aqi or /history fails", () => {
+    const liveHealth: HealthResponse = {
+      ...SAMPLE_HEALTH,
+      data_mode: "live",
+      is_synthetic: false,
+      readiness: {
+        ...SAMPLE_HEALTH.readiness,
+        moenv_ready: true,
+        model_bundle_ready: false,
+        hourly_store_configured: false,
+      },
+    };
+    render(
+      <ModeBanner
+        mode="live"
+        scenario="normal"
+        health={liveHealth}
+        offline={false}
+        liveDataStatus={{ loading: false, stationsOk: true, aqiOk: false, historyOk: false }}
+        onModeChange={vi.fn()}
+        onScenarioChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("live-moenv-config-badge")).toHaveTextContent(
+      "已設定（個別資料依實際查詢結果判斷）",
+    );
+    expect(screen.getByTestId("live-upstream-degraded-notice")).toHaveTextContent("AQX_P_432 AQI");
+    expect(screen.getByTestId("live-upstream-degraded-notice")).toHaveTextContent("AQX_P_13 歷史 PM2.5");
+    expect(screen.queryByTestId("live-ml-not-deployed-notice")).not.toBeInTheDocument();
+    expect(screen.getByTestId("live-mode-banner")).not.toHaveTextContent("官方監測正常");
+  });
+
   it("shows offline notice when backend cannot be reached", () => {
     render(
       <ModeBanner
@@ -454,6 +523,95 @@ describe("ForecastCards & Pm25TrendChart", () => {
     expect(screen.getByTestId("pm25-trend-svg")).toBeInTheDocument();
     expect(screen.getByText(/虛線僅作視覺連接，不代表模型對未採樣之 2h／4h／5h 時刻的真實濃度預測/)).toBeInTheDocument();
     expect(screen.getByText(/歷史缺值（null，不補 0）/)).toBeInTheDocument();
+  });
+
+  it("renders honest Live ML not-deployed notice only when model_bundle_ready=false or reason=model_bundle_missing", () => {
+    render(
+      <ForecastCards
+        forecastResponse={{
+          status: "unavailable",
+          reason: "model_bundle_missing",
+          data_mode: "live",
+          is_synthetic: false,
+          station_id: "32",
+          origin_at_utc: "2026-12-22T03:00:00+00:00",
+          forecasts: [],
+          sources: [],
+          limitations: ["真實 W3 模型封包尚未部署，絕不以合成或歷史數值冒充未來預測。"],
+          trace_id: "trace-fc-live-missing",
+        }}
+        loading={false}
+        mode="live"
+        moenvReady={true}
+        modelBundleReady={false}
+        liveMonitoringOk={true}
+      />,
+    );
+
+    expect(screen.getByTestId("forecast-unavailable-state")).toHaveTextContent(
+      "官方監測正常、真實 ML 預測仍未部署（model_bundle_missing）",
+    );
+    expect(screen.queryByTestId("forecast-card-1h")).not.toBeInTheDocument();
+  });
+
+  it("distinguishes stale_observations when model_bundle_ready=true and never mislabels as model not deployed", () => {
+    render(
+      <ForecastCards
+        forecastResponse={{
+          status: "unavailable",
+          reason: "stale_observations",
+          data_mode: "live",
+          is_synthetic: false,
+          station_id: "32",
+          origin_at_utc: "2026-12-22T03:00:00+00:00",
+          forecasts: [],
+          sources: [],
+          limitations: ["最新有效觀測已超過 2 小時新鮮度門檻，已安全拒絕輸出預測。"],
+          trace_id: "trace-fc-live-stale",
+        }}
+        loading={false}
+        mode="live"
+        moenvReady={true}
+        modelBundleReady={true}
+        liveMonitoringOk={true}
+      />,
+    );
+
+    const alert = screen.getByTestId("forecast-unavailable-state");
+    expect(alert).toHaveTextContent("模型已載入，但資料過期或歷史觀測不足，目前預測不可用（stale_observations）");
+    expect(alert).toHaveTextContent("最新有效觀測已超過 2 小時新鮮度門檻");
+    expect(alert).not.toHaveTextContent("真實 ML 預測仍未部署");
+    expect(screen.queryByTestId("forecast-card-1h")).not.toBeInTheDocument();
+  });
+
+  it("distinguishes transient runtime forecast failure when model_bundle_ready=true without claiming model missing", () => {
+    render(
+      <ForecastCards
+        forecastResponse={{
+          status: "unavailable",
+          reason: "tool_timeout",
+          data_mode: "live",
+          is_synthetic: false,
+          station_id: "32",
+          origin_at_utc: "2026-12-22T03:00:00+00:00",
+          forecasts: [],
+          sources: [],
+          limitations: ["推論請求暫時逾時，請稍後重試。"],
+          trace_id: "trace-fc-live-timeout",
+        }}
+        loading={false}
+        mode="live"
+        moenvReady={true}
+        modelBundleReady={true}
+        liveMonitoringOk={true}
+      />,
+    );
+
+    const alert = screen.getByTestId("forecast-unavailable-state");
+    expect(alert).toHaveTextContent("模型已載入，但目前預測不可用（tool_timeout）");
+    expect(alert).toHaveTextContent("推論請求暫時逾時");
+    expect(alert).not.toHaveTextContent("真實 ML 預測仍未部署");
+    expect(screen.queryByTestId("forecast-card-1h")).not.toBeInTheDocument();
   });
 });
 
