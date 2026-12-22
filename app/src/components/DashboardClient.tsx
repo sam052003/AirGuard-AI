@@ -88,7 +88,8 @@ function extractBackendConfigError(
 }
 
 export function DashboardClient() {
-  const [mode, setMode] = useState<DataMode>("synthetic_demo");
+  // W6c2b2b-P1 Live-first：首次載入與重新整理一律預設正式模式（Live），絕不在 API 失敗時自動回退合成示範
+  const [mode, setMode] = useState<DataMode>("live");
   const [scenario, setScenario] = useState<DemoScenario>("normal");
   const [selectedStationId, setSelectedStationId] = useState<string>("32");
   const [populationGroup, setPopulationGroup] = useState<PopulationGroup>("general");
@@ -296,7 +297,12 @@ export function DashboardClient() {
             />
           </div>
           <div className="xl:col-span-6">
-            <ForecastCards forecastResponse={safeForecast} loading={detailLoading} />
+            <ForecastCards
+              forecastResponse={safeForecast}
+              loading={detailLoading}
+              mode={mode}
+              moenvReady={safeHealth?.readiness.moenv_ready}
+            />
           </div>
         </div>
 

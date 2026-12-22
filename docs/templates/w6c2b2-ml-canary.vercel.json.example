@@ -1,0 +1,24 @@
+{
+  "_comment_status": "INACTIVE TEMPLATE ONLY — DO NOT COPY TO REPO ROOT WITHOUT EXPLICIT OWNER APPROVAL (Issue #40 HOLD)",
+  "_comment_purpose": "W6c2b2b-P1 隔離 ML Canary 後端設定範本（僅在負責人書面核准建立獨立 Canary Preview 後使用，絕不覆寫既有 Lite Production air-guard-ai-pm7m）",
+  "_comment_required_env_vars_after_owner_approval": {
+    "AIRGUARD_DATA_MODE": "synthetic_demo (backend fallback; frontend defaults to mode=live)",
+    "AIRGUARD_MODEL_LOAD_MODE": "selected_only",
+    "AIRGUARD_MODEL_REQUIRE_TAICHUNG6_18": "1",
+    "AIRGUARD_MODEL_VERSION": "w3-v1-f25afb32-ffca6a0b",
+    "AIRGUARD_MODEL_MANIFEST_SHA256": "<OWNER_PINNED_64_HEX_SELECTED_18_SHA256>",
+    "AIRGUARD_MODEL_PARENT_MANIFEST_SHA256": "<OWNER_PINNED_64_HEX_SOURCE_54_SHA256>",
+    "AIRGUARD_MODEL_BUNDLE_DIR": "/tmp/airguard_w3_selected18 (fetched from private artifact store after owner approval)",
+    "AIRGUARD_POSTGRES_AUTO_MIGRATE": "false",
+    "AIRGUARD_DATABASE_URL": "<SET_ONLY_IN_VERCEL_SENSITIVE_ENV_READONLY_ROLE_WITH_SSLMODE_REQUIRE>",
+    "MOENV_API_KEY": "<SET_ONLY_IN_VERCEL_SENSITIVE_ENV>"
+  },
+  "_comment_dependency_policy": "Install optional extras '.[ml-cpu,postgres]' with '-c requirements.lock.txt' ONLY inside the isolated Canary build; keep root pyproject.toml [project].dependencies strictly Lite and zero nvidia-* CUDA wheels.",
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/index.py": {
+      "maxDuration": 30,
+      "excludeFiles": "{app/**,tests/**,docs/**,experiments/**,myplan/**,research/**,scripts/**,data/raw/**,data/normalized/**,models/w3_taichung6/**,.git/**,.github/**,node_modules/**}"
+    }
+  }
+}

@@ -74,27 +74,32 @@ vi.mock("@/lib/api", () => ({
   postAgentQuery: (...args: unknown[]) => mockPostAgentQuery(...args),
 }));
 
-function makeHealth(mode: DataMode): ApiResult<HealthResponse> {
+function makeHealth(
+  mode: DataMode,
+  opts?: { moenvReady?: boolean; modelReady?: boolean; hourlyStoreConfigured?: boolean },
+): ApiResult<HealthResponse> {
+  const isSynth = mode === "synthetic_demo";
   return {
     httpStatus: 200,
     offline: false,
     aborted: false,
     errorMessage: null,
     data: {
-      status: "ok",
+      status: isSynth || (opts?.moenvReady ?? true) ? "ok" : "degraded",
       api_version: "0.3",
       data_mode: mode,
-      is_synthetic: mode === "synthetic_demo",
+      is_synthetic: isSynth,
       readiness: {
-        moenv_ready: true,
-        model_bundle_ready: true,
+        moenv_ready: opts?.moenvReady ?? true,
+        model_bundle_ready: opts?.modelReady ?? isSynth,
+        hourly_store_configured: opts?.hourlyStoreConfigured ?? false,
         llm_ready: false,
         planner_mode: "rule_only",
         rule_version: "moenv-aqi-rules-2025.1",
         supported_horizons: [1, 3, 6],
         notes: [],
       },
-      checked_at_utc: "2026-12-01T06:00:00+00:00",
+      checked_at_utc: "2026-12-22T03:00:00+00:00",
       trace_id: `h-${mode}`,
     },
   };
@@ -157,8 +162,8 @@ function makeAqi(stationId: string, mode: DataMode, aqiValue: number): ApiResult
         aqi_category: "普通",
         observed_pm25_ug_m3: 20.0,
         pm25_moving_avg_ug_m3: 19.0,
-        published_at_utc: "2026-12-01T05:00:00+00:00",
-        retrieved_at_utc: "2026-12-01T06:00:00+00:00",
+        published_at_utc: "2026-12-22T02:00:00+00:00",
+        retrieved_at_utc: "2026-12-22T03:00:00+00:00",
         freshness_status: "current",
         is_cached: false,
         source_id: "AQX_P_432",
@@ -190,13 +195,13 @@ function makeHistory(stationId: string, mode: DataMode): ApiResult<HistoryRespon
       data_mode: mode,
       is_synthetic: mode === "synthetic_demo",
       station_id: stationId,
-      as_of_utc: "2026-12-01T06:00:00+00:00",
+      as_of_utc: "2026-12-22T03:00:00+00:00",
       averaging_window: "hourly",
       unit: "μg/m³",
       observations: [
         {
           station_id: stationId,
-          observed_at_utc: "2026-12-01T06:00:00+00:00",
+          observed_at_utc: "2026-12-22T02:00:00+00:00",
           value_ug_m3: stationId === "32" ? 18.0 : 33.0,
           unit: "μg/m³",
           quality_flag: "ok",
@@ -221,7 +226,7 @@ function makeForecast(stationId: string, mode: DataMode, pm1h: number): ApiResul
       data_mode: mode,
       is_synthetic: mode === "synthetic_demo",
       station_id: stationId,
-      origin_at_utc: "2026-12-01T06:00:00+00:00",
+      origin_at_utc: "2026-12-22T03:00:00+00:00",
       forecasts: [
         {
           station_id: stationId,
@@ -229,8 +234,8 @@ function makeForecast(stationId: string, mode: DataMode, pm1h: number): ApiResul
           pm25_ug_m3: pm1h,
           model_name: "xgboost",
           model_version: `v-${mode}`,
-          origin_at: "2026-12-01T06:00:00+00:00",
-          target_at: "2026-12-01T07:00:00+00:00",
+          origin_at: "2026-12-22T03:00:00+00:00",
+          target_at: "2026-12-22T04:00:00+00:00",
           error_reference: { mae_ug_m3: 2.5 },
           is_official_aqi: false,
         },
@@ -242,48 +247,173 @@ function makeForecast(stationId: string, mode: DataMode, pm1h: number): ApiResul
   };
 }
 
-function makeActivity(stationId: string, mode: DataMode, expVal: number): ApiResult<ActivityEstimateResponse> {
+function makeForecastUnavailable(stationId: string, mode: DataMode): ApiResult<ForecastResponse> {
   return {
-    httpStatus: 200,
+    httpStatus: 503,
     offline: false,
     aborted: false,
     errorMessage: null,
     data: {
-      status: "ok",
+      status: "unavailable",
+      reason: "model_bundle_missing",
       data_mode: mode,
       is_synthetic: mode === "synthetic_demo",
       station_id: stationId,
-      as_of_utc: "2026-12-01T06:00:00+00:00",
+      origin_at_utc: "2026-12-22T03:00:00+00:00",
+      forecasts: [],
+      sources: [],
+      limitations: ["真實 W3 模型尚未部署，不以當下或歷史濃度冒充未來預測。"],
+      trace_id: `fc-unavail-${stationId}-${mode}`,
+    },
+  };
+}
+
+function makeActivity(stationId: string, mode: DataMode, expVal: number | null): ApiResult<ActivityEstimateResponse> {
+  const unavailable = expVal === null;
+  return {
+    httpStatus: unavailable ? 503 : 200,
+    offline: false,
+    aborted: false,
+    errorMessage: null,
+    data: {
+      status: unavailable ? "unavailable" : "ok",
+      reason: unavailable ? "model_bundle_missing" : null,
+      data_mode: mode,
+      is_synthetic: mode === "synthetic_demo",
+      station_id: stationId,
+      as_of_utc: "2026-12-22T03:00:00+00:00",
       window_comparison: null,
       exposure_estimate: {
-        status: "ok",
+        status: unavailable ? "unavailable" : "ok",
+        reason: unavailable ? "model_bundle_missing" : null,
         station_id: stationId,
         exposure_index_ug_h_m3: expVal,
         unit: "μg·h/m³",
-        coverage_ratio: 1.0,
-        covered_duration_h: 1.0,
+        coverage_ratio: unavailable ? 0.0 : 1.0,
+        covered_duration_h: unavailable ? 0.0 : 1.0,
         total_duration_h: 1.0,
         is_personal_inhaled_dose: false,
-        limitations: [],
+        limitations: unavailable ? ["無已驗證未來預測，覆蓋率 0%。"] : [],
       },
       official_guidance: null,
       sources: [],
-      limitations: [],
+      limitations: unavailable ? ["無已驗證未來預測，覆蓋率 0%。"] : [],
       trace_id: `act-${stationId}-${mode}`,
     },
   };
 }
 
-describe("BLOCKER 2: Async Race Condition & Context Isolation Guards", () => {
+describe("Live-first Default, Fail-Closed Degradation & Async Race Condition Guards", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it("never overwrites Live Mode UI when an older Synthetic Demo response arrives late", async () => {
+  it("defaults to Live Mode on first render, renders official MOENV data, and degrades missing ML safely", async () => {
+    mockFetchHealth.mockImplementation(async (mode: DataMode) =>
+      makeHealth(mode, { moenvReady: true, modelReady: false, hourlyStoreConfigured: false }),
+    );
+    mockFetchStations.mockImplementation(async (mode: DataMode) => makeStations(mode));
+    mockFetchAqi.mockImplementation(async (sid: string, _g: string, mode: DataMode) => makeAqi(sid, mode, 58));
+    mockFetchHistory.mockImplementation(async (sid: string, _h: number, mode: DataMode) => makeHistory(sid, mode));
+    mockPostForecast.mockImplementation(async (payload: { station_id: string; mode: DataMode }) =>
+      makeForecastUnavailable(payload.station_id, payload.mode),
+    );
+    mockPostActivityEstimate.mockImplementation(async (payload: { station_id: string; mode: DataMode }) =>
+      makeActivity(payload.station_id, payload.mode, null),
+    );
+
+    render(<DashboardClient />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("live-mode-banner")).toBeInTheDocument();
+      expect(screen.getByTestId("official-aqi-value")).toHaveTextContent("58");
+      expect(screen.getByTestId("forecast-unavailable-state")).toBeInTheDocument();
+      expect(screen.getByTestId("exposure-index-value")).toHaveTextContent("無法計算");
+      expect(screen.getByTestId("exposure-coverage")).toHaveTextContent("0%");
+    });
+
+    expect(mockFetchHealth).toHaveBeenCalledWith("live", expect.any(AbortSignal));
+    expect(screen.getByTestId("live-ml-not-deployed-notice")).toHaveTextContent(
+      "官方監測正常、真實 ML 預測仍未部署",
+    );
+    expect(screen.getByTestId("forecast-unavailable-state")).toHaveTextContent(
+      "官方監測正常、真實 ML 預測仍未部署",
+    );
+    expect(screen.queryByTestId("synthetic-demo-banner")).not.toBeInTheDocument();
+  });
+
+  it("never auto-falls back to Synthetic Demo when Live MOENV API returns 503 unavailable", async () => {
+    mockFetchHealth.mockResolvedValue(makeHealth("live", { moenvReady: false, modelReady: false }));
+    mockFetchStations.mockResolvedValue({
+      httpStatus: 503,
+      offline: false,
+      aborted: false,
+      errorMessage: null,
+      data: {
+        status: "unavailable",
+        reason: "moenv_api_key_missing",
+        data_mode: "live",
+        is_synthetic: false,
+        stations: [],
+        sources: [],
+        limitations: ["尚未設定 MOENV_API_KEY，絕不自動回退至合成資料。"],
+        trace_id: "st-503",
+      },
+    });
+    mockFetchAqi.mockResolvedValue({
+      httpStatus: 503,
+      offline: false,
+      aborted: false,
+      errorMessage: null,
+      data: {
+        status: "unavailable",
+        data_mode: "live",
+        is_synthetic: false,
+        official_aqi: null,
+        official_guidance: null,
+        sources: [],
+        limitations: ["MOENV AQX_P_432 不可用（503），不回退合成資料。"],
+        trace_id: "aqi-503",
+      },
+    });
+    mockFetchHistory.mockResolvedValue({
+      httpStatus: 503,
+      offline: false,
+      aborted: false,
+      errorMessage: null,
+      data: {
+        status: "unavailable",
+        data_mode: "live",
+        is_synthetic: false,
+        station_id: "32",
+        averaging_window: "hourly",
+        unit: "μg/m³",
+        observations: [],
+        quality: { slots: 0, ok: 0, missing: 0, invalid: 0, valid_ratio: null },
+        sources: [],
+        limitations: [],
+        trace_id: "hist-503",
+      },
+    });
+    mockPostForecast.mockResolvedValue(makeForecastUnavailable("32", "live"));
+    mockPostActivityEstimate.mockResolvedValue(makeActivity("32", "live", null));
+
+    render(<DashboardClient />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("live-mode-banner")).toBeInTheDocument();
+      expect(screen.getByTestId("aqi-unavailable-state")).toBeInTheDocument();
+      expect(screen.getByTestId("forecast-unavailable-state")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("synthetic-demo-banner")).not.toBeInTheDocument();
+    expect(mockFetchHealth).not.toHaveBeenCalledWith("synthetic_demo", expect.anything());
+  });
+
+  it("never overwrites Live Mode UI when an older Synthetic Demo response arrives late after toggling Live -> Demo -> Live", async () => {
     const slowSyntheticAqi = createDeferred<ApiResult<AqiResponse>>();
     const slowSyntheticFc = createDeferred<ApiResult<ForecastResponse>>();
 
-    mockFetchHealth.mockImplementation(async (mode: DataMode) => makeHealth(mode));
+    mockFetchHealth.mockImplementation(async (mode: DataMode) => makeHealth(mode, { modelReady: true }));
     mockFetchStations.mockImplementation(async (mode: DataMode) => makeStations(mode));
     mockFetchHistory.mockImplementation(async (sid: string, _h: number, mode: DataMode) => makeHistory(sid, mode));
     mockPostActivityEstimate.mockImplementation(async (payload: { station_id: string; mode: DataMode }) =>
@@ -300,35 +430,42 @@ describe("BLOCKER 2: Async Race Condition & Context Isolation Guards", () => {
 
     render(<DashboardClient />);
 
-    // 1. 初始在 Synthetic Demo 且請求 A 尚未回來 -> 使用者立即切換至正式模式（Live）
+    // 1. 初始預設在 Live 模式，確認 AQI=99
+    await waitFor(() => {
+      expect(screen.getByTestId("live-mode-banner")).toBeInTheDocument();
+      expect(screen.getByTestId("official-aqi-value")).toHaveTextContent("99");
+    });
+
+    // 2. 使用者切換至離線合成示範（請求尚未回傳），隨即切回正式模式（Live）
+    fireEvent.click(screen.getByRole("button", { name: "離線合成示範" }));
+    expect(screen.getByTestId("synthetic-demo-banner")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "正式模式（Live）" }));
 
-    // 2. 新請求 B（Live）先完成，畫面顯示 Live Mode 與 AQI=99、預測=41.2
+    // 3. 新請求（Live）先完成，畫面顯示 Live Mode 與 AQI=99、預測=41.2
     await waitFor(() => {
       expect(screen.getByTestId("live-mode-banner")).toBeInTheDocument();
       expect(screen.getByTestId("official-aqi-value")).toHaveTextContent("99");
       expect(screen.getByTestId("forecast-card-1h")).toHaveTextContent("41.2");
     });
 
-    // 3. 舊請求 A（Synthetic Demo）較晚才解析，攜帶 AQI=64 與預測=18.5
+    // 4. 舊請求（Synthetic Demo）較晚才解析，攜帶 AQI=64 與預測=18.5 -> 絕不可覆蓋 Live UI
     await act(async () => {
       slowSyntheticAqi.resolve(makeAqi("32", "synthetic_demo", 64));
       slowSyntheticFc.resolve(makeForecast("32", "synthetic_demo", 18.5));
       await Promise.resolve();
     });
 
-    // 4. 畫面絕不可被舊 Synthetic 資料覆蓋，仍維持 Live 的 99 與 41.2
     expect(screen.getByTestId("live-mode-banner")).toBeInTheDocument();
     expect(screen.getByTestId("official-aqi-value")).toHaveTextContent("99");
     expect(screen.getByTestId("forecast-card-1h")).toHaveTextContent("41.2");
   });
 
-  it("never shows previous station data when station 32 responds after station 30", async () => {
+  it("never shows previous station data when station 32 responds after station 30 in Live Mode", async () => {
     const slowStation32Aqi = createDeferred<ApiResult<AqiResponse>>();
     const slowStation32Fc = createDeferred<ApiResult<ForecastResponse>>();
 
-    mockFetchHealth.mockResolvedValue(makeHealth("synthetic_demo"));
-    mockFetchStations.mockResolvedValue(makeStations("synthetic_demo"));
+    mockFetchHealth.mockResolvedValue(makeHealth("live", { modelReady: true }));
+    mockFetchStations.mockResolvedValue(makeStations("live"));
     mockFetchHistory.mockImplementation(async (sid: string, _h: number, mode: DataMode) => makeHistory(sid, mode));
     mockPostActivityEstimate.mockImplementation(async (payload: { station_id: string; mode: DataMode }) =>
       makeActivity(payload.station_id, payload.mode, payload.station_id === "30" ? 31.0 : 18.5),
@@ -358,8 +495,8 @@ describe("BLOCKER 2: Async Race Condition & Context Isolation Guards", () => {
 
     // 舊的測站 32 遲到回傳 AQI=64 -> 必須被丟棄
     await act(async () => {
-      slowStation32Aqi.resolve(makeAqi("32", "synthetic_demo", 64));
-      slowStation32Fc.resolve(makeForecast("32", "synthetic_demo", 18.5));
+      slowStation32Aqi.resolve(makeAqi("32", "live", 64));
+      slowStation32Fc.resolve(makeForecast("32", "live", 18.5));
       await Promise.resolve();
     });
 
@@ -440,7 +577,7 @@ describe("BLOCKER 2: Async Race Condition & Context Isolation Guards", () => {
           limitations: [],
           tool_trace: [],
           verification: { passed: true, checks_run: [], violations: [] },
-          generated_at: "2026-12-01T06:00:00+00:00",
+          generated_at: "2026-12-22T03:00:00+00:00",
           trace_id: "stale-agent-32",
         },
       });

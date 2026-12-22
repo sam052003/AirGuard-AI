@@ -74,17 +74,7 @@ export function ModeBanner({
             >
               <button
                 type="button"
-                onClick={() => onModeChange("synthetic_demo")}
-                className={`rounded-md px-3 py-1.5 transition ${
-                  isSynthetic
-                    ? "bg-amber-600 text-white shadow-sm"
-                    : "text-slate-700 hover:bg-white/70"
-                }`}
-              >
-                離線合成示範
-              </button>
-              <button
-                type="button"
+                aria-pressed={!isSynthetic}
                 onClick={() => onModeChange("live")}
                 className={`rounded-md px-3 py-1.5 transition ${
                   !isSynthetic
@@ -93,6 +83,18 @@ export function ModeBanner({
                 }`}
               >
                 正式模式（Live）
+              </button>
+              <button
+                type="button"
+                aria-pressed={isSynthetic}
+                onClick={() => onModeChange("synthetic_demo")}
+                className={`rounded-md px-3 py-1.5 transition ${
+                  isSynthetic
+                    ? "bg-amber-600 text-white shadow-sm"
+                    : "text-slate-700 hover:bg-white/70"
+                }`}
+              >
+                離線合成示範
               </button>
             </div>
 
@@ -170,37 +172,62 @@ export function ModeBanner({
             <div
               role="status"
               data-testid="live-mode-banner"
-              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-700"
+              className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700"
             >
-              <div className="flex flex-wrap items-center gap-3">
-                <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900">
-                  <Database className="h-3.5 w-3.5 text-slate-700" aria-hidden="true" />
-                  正式模式（Live Mode）
-                </span>
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 ${
-                    health?.readiness.moenv_ready
-                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                      : "border-rose-200 bg-rose-50 text-rose-800"
-                  }`}
-                >
-                  <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-                  MOENV API：{health?.readiness.moenv_ready ? "已就緒" : "未設定金鑰（將降級）"}
-                </span>
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 ${
-                    health?.readiness.model_bundle_ready
-                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                      : "border-amber-200 bg-amber-50 text-amber-900"
-                  }`}
-                >
-                  W3 模型封包：{health?.readiness.model_bundle_ready ? "已載入驗證" : "未載入（預測不可用）"}
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900">
+                    <Database className="h-3.5 w-3.5 text-slate-700" aria-hidden="true" />
+                    正式模式（Live Mode · MOENV 官方資料）
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 ${
+                      health?.readiness.moenv_ready
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                        : "border-rose-200 bg-rose-50 text-rose-800"
+                    }`}
+                  >
+                    <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                    MOENV API：{health?.readiness.moenv_ready ? "已就緒（AQX_P_07/432/13）" : "未設定金鑰（將降級）"}
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 ${
+                      health?.readiness.model_bundle_ready
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                        : "border-amber-200 bg-amber-50 text-amber-900"
+                    }`}
+                  >
+                    W3 模型封包：{health?.readiness.model_bundle_ready ? "已載入驗證" : "未部署（預測安全降級）"}
+                  </span>
+                  <span
+                    data-testid="live-hourly-store-badge"
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 ${
+                      health?.readiness.hourly_store_configured
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                        : "border-slate-200 bg-white text-slate-600"
+                    }`}
+                  >
+                    雲端逐時持久化：{health?.readiness.hourly_store_configured ? "已設定" : "未設定（僅 AQX_P_13 官方日更歷史）"}
+                  </span>
+                </div>
+                {health && (
+                  <span className="tabular-nums text-slate-500">
+                    健康檢查：{formatTaipeiDateTime(health.checked_at_utc)}
+                  </span>
+                )}
               </div>
-              {health && (
-                <span className="tabular-nums text-slate-500">
-                  健康檢查：{formatTaipeiDateTime(health.checked_at_utc)}
-                </span>
+
+              {health?.readiness.moenv_ready && !health?.readiness.model_bundle_ready && (
+                <div
+                  data-testid="live-ml-not-deployed-notice"
+                  className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/90 px-3 py-2 text-xs text-amber-950"
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+                  <p>
+                    <span className="font-semibold">官方監測正常、真實 ML 預測仍未部署</span>：
+                    目前顯示環境部即時測站（AQX_P_07）、官方 AQI（AQX_P_432）與歷史 PM2.5（AQX_P_13）；因真實 W3 1／3／6h 模型與雲端逐時持久化尚未啟用，未來預測、活動時段比較與暴露估算維持安全降級，絕不以合成資料、當下或歷史濃度冒充未來預測。如需預覽完整預測與失效流程，可手動切換「離線合成示範」。
+                  </p>
+                </div>
               )}
             </div>
           )}

@@ -200,6 +200,38 @@ describe("ModeBanner", () => {
     expect(screen.getByText(/Rule-only/)).toBeInTheDocument();
   });
 
+  it("shows honest Live Mode banner with ML-not-deployed and unconfigured PostgreSQL notices", () => {
+    const liveHealth: HealthResponse = {
+      ...SAMPLE_HEALTH,
+      data_mode: "live",
+      is_synthetic: false,
+      readiness: {
+        ...SAMPLE_HEALTH.readiness,
+        moenv_ready: true,
+        model_bundle_ready: false,
+        hourly_store_configured: false,
+      },
+    };
+    render(
+      <ModeBanner
+        mode="live"
+        scenario="normal"
+        health={liveHealth}
+        offline={false}
+        onModeChange={vi.fn()}
+        onScenarioChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("live-mode-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("live-ml-not-deployed-notice")).toHaveTextContent(
+      "官方監測正常、真實 ML 預測仍未部署",
+    );
+    expect(screen.getByTestId("live-hourly-store-badge")).toHaveTextContent(
+      "未設定（僅 AQX_P_13 官方日更歷史）",
+    );
+    expect(screen.queryByTestId("synthetic-demo-banner")).not.toBeInTheDocument();
+  });
+
   it("shows offline notice when backend cannot be reached", () => {
     render(
       <ModeBanner
@@ -454,6 +486,33 @@ describe("ForecastCards & Pm25TrendChart", () => {
     expect(screen.getByTestId("pm25-trend-svg")).toBeInTheDocument();
     expect(screen.getByText(/虛線僅作視覺連接，不代表模型對未採樣之 2h／4h／5h 時刻的真實濃度預測/)).toBeInTheDocument();
     expect(screen.getByText(/歷史缺值（null，不補 0）/)).toBeInTheDocument();
+  });
+
+  it("renders honest Live ML not-deployed notice without substituting current or synthetic concentration", () => {
+    render(
+      <ForecastCards
+        forecastResponse={{
+          status: "unavailable",
+          reason: "model_bundle_missing",
+          data_mode: "live",
+          is_synthetic: false,
+          station_id: "32",
+          origin_at_utc: "2026-12-22T03:00:00+00:00",
+          forecasts: [],
+          sources: [],
+          limitations: ["真實 W3 模型封包尚未部署，絕不以合成或歷史數值冒充未來預測。"],
+          trace_id: "trace-fc-live-missing",
+        }}
+        loading={false}
+        mode="live"
+        moenvReady={true}
+      />,
+    );
+
+    expect(screen.getByTestId("forecast-unavailable-state")).toHaveTextContent(
+      "官方監測正常、真實 ML 預測仍未部署",
+    );
+    expect(screen.queryByTestId("forecast-card-1h")).not.toBeInTheDocument();
   });
 });
 

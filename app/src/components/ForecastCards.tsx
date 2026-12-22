@@ -2,17 +2,20 @@
 
 import React from "react";
 import { AlertTriangle, Cpu } from "lucide-react";
-import type { ForecastResponse } from "@/types/api";
+import type { DataMode, ForecastResponse } from "@/types/api";
 import { formatTaipeiDateTime } from "@/lib/format";
 
 interface ForecastCardsProps {
   forecastResponse: ForecastResponse | null;
   loading: boolean;
+  mode?: DataMode;
+  moenvReady?: boolean;
 }
 
-export function ForecastCards({ forecastResponse, loading }: ForecastCardsProps) {
+export function ForecastCards({ forecastResponse, loading, mode, moenvReady }: ForecastCardsProps) {
   const forecasts = forecastResponse?.forecasts ?? [];
   const isUnavailable = !forecastResponse || forecastResponse.status === "unavailable" || forecasts.length === 0;
+  const isLiveNoModel = (mode === "live" || forecastResponse?.data_mode === "live") && isUnavailable;
 
   return (
     <section
@@ -50,14 +53,22 @@ export function ForecastCards({ forecastResponse, loading }: ForecastCardsProps)
         >
           <div className="flex items-center gap-2 font-semibold">
             <AlertTriangle className="h-4 w-4 text-amber-700" aria-hidden="true" />
-            <span>目前無法產出 1／3／6h PM2.5 模型預測（{forecastResponse?.reason || "unavailable"}）</span>
+            <span>
+              {isLiveNoModel && moenvReady
+                ? `官方監測正常、真實 ML 預測仍未部署（${forecastResponse?.reason || "unavailable"}）`
+                : `目前無法產出 1／3／6h PM2.5 模型預測（${forecastResponse?.reason || "unavailable"}）`}
+            </span>
           </div>
           <ul className="mt-2 list-disc space-y-1 pl-4">
-            {(forecastResponse?.limitations ?? ["模型封包尚未載入或歷史資料不足，絕不以 LLM 補造預測值。"]).map(
-              (lim, i) => (
-                <li key={i}>{lim}</li>
-              ),
-            )}
+            {(
+              forecastResponse?.limitations?.length
+                ? forecastResponse.limitations
+                : [
+                    "真實 W3 模型封包尚未部署或近期逐時歷史不足，絕不以合成資料、當下／歷史濃度或 LLM 補造未來預測值。",
+                  ]
+            ).map((lim, i) => (
+              <li key={i}>{lim}</li>
+            ))}
           </ul>
         </div>
       ) : (
