@@ -28,6 +28,7 @@ from airguard.hourly_collector import (
     TAICHUNG_6_STATION_IDS,
     backfill_aqx_p13_payload_once,
     collect_aqx_p432_payload_once,
+    evaluate_collector_readiness,
 )
 from airguard.hourly_store import HourlyStoreUnavailableError, SQLiteHourlyObservationStore
 from airguard.moenv import UTC
@@ -379,7 +380,8 @@ class TestW6c2bPostgresRealIntegration(unittest.TestCase):
             self.assertGreater(pruned_pg, 0)
 
     def test_collector_and_fastapi_live_end_to_end_with_real_postgres(self) -> None:
-        # 使用收集器連續寫入 8 小時官方 AQX_P_432 至真實 Postgres 16
+        # 使用收集器連續寫入 8 小時官方 AQX_P_432 至真實 Postgres 16，並驗證 Ingest → SLI → Six-Station Readiness 門檻
+        last_collect_report: dict[str, Any] = {}
         for h_off in range(8):
             obs_utc = datetime(2026, 12, 1, 7 + h_off, 0, tzinfo=UTC)
             taipei_str = (obs_utc + timedelta(hours=8)).strftime("%Y/%m/%d %H:%M:%S")
@@ -399,6 +401,20 @@ class TestW6c2bPostgresRealIntegration(unittest.TestCase):
             }
             c_res = collect_aqx_p432_payload_once(payload, self.store, retrieved_at_utc=obs_utc + timedelta(minutes=10))
             self.assertEqual(c_res["upsert"]["inserted"], 6)
+            last_collect_report = c_res
+            if h_off == 0:
+                # 初期第 1 小時：6/6 寫入成功且新鮮，但有效筆數 < 6 -> 必須誠實標記 blocked_warmup（不可冒充 ML 就緒）
+                r_warm = evaluate_collector_readiness(c_res)
+                self.assertEqual(r_warm["ingestion_status"], "passed")
+                self.assertEqual(r_warm["ml_readiness_status"], "blocked_warmup")
+                self.assertFalse(r_warm["ml_history_ready"])
+
+        # 累計達 8 小時（>= 6 筆且牆鐘延遲 <= 2h）：6/6 全部達標
+        r_ready = evaluate_collector_readiness(last_collect_report)
+        self.assertEqual(r_ready["ingestion_status"], "passed")
+        self.assertEqual(r_ready["ml_readiness_status"], "passed")
+        self.assertTrue(r_ready["ml_history_ready"])
+        self.assertEqual(r_ready["ready_station_count"], 6)
 
         # 透過 FastAPI /api/v1/history（live + real Postgres store）讀回純 AQX_P_432 來源
         now_dt = datetime(2026, 12, 1, 14, 25, 0, tzinfo=UTC)

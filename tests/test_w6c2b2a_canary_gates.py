@@ -79,8 +79,14 @@ def _fake_verify_ok_6_stations(*, is_synthetic: bool = False) -> dict[str, Any]:
     }
 
 
-def _fake_windows_baseline_json(*, system: str = "Windows", offset_pm25: float = 0.0) -> dict[str, Any]:
+def _fake_windows_baseline_json(
+    *,
+    system: str = "Windows",
+    offset_pm25: float = 0.0,
+    parent_sha: str = "c" * 64,
+) -> dict[str, Any]:
     preds = []
+    sel_files: dict[str, str] = {}
     for sid in ("28", "29", "30", "31", "32", "88"):
         for h in (1, 3, 6):
             preds.append(
@@ -91,12 +97,15 @@ def _fake_windows_baseline_json(*, system: str = "Windows", offset_pm25: float =
                     "pm25_ug_m3": round(25.0 + offset_pm25, 4),
                 }
             )
+            sel_files[f"station_{sid}_h{h}_xgboost.joblib"] = "f" * 64
     return {
         "schema_version": "w6c2.model_parity.v1",
         "runtime": {"system": system, "machine": "AMD64", "python": "3.14.3"},
         "input_fixture_sha256": "e" * 64,
         "model_version": "w3-v1-f25afb32-ffca6a0b",
+        "parent_bundle_manifest_sha256": parent_sha,
         "selected_manifest_sha256": "a" * 64,
+        "selected_file_sha256s": sel_files,
         "feature_schema_version": "w3.features.v1",
         "predictions": preds,
     }

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata
 import json
 import platform
@@ -27,6 +28,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -59,6 +61,57 @@ SENSITIVE_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("secret_assignment", re.compile(r"(?:MOENV_API_KEY|AIRGUARD_LLM_API_KEY|AIRGUARD_DATABASE_URL)\s*=\s*\S+")),
 )
 SAFE_EXCEPTION_CLASS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+ALLOWED_DIAGNOSTIC_EXACT: frozenset[str] = frozenset(
+    {
+        "baseline_json_not_object",
+        "baseline_json_unreadable_or_corrupt",
+        "baseline_missing_python_version",
+        "baseline_missing_or_invalid_input_fixture_sha256",
+        "baseline_missing_or_invalid_parent_bundle_manifest_sha256",
+        "baseline_parent_bundle_manifest_sha256_mismatch",
+        "baseline_selected_manifest_sha256_mismatch",
+        "baseline_missing_or_invalid_selected_file_sha256s",
+        "baseline_incomplete_selected_file_sha256s",
+        "baseline_missing_predictions",
+        "baseline_not_windows_origin",
+        "baseline_model_version_mismatch",
+        "baseline_feature_schema_mismatch",
+        "baseline_incomplete_taichung6_pairs",
+        "expected_source_manifest_sha256_missing_or_invalid",
+        "expected_selected_manifest_sha256_missing_or_invalid",
+        "selected_manifest_sha256_mismatch",
+        "parent_bundle_manifest_sha256_mismatch",
+        "manifest_sha256_mismatch",
+        "model_version_mismatch",
+        "selected_file_hashes_mismatch",
+        "input_fixture_sha256_mismatch",
+        "feature_schema_mismatch",
+        "incomplete_taichung6_coverage",
+        "tolerance_exceeded",
+        "duplicate_prediction_pair",
+        "prediction_pair_count_mismatch",
+        "station_inference_failed",
+        "model_name_mismatch",
+        "linux_cuda_check_missing",
+        "linux_py312_runtime_required",
+        "model_artifact_missing",
+        "synthetic_bundle_disallowed_without_flag",
+        "manifest_not_pinned_by_owner",
+        "export_and_baseline_failed",
+        "exported_selected_manifest_sha256_mismatch_owner_pin",
+        "redacted_path_diagnostic",
+        "redacted_unallowlisted_diagnostic",
+    }
+)
+ALLOWED_DIAGNOSTIC_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^model_runtime_exception:[A-Za-z_][A-Za-z0-9_]*$"),
+    re.compile(r"^model_load_failed:[A-Za-z_][A-Za-z0-9_]*$"),
+    re.compile(r"^linux_cuda_wheel_detected:\d+\.\d{2}_mib$"),
+    re.compile(r"^baseline_not_windows_origin:actual_system=[A-Za-z0-9_.-]+$"),
+    re.compile(r"^baseline_incomplete_taichung6_pairs:count=\d+$"),
+    re.compile(r"^incomplete_taichung6_coverage:pairs=\d+$"),
+)
 
 
 def _safe_exception_code(exc: BaseException) -> str:
@@ -67,6 +120,61 @@ def _safe_exception_code(exc: BaseException) -> str:
     if not SAFE_EXCEPTION_CLASS_RE.fullmatch(cls_name):
         cls_name = "Exception"
     return f"model_runtime_exception:{cls_name}"
+
+
+def _sanitize_diagnostic_code(raw: Any) -> str:
+    """嚴格以允許值清單正規化所有診斷代碼，絕不透出任意例外字串、路徑、金鑰或預測向量。"""
+    text = str(raw or "").strip()
+    if not text:
+        return "redacted_unallowlisted_diagnostic"
+    if assert_no_sensitive_paths_or_secrets(text):
+        return "redacted_path_diagnostic"
+    if text in ALLOWED_DIAGNOSTIC_EXACT:
+        return text
+    for pat in ALLOWED_DIAGNOSTIC_PATTERNS:
+        if pat.fullmatch(text):
+            return text
+    low = text.lower()
+    if "超出容差" in text or "tolerance_exceeded" in low:
+        return "tolerance_exceeded"
+    if "parent_bundle_manifest_sha256" in low:
+        return "parent_bundle_manifest_sha256_mismatch"
+    if "selected_file" in low or "精選模型檔案" in text:
+        return "selected_file_hashes_mismatch"
+    if "input_fixture_sha256" in low or "輸入特徵雜湊" in text:
+        return "input_fixture_sha256_mismatch"
+    if "model_version" in low:
+        return "model_version_mismatch"
+    if "sha256" in low and ("不符" in text or "mismatch" in low):
+        return "manifest_sha256_mismatch"
+    if "42 維" in text or "feature_schema" in low:
+        return "feature_schema_mismatch"
+    if "臺中六站" in text or "18 組" in text or "incomplete_taichung6" in low:
+        return "incomplete_taichung6_coverage"
+    if "重複" in text:
+        return "duplicate_prediction_pair"
+    if "比對筆數不符" in text:
+        return "prediction_pair_count_mismatch"
+    if "model_name" in low:
+        return "model_name_mismatch"
+    if "推論失敗" in text or "推論狀態非 ok" in text:
+        return "station_inference_failed"
+    if "非 linux python 3.12" in low or "linux_py312_runtime_required" in low:
+        return "linux_py312_runtime_required"
+    if "合成封包" in text:
+        return "synthetic_bundle_disallowed_without_flag"
+    return "redacted_unallowlisted_diagnostic"
+
+
+def _dedupe_codes(codes: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for c in codes:
+        sc = _sanitize_diagnostic_code(c)
+        if sc not in seen:
+            seen.add(sc)
+            out.append(sc)
+    return out
 
 
 def _decode_command_output(raw: bytes) -> str:
@@ -217,9 +325,10 @@ def validate_windows_baseline_provenance(
     *,
     expected_selected_manifest_sha256: str,
     expected_model_version: str,
+    expected_source_manifest_sha256: str | None = None,
     allow_synthetic_fixture: bool = False,
 ) -> tuple[bool, list[str], dict[str, Any]]:
-    """嚴格驗證外部傳入之 Baseline JSON 確實源自 Windows 原始環境且與外部鎖定值一致（杜絕 Linux 自我比對）。"""
+    """嚴格驗證外部傳入之 Baseline JSON 確實源自 Windows 原始環境，並交叉核對 parent/selected SHA 與 18 組檔案雜湊。"""
     errors: list[str] = []
     if not isinstance(baseline, Mapping):
         return False, ["baseline_json_not_object"], {}
@@ -227,7 +336,8 @@ def validate_windows_baseline_provenance(
     rt = baseline.get("runtime") if isinstance(baseline.get("runtime"), Mapping) else {}
     base_sys = str(rt.get("system") or "").strip()
     if base_sys != "Windows":
-        errors.append(f"baseline_not_windows_origin:actual_system={base_sys or 'missing'}")
+        safe_sys = re.sub(r"[^A-Za-z0-9_.-]+", "", base_sys) or "missing"
+        errors.append(f"baseline_not_windows_origin:actual_system={safe_sys[:24]}")
 
     base_py = str(rt.get("python") or "").strip()
     if not base_py:
@@ -239,15 +349,42 @@ def validate_windows_baseline_provenance(
 
     base_mv = str(baseline.get("model_version") or "").strip()
     if base_mv != expected_model_version:
-        errors.append(f"baseline_model_version_mismatch:expected={expected_model_version},actual={base_mv}")
+        errors.append("baseline_model_version_mismatch")
+
+    # 交叉核對 Windows Baseline 記錄之 parent_bundle_manifest_sha256 與負責人核准之 expected_source_manifest_sha256
+    base_parent_sha = str(baseline.get("parent_bundle_manifest_sha256") or "").strip().lower()
+    if not SHA256_HEX_RE.fullmatch(base_parent_sha):
+        errors.append("baseline_missing_or_invalid_parent_bundle_manifest_sha256")
+    elif expected_source_manifest_sha256 and base_parent_sha != expected_source_manifest_sha256.strip().lower():
+        errors.append("baseline_parent_bundle_manifest_sha256_mismatch")
 
     base_sel_sha = str(baseline.get("selected_manifest_sha256") or "").strip().lower()
     if base_sel_sha != expected_selected_manifest_sha256.strip().lower():
         errors.append("baseline_selected_manifest_sha256_mismatch")
 
+    # 核對 selected_file_sha256s 結構（必為非空 dict、檔名無路徑穿越、值為 64-hex SHA256；非合成必精確 18 檔）
+    sel_files = baseline.get("selected_file_sha256s")
+    valid_sel_file_count = 0
+    if not isinstance(sel_files, Mapping) or not sel_files:
+        errors.append("baseline_missing_or_invalid_selected_file_sha256s")
+    else:
+        bad_entry = False
+        for fn, fsha in sel_files.items():
+            fn_s = str(fn or "").strip()
+            fsha_s = str(fsha or "").strip().lower()
+            if not SAFE_FILENAME_RE.fullmatch(fn_s) or ".." in fn_s or not SHA256_HEX_RE.fullmatch(fsha_s):
+                bad_entry = True
+                break
+        if bad_entry:
+            errors.append("baseline_missing_or_invalid_selected_file_sha256s")
+        else:
+            valid_sel_file_count = len(sel_files)
+            if not allow_synthetic_fixture and valid_sel_file_count != 18:
+                errors.append("baseline_incomplete_selected_file_sha256s")
+
     feat_ver = str(baseline.get("feature_schema_version") or "").strip()
     if feat_ver != "w3.features.v1":
-        errors.append(f"baseline_feature_schema_mismatch:{feat_ver or 'missing'}")
+        errors.append("baseline_feature_schema_mismatch")
 
     preds = baseline.get("predictions")
     if not isinstance(preds, list) or not preds:
@@ -262,13 +399,18 @@ def validate_windows_baseline_provenance(
         if seen_pairs != expected_pairs or len(preds) != 18:
             errors.append(f"baseline_incomplete_taichung6_pairs:count={len(preds)}")
 
+    safe_py = re.sub(r"[^0-9A-Za-z._-]+", "", base_py)[:24] if base_py else None
     meta = {
-        "baseline_system": base_sys or None,
-        "baseline_python": base_py or None,
+        "provenance_mode": "simulated_synthetic_fixture" if allow_synthetic_fixture else "real_windows_baseline",
+        "baseline_system": re.sub(r"[^A-Za-z0-9_.-]+", "", base_sys)[:24] if base_sys else None,
+        "baseline_python": safe_py,
+        "parent_bundle_manifest_sha256": base_parent_sha if SHA256_HEX_RE.fullmatch(base_parent_sha) else None,
+        "selected_manifest_sha256": base_sel_sha if SHA256_HEX_RE.fullmatch(base_sel_sha) else None,
         "input_fixture_sha256": fix_sha if SHA256_HEX_RE.fullmatch(fix_sha) else None,
+        "selected_file_count": valid_sel_file_count,
         "prediction_count": len(preds) if isinstance(preds, list) else 0,
     }
-    return len(errors) == 0, errors, meta
+    return len(errors) == 0, _dedupe_codes(errors), meta
 
 
 def sanitize_parity_report(
@@ -295,10 +437,11 @@ def sanitize_parity_report(
     # 2) 強制檢核模型版本外部鎖定
     actual_mv = str(raw_verify_report.get("model_version") or "").strip()
     if expected_model_version and actual_mv != expected_model_version:
-        diagnostics.append(f"model_version_mismatch:expected={expected_model_version},actual={actual_mv}")
+        diagnostics.append("model_version_mismatch")
 
     # 3) 強制檢核 source 與 selected 雙重 SHA256 外部鎖定（非合成必為合法 64-hex 且吻合）
     actual_sel_sha = str(raw_verify_report.get("selected_manifest_sha256") or "").strip().lower()
+    actual_parent_sha = str(raw_verify_report.get("parent_bundle_manifest_sha256") or "").strip().lower()
     if not is_synth:
         if not source_manifest_sha256 or not SHA256_HEX_RE.fullmatch(source_manifest_sha256.strip().lower()):
             diagnostics.append("expected_source_manifest_sha256_missing_or_invalid")
@@ -306,11 +449,16 @@ def sanitize_parity_report(
             diagnostics.append("expected_selected_manifest_sha256_missing_or_invalid")
     if expected_selected_manifest_sha256 and actual_sel_sha != expected_selected_manifest_sha256.strip().lower():
         diagnostics.append("selected_manifest_sha256_mismatch")
+    if source_manifest_sha256 and actual_parent_sha and actual_parent_sha != source_manifest_sha256.strip().lower():
+        diagnostics.append("parent_bundle_manifest_sha256_mismatch")
 
-    # 4) 強制檢核 Windows 來源基準（防止 Linux 自我比對）
+    # 4) 強制檢核 Windows 來源基準與 parent SHA 一致性（防止 Linux 自我比對與來源置換）
     if baseline_provenance is not None:
         if str(baseline_provenance.get("baseline_system") or "") != "Windows":
             diagnostics.append("baseline_not_windows_origin")
+        prov_parent = str(baseline_provenance.get("parent_bundle_manifest_sha256") or "").strip().lower()
+        if source_manifest_sha256 and prov_parent and prov_parent != source_manifest_sha256.strip().lower():
+            diagnostics.append("baseline_parent_bundle_manifest_sha256_mismatch")
 
     # 5) 僅保留安全誤差指標，刻意剔除未脫敏之 baseline_pm25_ug_m3 / actual_pm25_ug_m3 原始預測值
     raw_pairs = raw_verify_report.get("comparisons") or []
@@ -340,22 +488,28 @@ def sanitize_parity_report(
 
     if not is_synth:
         if seen_stations != set(OFFICIAL_TAICHUNG_STATIONS) or len(per_pair_summary) != 18:
-            diagnostics.append(f"incomplete_taichung6_coverage:stations={sorted(seen_stations)},pairs={len(per_pair_summary)}")
+            diagnostics.append(f"incomplete_taichung6_coverage:pairs={len(per_pair_summary)}")
 
-    # 6) 嚴格清理底層 diagnostics，移除任何可能含絕對路徑或敏感字元之錯誤訊息
+    # 6) 嚴格以允許值清單清理全部底層 diagnostics，絕不透出任意例外文字、路徑、密鑰或預測向量
     for d in raw_verify_report.get("diagnostics") or []:
-        clean_d = str(d)
-        if assert_no_sensitive_paths_or_secrets(clean_d):
-            diagnostics.append("redacted_path_diagnostic")
-        else:
-            diagnostics.append(clean_d)
+        diagnostics.append(_sanitize_diagnostic_code(d))
+    diagnostics = _dedupe_codes(diagnostics)
 
     if raw_status == "blocked" and not diagnostics:
         final_status = "blocked"
     elif raw_status == "passed" and not diagnostics and (is_synth or bool(raw_verify_report.get("linux_py312_verified"))):
         final_status = "passed"
     elif raw_status == "blocked" and not any(
-        d.startswith(("linux_cuda_", "model_version_mismatch", "selected_manifest_sha256_mismatch", "baseline_not_windows_origin"))
+        d.startswith(
+            (
+                "linux_cuda_",
+                "model_version_mismatch",
+                "selected_manifest_sha256_mismatch",
+                "parent_bundle_manifest_sha256_mismatch",
+                "baseline_parent_bundle_manifest_sha256_mismatch",
+                "baseline_not_windows_origin",
+            )
+        )
         for d in diagnostics
     ):
         final_status = "blocked"
@@ -379,8 +533,11 @@ def sanitize_parity_report(
         "schema_version": WRAPPER_SCHEMA_VERSION,
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "status": final_status,
+        "provenance_mode": "simulated_synthetic_fixture" if is_synth else "real_windows_baseline",
         "real_w3_linux_py312_abi_parity": real_gate,
+        "real_w3_gate_status": "blocked" if is_synth else real_gate,
         "is_synthetic_bundle": is_synth,
+        "actual_real_w3_model_bytes_present": not is_synth,
         "linux_py312_verified": bool(raw_verify_report.get("linux_py312_verified")) and (not is_synth) and final_status == "passed",
         "cross_platform_windows_to_linux_verified": (
             final_status == "passed"
@@ -392,6 +549,7 @@ def sanitize_parity_report(
         "baseline_provenance": dict(baseline_provenance) if baseline_provenance is not None else None,
         "model_version": actual_mv or None,
         "source_manifest_sha256": source_manifest_sha256.strip().lower() if source_manifest_sha256 else None,
+        "parent_bundle_manifest_sha256": actual_parent_sha or (source_manifest_sha256.strip().lower() if source_manifest_sha256 else None),
         "selected_manifest_sha256": actual_sel_sha or None,
         "split_manifest_sha256": raw_verify_report.get("split_manifest_sha256"),
         "feature_schema_version": raw_verify_report.get("feature_schema_version"),
@@ -439,8 +597,11 @@ def build_blocked_report(
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "status": "blocked",
         "gate_reason": reason,
+        "provenance_mode": "real_windows_baseline",
         "real_w3_linux_py312_abi_parity": "blocked",
+        "real_w3_gate_status": "blocked",
         "is_synthetic_bundle": False,
+        "actual_real_w3_model_bytes_present": False,
         "linux_py312_verified": False,
         "cross_platform_windows_to_linux_verified": False,
         "linux_runtime_probe": dict(linux_probe),
@@ -448,8 +609,8 @@ def build_blocked_report(
         "source_manifest_sha256": source_manifest_sha256,
         "selected_manifest_sha256": expected_selected_manifest_sha256,
         "owner_manual_unblock_options": [
-            "方案 A（本機 Docker Desktop）：由負責人啟動 Docker Desktop（Linux containers），執行 `scripts/w6c2b2a_real_w3_local_parity.ps1`（自動先於 Windows 匯出基線再以唯讀掛載於 Linux Python 3.12 比對）。",
-            "方案 B（本機 WSL2 手動兩步驟）：先於 Windows 執行 `scripts/w6c2b2a_real_w3_local_parity.ps1` 匯出 Windows 基線，再於 WSL2 Ubuntu 執行 `bash scripts/w6c2b2a_real_w3_local_parity.sh` 完成比對。",
+            "目前負責人決策不在本機 Windows 安裝 WSL2／Docker／Podman：請先於 GitHub Actions Ubuntu Python 3.12 執行公開合成 CI 驗證（`--mode ci-synthetic-parity --require-linux-py312`），真實 W3 18 檔 Linux ABI Gate 誠實維持 `blocked`。",
+            "未來若負責人獨立書面授權私有模型交付（Private Artifact Store／Private Runner 或隔離雲端 Canary），可於受控 Linux Python 3.12 環境比對本機 Windows 產出之基線 JSON，並核對雙重外部 SHA256 與 0.00 MiB CUDA。",
             "注意：絕不可於 Linux 自行產出基線後自我比對；本工具絕不自動安裝 OS 元件、絕不提權、絕不上傳任何 `.joblib` 模型檔。",
         ],
         "sanitization_verified": True,
@@ -548,10 +709,9 @@ def run_export_windows_baseline_mode(
             "mode": "export-windows-baseline",
             "status": "failed",
             "real_w3_linux_py312_abi_parity": "blocked",
-            "diagnostics": [
-                "redacted_path_diagnostic" if assert_no_sensitive_paths_or_secrets(str(d)) else str(d)
-                for d in (base_report.get("diagnostics") or ["export_and_baseline_failed"])
-            ],
+            "diagnostics": _dedupe_codes(
+                [str(d) for d in (base_report.get("diagnostics") or ["export_and_baseline_failed"])]
+            ),
             "sanitization_verified": True,
         }
 
@@ -644,11 +804,12 @@ def run_verify_linux_mode(
             "sanitization_verified": True,
         }
 
-    # 3) 嚴格檢核基線來源必須為 Windows、具合法 input_fixture_sha256、模型版號、selected SHA 與 18 組預測
+    # 3) 嚴格檢核基線來源必須為 Windows、具合法 input_fixture_sha256、parent_bundle_manifest_sha256、selected_file_sha256s、模型版號、selected SHA 與 18 組預測
     ok_base, base_errs, base_prov = validate_windows_baseline_provenance(
         baseline_data,
         expected_selected_manifest_sha256=expected_selected_manifest_sha256,
         expected_model_version=expected_model_version,
+        expected_source_manifest_sha256=expected_source_manifest_sha256,
         allow_synthetic_fixture=allow_synthetic_fixture,
     )
     if not ok_base:
@@ -656,11 +817,16 @@ def run_verify_linux_mode(
             "schema_version": WRAPPER_SCHEMA_VERSION,
             "generated_at_utc": datetime.now(UTC).isoformat(),
             "status": "failed",
+            "provenance_mode": "simulated_synthetic_fixture" if allow_synthetic_fixture else "real_windows_baseline",
             "real_w3_linux_py312_abi_parity": "failed" if not allow_synthetic_fixture else "not_applicable_synthetic_fixture",
+            "real_w3_gate_status": "blocked" if allow_synthetic_fixture else "failed",
+            "is_synthetic_bundle": bool(allow_synthetic_fixture),
+            "actual_real_w3_model_bytes_present": not bool(allow_synthetic_fixture),
             "linux_py312_verified": False,
             "cross_platform_windows_to_linux_verified": False,
             "baseline_provenance": base_prov,
-            "diagnostics": base_errs,
+            "diagnostics": _dedupe_codes(base_errs),
+            "raw_predictions_omitted_for_sanitization": True,
             "sanitization_verified": True,
         }
 
@@ -729,6 +895,324 @@ def run_verify_linux_mode(
     return code, sanitized
 
 
+def run_ci_synthetic_parity_mode(
+    *,
+    require_linux_py312: bool = False,
+    fixture_path: Path | None = None,
+    probe_fn: Callable[[], dict[str, Any]] | None = None,
+    nvidia_mib_fn: Callable[[], float] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """W6c2b2b-Prep（免安裝本機 WSL2/Docker）：於 GitHub Actions Ubuntu Py3.12 以公開合成 Fixture 執行無 Mock 真實 `run_verify_parity` 驗證。
+
+    誠實邊界：
+    - 僅使用倉庫公開 `data/fixtures/aqx_p_13_ml_synthetic.json` 於臨時目錄現訓現驗，零真實 `.joblib`、零本機原始資料、零密鑰。
+    - 輸出強制標記 `is_synthetic_bundle=True`、`actual_real_w3_model_bytes_present=False`、
+      `provenance_mode="simulated_synthetic_fixture"`、`real_w3_linux_py312_abi_parity="not_applicable_synthetic_fixture"`、
+      `real_w3_gate_status="blocked"`，絕不可冒充真實 W3 18 檔 Linux ABI 已通過。
+    """
+    from airguard.baselines import load_hourly_pm25_source
+    from airguard.ml import evaluate_station_ml, save_model_bundle
+
+    linux_probe = (probe_fn or probe_local_linux_runtime)()
+    if require_linux_py312 and "native_linux_py312" not in (linux_probe.get("available_backends") or []):
+        return 2, {
+            "schema_version": WRAPPER_SCHEMA_VERSION,
+            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "mode": "ci-synthetic-parity",
+            "status": "blocked",
+            "gate_reason": "linux_py312_runtime_unavailable",
+            "provenance_mode": "simulated_synthetic_fixture",
+            "is_synthetic_bundle": True,
+            "actual_real_w3_model_bytes_present": False,
+            "real_w3_linux_py312_abi_parity": "not_applicable_synthetic_fixture",
+            "real_w3_gate_status": "blocked",
+            "linux_py312_verified": False,
+            "cross_platform_windows_to_linux_verified": False,
+            "ci_synthetic_parity_passed": False,
+            "linux_runtime_probe": linux_probe,
+            "raw_predictions_omitted_for_sanitization": True,
+            "sanitization_verified": True,
+        }
+
+    measured_cuda_mib = (nvidia_mib_fn or measure_nvidia_cuda_mib)()
+    synth_fixture = fixture_path or (REPO_ROOT / "data" / "fixtures" / "aqx_p_13_ml_synthetic.json")
+    records, prov, dup_log = load_hourly_pm25_source(
+        synth_fixture, on_duplicate="dedup_identical", source_kind="synthetic"
+    )
+    eval_res, fitted = evaluate_station_ml(
+        records,
+        rolling_folds=2,
+        duplicate_log=dup_log,
+        random_seed=42,
+        n_jobs=1,
+        fast_grid=True,
+        fit_final_models=True,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        src_dir = tmp_p / "synth_src_bundle"
+        sel_dir = tmp_p / "synth_sel_bundle"
+        save_model_bundle(
+            src_dir,
+            evaluation=eval_res,
+            fitted_models=fitted,
+            provenances=[prov],
+            split_manifest_sha256="synthetic-w6c2b2b-ci-split",
+            qc_options={"on_duplicate": "dedup_identical", "max_valid_pm25_ug_m3": 1000.0},
+        )
+        src_sha = hashlib.sha256((src_dir / "bundle_manifest.json").read_bytes()).hexdigest()
+        src_manifest = json.loads((src_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+        mv = str(src_manifest["model_version"])
+
+        base_report = run_export_and_baseline(
+            source_bundle_dir=src_dir,
+            output_selected_dir=sel_dir,
+            expected_source_manifest_sha256=src_sha,
+            expected_model_version=mv,
+            allow_synthetic=True,
+        )
+        if base_report.get("status") != "passed":
+            return 1, {
+                "schema_version": WRAPPER_SCHEMA_VERSION,
+                "generated_at_utc": datetime.now(UTC).isoformat(),
+                "mode": "ci-synthetic-parity",
+                "status": "failed",
+                "provenance_mode": "simulated_synthetic_fixture",
+                "is_synthetic_bundle": True,
+                "actual_real_w3_model_bytes_present": False,
+                "real_w3_linux_py312_abi_parity": "not_applicable_synthetic_fixture",
+                "real_w3_gate_status": "blocked",
+                "linux_py312_verified": False,
+                "cross_platform_windows_to_linux_verified": False,
+                "ci_synthetic_parity_passed": False,
+                "diagnostics": ["export_and_baseline_failed"],
+                "raw_predictions_omitted_for_sanitization": True,
+                "sanitization_verified": True,
+            }
+
+        sel_sha = str(base_report["selected_manifest_sha256"])
+        sim_win_base = json.loads(json.dumps(base_report))
+        sim_win_base.setdefault("runtime", {})["system"] = "Windows"
+        sim_win_base_path = tmp_p / "simulated_windows_synthetic_baseline.json"
+        sim_win_base_path.write_text(json.dumps(sim_win_base, ensure_ascii=False), encoding="utf-8")
+
+        # 1) Happy path（無 Mock，直接執行真實 run_verify_parity）
+        c_ok, r_ok = run_verify_linux_mode(
+            selected_bundle_dir=sel_dir,
+            baseline_json=sim_win_base_path,
+            expected_source_manifest_sha256=src_sha,
+            expected_selected_manifest_sha256=sel_sha,
+            expected_model_version=mv,
+            allow_synthetic_fixture=True,
+            require_linux_py312=require_linux_py312,
+            probe_fn=lambda: linux_probe,
+            nvidia_mib_fn=lambda: measured_cuda_mib,
+            verify_fn=None,
+        )
+        happy_ok = (
+            c_ok == 0
+            and r_ok.get("status") == "passed"
+            and r_ok.get("is_synthetic_bundle") is True
+            and r_ok.get("actual_real_w3_model_bytes_present") is False
+            and r_ok.get("real_w3_linux_py312_abi_parity") == "not_applicable_synthetic_fixture"
+            and float(r_ok.get("max_abs_diff_ug_m3", 1.0)) <= DEFAULT_ABS_TOL_UG_M3
+        )
+
+        # 2) Negative 1：竄改基準預測值 +0.5 μg/m³（無 Mock 真實 run_verify_parity 必須攔截）
+        tampered_val = json.loads(json.dumps(sim_win_base))
+        tampered_val["predictions"][0]["pm25_ug_m3"] = float(tampered_val["predictions"][0]["pm25_ug_m3"]) + 0.5
+        tampered_val_p = tmp_p / "neg_tampered_val.json"
+        tampered_val_p.write_text(json.dumps(tampered_val, ensure_ascii=False), encoding="utf-8")
+        c_n1, r_n1 = run_verify_linux_mode(
+            selected_bundle_dir=sel_dir,
+            baseline_json=tampered_val_p,
+            expected_source_manifest_sha256=src_sha,
+            expected_selected_manifest_sha256=sel_sha,
+            expected_model_version=mv,
+            allow_synthetic_fixture=True,
+            require_linux_py312=require_linux_py312,
+            probe_fn=lambda: linux_probe,
+            nvidia_mib_fn=lambda: measured_cuda_mib,
+            verify_fn=None,
+        )
+
+        # 3) Negative 2：竄改 parent_bundle_manifest_sha256（來源 Manifest 不符必須攔截）
+        tampered_parent = json.loads(json.dumps(sim_win_base))
+        tampered_parent["parent_bundle_manifest_sha256"] = ("0" if src_sha[0] != "0" else "1") + src_sha[1:]
+        tampered_parent_p = tmp_p / "neg_tampered_parent.json"
+        tampered_parent_p.write_text(json.dumps(tampered_parent, ensure_ascii=False), encoding="utf-8")
+        c_n2, r_n2 = run_verify_linux_mode(
+            selected_bundle_dir=sel_dir,
+            baseline_json=tampered_parent_p,
+            expected_source_manifest_sha256=src_sha,
+            expected_selected_manifest_sha256=sel_sha,
+            expected_model_version=mv,
+            allow_synthetic_fixture=True,
+            require_linux_py312=require_linux_py312,
+            probe_fn=lambda: linux_probe,
+            nvidia_mib_fn=lambda: measured_cuda_mib,
+            verify_fn=None,
+        )
+
+        # 4) Negative 3：竄改預期 selected_manifest_sha256
+        wrong_sel_sha = ("f" if sel_sha[0] != "f" else "e") + sel_sha[1:]
+        c_n3, r_n3 = run_verify_linux_mode(
+            selected_bundle_dir=sel_dir,
+            baseline_json=sim_win_base_path,
+            expected_source_manifest_sha256=src_sha,
+            expected_selected_manifest_sha256=wrong_sel_sha,
+            expected_model_version=mv,
+            allow_synthetic_fixture=True,
+            require_linux_py312=require_linux_py312,
+            probe_fn=lambda: linux_probe,
+            nvidia_mib_fn=lambda: measured_cuda_mib,
+            verify_fn=None,
+        )
+
+        # 5) Negative 4：模擬錯誤 GPU CUDA 輪子（310.5 MiB -> 必須 fail-closed）
+        c_n4, r_n4 = run_verify_linux_mode(
+            selected_bundle_dir=sel_dir,
+            baseline_json=sim_win_base_path,
+            expected_source_manifest_sha256=src_sha,
+            expected_selected_manifest_sha256=sel_sha,
+            expected_model_version=mv,
+            allow_synthetic_fixture=True,
+            require_linux_py312=require_linux_py312,
+            probe_fn=lambda: linux_probe,
+            nvidia_mib_fn=lambda: 310.5,
+            verify_fn=None,
+        )
+
+        # 6) Negative 5：單站合成封包套用非合成正式 6 站政策（allow_synthetic_fixture=False）必須拒絕
+        c_n5, r_n5 = run_verify_linux_mode(
+            selected_bundle_dir=sel_dir,
+            baseline_json=sim_win_base_path,
+            expected_source_manifest_sha256=src_sha,
+            expected_selected_manifest_sha256=sel_sha,
+            expected_model_version=mv,
+            allow_synthetic_fixture=False,
+            require_linux_py312=require_linux_py312,
+            probe_fn=lambda: linux_probe,
+            nvidia_mib_fn=lambda: measured_cuda_mib,
+            verify_fn=None,
+        )
+
+        # 7) Negative 6：反序列化／ABI 例外安全脫敏（不可透出路徑與原始訊息）
+        def _sim_runtime_exc(
+            *,
+            selected_bundle_dir: Path,
+            baseline_report: Mapping[str, Any],
+            expected_manifest_sha256: str | None = None,
+            require_linux_py312: bool = False,
+            allow_synthetic: bool = False,
+        ) -> dict[str, Any]:
+            _ = (selected_bundle_dir, baseline_report, expected_manifest_sha256, require_linux_py312, allow_synthetic)
+            raise ModuleNotFoundError("Simulated ABI error at /work/private/secret_model.joblib")
+
+        c_n6, r_n6 = run_verify_linux_mode(
+            selected_bundle_dir=sel_dir,
+            baseline_json=sim_win_base_path,
+            expected_source_manifest_sha256=src_sha,
+            expected_selected_manifest_sha256=sel_sha,
+            expected_model_version=mv,
+            allow_synthetic_fixture=True,
+            require_linux_py312=require_linux_py312,
+            probe_fn=lambda: linux_probe,
+            nvidia_mib_fn=lambda: measured_cuda_mib,
+            verify_fn=_sim_runtime_exc,
+        )
+        n6_dumped = json.dumps(r_n6, ensure_ascii=False)
+        n6_clean = (
+            c_n6 == 1
+            and r_n6.get("status") == "failed"
+            and r_n6.get("reason") == "model_runtime_exception:ModuleNotFoundError"
+            and "secret_model" not in n6_dumped
+            and not assert_no_sensitive_paths_or_secrets(n6_dumped)
+        )
+
+        negative_checks = {
+            "tampered_baseline_value": {
+                "passed": c_n1 == 1 and r_n1.get("status") == "failed" and "tolerance_exceeded" in (r_n1.get("diagnostics") or []),
+                "exit_code": c_n1,
+                "status": r_n1.get("status"),
+                "diagnostics": _dedupe_codes(list(r_n1.get("diagnostics") or [])),
+            },
+            "tampered_parent_source_sha": {
+                "passed": c_n2 == 1
+                and r_n2.get("status") == "failed"
+                and "baseline_parent_bundle_manifest_sha256_mismatch" in (r_n2.get("diagnostics") or []),
+                "exit_code": c_n2,
+                "status": r_n2.get("status"),
+                "diagnostics": _dedupe_codes(list(r_n2.get("diagnostics") or [])),
+            },
+            "tampered_selected_manifest_sha": {
+                "passed": c_n3 == 1
+                and r_n3.get("status") == "failed"
+                and "baseline_selected_manifest_sha256_mismatch" in (r_n3.get("diagnostics") or []),
+                "exit_code": c_n3,
+                "status": r_n3.get("status"),
+                "diagnostics": _dedupe_codes(list(r_n3.get("diagnostics") or [])),
+            },
+            "wrong_gpu_cuda_wheel": {
+                "passed": c_n4 == 1
+                and r_n4.get("status") == "failed"
+                and any(str(d).startswith("linux_cuda_wheel_detected:") for d in (r_n4.get("diagnostics") or [])),
+                "exit_code": c_n4,
+                "status": r_n4.get("status"),
+                "diagnostics": _dedupe_codes(list(r_n4.get("diagnostics") or [])),
+            },
+            "missing_stations_non_synthetic_policy": {
+                "passed": c_n5 == 1
+                and r_n5.get("status") == "failed"
+                and r_n5.get("real_w3_linux_py312_abi_parity") != "passed",
+                "exit_code": c_n5,
+                "status": r_n5.get("status"),
+                "diagnostics": _dedupe_codes(list(r_n5.get("diagnostics") or [])),
+            },
+            "runtime_exception_sanitized": {
+                "passed": n6_clean,
+                "exit_code": c_n6,
+                "status": r_n6.get("status"),
+                "diagnostics": _dedupe_codes(list(r_n6.get("diagnostics") or [])),
+            },
+        }
+
+    all_neg_ok = all(item["passed"] for item in negative_checks.values())
+    all_passed = bool(happy_ok and all_neg_ok and measured_cuda_mib == 0.0)
+    summary: dict[str, Any] = {
+        "schema_version": WRAPPER_SCHEMA_VERSION,
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "mode": "ci-synthetic-parity",
+        "status": "passed" if all_passed else "failed",
+        "provenance_mode": "simulated_synthetic_fixture",
+        "is_synthetic_bundle": True,
+        "actual_real_w3_model_bytes_present": False,
+        "real_w3_linux_py312_abi_parity": "not_applicable_synthetic_fixture",
+        "real_w3_gate_status": "blocked",
+        "linux_py312_verified": False,
+        "cross_platform_windows_to_linux_verified": False,
+        "ci_synthetic_parity_passed": all_passed,
+        "linux_runtime_probe": linux_probe,
+        "linux_runtime_versions": r_ok.get("linux_runtime_versions"),
+        "happy_path": {
+            "passed": happy_ok,
+            "verified_pairs_count": r_ok.get("verified_pairs_count"),
+            "max_abs_diff_ug_m3": r_ok.get("max_abs_diff_ug_m3"),
+            "max_rel_diff": r_ok.get("max_rel_diff"),
+            "performance": r_ok.get("performance"),
+            "diagnostics": _dedupe_codes(list(r_ok.get("diagnostics") or [])),
+        },
+        "negative_checks": negative_checks,
+        "raw_predictions_omitted_for_sanitization": True,
+        "sanitization_verified": True,
+    }
+    leaks = assert_no_sensitive_paths_or_secrets(json.dumps(summary, ensure_ascii=False))
+    if leaks:
+        raise ValueError(f"sanitized_report_leak_detected:{','.join(leaks)}")
+    return (0 if all_passed else 1), summary
+
+
 def run_local_parity_workflow(
     *,
     mode: str = "probe-only",
@@ -740,13 +1224,21 @@ def run_local_parity_workflow(
     expected_model_version: str | None = None,
     probe_only: bool = False,
     allow_synthetic_fixture: bool = False,
+    require_linux_py312: bool = True,
     probe_fn: Callable[[], dict[str, Any]] | None = None,
     nvidia_mib_fn: Callable[[], float] | None = None,
     verify_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """統一工作流入口（支援 probe-only / export-windows-baseline / verify-linux）。"""
+    """統一工作流入口（支援 probe-only / export-windows-baseline / verify-linux / ci-synthetic-parity）。"""
     effective_mode = "probe-only" if probe_only else mode
     linux_probe = (probe_fn or probe_local_linux_runtime)()
+
+    if effective_mode == "ci-synthetic-parity":
+        return run_ci_synthetic_parity_mode(
+            require_linux_py312=require_linux_py312,
+            probe_fn=lambda: linux_probe,
+            nvidia_mib_fn=nvidia_mib_fn,
+        )
 
     if effective_mode == "probe-only":
         if not allow_synthetic_fixture:
@@ -777,6 +1269,7 @@ def run_local_parity_workflow(
             "mode": "probe-only",
             "status": "probe_ready",
             "real_w3_linux_py312_abi_parity": "not_run",
+            "actual_real_w3_model_bytes_present": False,
             "linux_runtime_probe": linux_probe,
             "sanitization_verified": True,
         }
@@ -800,7 +1293,7 @@ def run_local_parity_workflow(
             expected_selected_manifest_sha256=expected_selected_manifest_sha256,
             expected_model_version=expected_model_version,
             allow_synthetic_fixture=allow_synthetic_fixture,
-            require_linux_py312=True,
+            require_linux_py312=require_linux_py312,
             probe_fn=probe_fn,
             nvidia_mib_fn=nvidia_mib_fn,
             verify_fn=verify_fn,
@@ -811,11 +1304,11 @@ def run_local_parity_workflow(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="AirGuard W6c2b2a｜真實 W3 18 模型 Windows → Linux Python 3.12 Parity 統一驗證與脫敏包裝"
+        description="AirGuard W6c2b2a/W6c2b2b-Prep｜W3 模型 Windows → Linux Python 3.12 Parity 統一驗證與脫敏包裝"
     )
     parser.add_argument(
         "--mode",
-        choices=("probe-only", "export-windows-baseline", "verify-linux"),
+        choices=("probe-only", "export-windows-baseline", "verify-linux", "ci-synthetic-parity"),
         default="probe-only",
     )
     parser.add_argument("--probe-only", action="store_true", help="等同 --mode probe-only（唯讀本機偵測）")
@@ -826,9 +1319,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-selected-manifest-sha256", default=None)
     parser.add_argument("--expected-model-version", default=None)
     parser.add_argument("--allow-synthetic-fixture", action="store_true", help="僅供離線單元測試使用")
+    parser.add_argument("--require-linux-py312", action="store_true", help="要求原生 Linux Python 3.12（ci-synthetic-parity 用）")
     parser.add_argument("--json-out", default=None, help="選填：輸出已脫敏之安全摘要 JSON")
     args = parser.parse_args(argv)
 
+    req_linux = True if args.mode == "verify-linux" else bool(args.require_linux_py312)
     try:
         code, report = run_local_parity_workflow(
             mode=args.mode,
@@ -840,6 +1335,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_model_version=args.expected_model_version,
             probe_only=bool(args.probe_only),
             allow_synthetic_fixture=bool(args.allow_synthetic_fixture),
+            require_linux_py312=req_linux,
         )
     except Exception as exc:
         err_code = _safe_exception_code(exc)

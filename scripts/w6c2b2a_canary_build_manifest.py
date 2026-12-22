@@ -317,6 +317,11 @@ def build_canary_manifest(
         if bench.get("peak_rss_mib") is not None and float(bench["peak_rss_mib"]) > max_peak_rss_mib:
             diagnostics.append(f"peak_rss_exceeds_budget:{bench['peak_rss_mib']}MiB>{max_peak_rss_mib}MiB")
 
+    venv_deps = bundle_probe["venv_dependencies_measured"]
+    app_code = bundle_probe["app_code"]
+    proj = bundle_probe["vercel_500mb_capacity_projection"]
+    model_ref = bundle_probe["model_size_reference"]
+
     return {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "generated_at_utc": datetime.now(UTC).isoformat(),
@@ -329,18 +334,44 @@ def build_canary_manifest(
             "private_models_uploaded": False,
             "requires_owner_written_approval_for_canary_deploy": True,
         },
+        "three_tier_size_summary": {
+            "tier_1_linux_venv_plus_app_measured": {
+                "status": "measured",
+                "is_measured": True,
+                "is_vercel_deployed_measurement": False,
+                "venv_plus_app_mib": proj.get("measured_venv_plus_app_mib"),
+                "nvidia_cuda_mib": venv_deps.get("nvidia_cuda_mib"),
+            },
+            "tier_2_real_18_models_estimated": {
+                "status": "estimated",
+                "is_estimated": True,
+                "is_vercel_deployed_measurement": False,
+                "selected_18_models_disk_mib": model_ref.get("real_w3_selected_18_disk_mib"),
+                "selected_18_models_estimated_unpacked_mib": model_ref.get("real_w3_selected_18_uncompressed_est_mib"),
+                "projected_combined_mb": proj.get("projected_total_with_real_18_uncompressed_mb"),
+                "vercel_standard_limit_mb": proj.get("vercel_standard_limit_mb"),
+                "projected_headroom_mb": proj.get("conservative_headroom_vs_500mb"),
+            },
+            "tier_3_vercel_deployed_uncompressed_function": {
+                "status": "not_run",
+                "is_vercel_deployed_measurement": False,
+                "build_log_uncompressed_mb": None,
+                "deployment_id": None,
+                "note": "必須由負責人另行書面授權建立隔離 ML Canary 部署後方可取得實際 Vercel Function 未壓縮體積。",
+            },
+        },
         "lite_production_protection": lite_check,
         "requirements_lock_audit": lock_audit,
         "runtime": bundle_probe["runtime"],
         "measured_isolated_venv": {
-            "app_code": bundle_probe["app_code"],
-            "dependencies": bundle_probe["venv_dependencies_measured"],
+            "app_code": app_code,
+            "dependencies": venv_deps,
             "synthetic_18_model_benchmark": bench,
             "lite_boot_isolation_check": bundle_probe.get("lite_boot_isolation_check"),
         },
         "estimated_projection": {
-            "model_size_reference": bundle_probe["model_size_reference"],
-            "vercel_500mb_capacity_projection": bundle_probe["vercel_500mb_capacity_projection"],
+            "model_size_reference": model_ref,
+            "vercel_500mb_capacity_projection": proj,
             "warning": "隔離 venv 體積與模型加總僅為預檢估算，絕不可冒充 Vercel 實際部署後之 Serverless Function 未壓縮體積。",
         },
         "vercel_deployed_canary_evidence": {
