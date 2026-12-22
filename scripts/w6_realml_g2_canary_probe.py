@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""W6-RealML-G2｜隔離 Vercel ML Canary 設定稽核與遠端脫敏驗證工具（公開安全程式碼，零私有資料）。
+"""W6-RealML-G2｜隔離 Vercel ML Canary 設定稽核、可重現隔離封裝（Staging）與遠端脫敏驗證工具。
 
 模式：
 1. `--mode audit-canary-config`：
@@ -8,21 +8,31 @@
    - 根目錄 Lite Production 依賴與路由零污染（無 numpy/scipy/sklearn/xgboost/psycopg/nvidia）。
    - `canary/requirements.txt` 與 `canary/pyproject.toml` 精確對齊 `requirements.lock.txt`、強制 Linux
      `xgboost-cpu==3.2.0`、零 `nvidia-*`、零 `psycopg`（G2 不連接雲端 PostgreSQL）。
-   - `canary/vercel.json` 相容 Fluid Compute（無 `memory` 鍵、無 `/api/v1/*` rewrite）、排除 `models/**` 與 `data/**`。
-2. `--mode probe-remote-canary`：
-   供 Phase 2（Code Review 通過並完成獨立 Vercel Canary 部署後）對隔離 Canary URL 執行認證驗證：
-   - Token 僅透過環境變數讀取（`AIRGUARD_CANARY_PROBE_TOKEN` 與可選 `VERCEL_AUTOMATION_BYPASS_SECRET`），絕不接受 CLI 參數。
-   - 驗證未授權請求必回 HTTP 401（防止匿名網際網路存取真實模型）。
-   - 驗證 `GET /api/v1/canary/health`、`POST /api/v1/canary/probe`（18/18 模型載入與非生產因果推論、0.0 MiB CUDA、無原始預測值洩漏）。
-   - 驗證 `POST /api/v1/forecast` (`mode=live`) 在無 G3 逐時 Store 時誠實回傳 HTTP 503（絕不回退 Synthetic）。
-   - 輸出嚴格脫敏 JSON 與 Markdown 報告（零 Token、零本機路徑、零原始預測向量）。
+   - `canary/vercel.json` 相容 Fluid Compute（無 `memory` 鍵、無 `/api/v1/*` rewrite）、排除 `models/**` 與 `data/**`
+     且保留 `src/**`。
+   - `canary/api/index.py` 優先自部署根目錄內 `./src/airguard` 載入，不依賴外部上層開發工作區。
+2. `--mode stage-canary --output-dir <dir>`：
+   建立完全獨立、可重現、零私有資產之隔離 Vercel Canary 部署目錄（包含 `api/index.py`、`vercel.json`、
+   `pyproject.toml`、`requirements.txt`、`src/airguard/**` 與 `canary_stage_manifest.json`）：
+   - 嚴禁複製任何 `.joblib`、`.pkl`、`.env`、`.sqlite`、`.db`、`.tar.gz`、`models/`、`data/raw/` 或私鑰。
+   - 供獨立隔離部署至 `airguard-w3-ml-canary`，不依賴原始工作區上層目錄。
+3. `--mode verify-staged-canary --staged-dir <dir>`：
+   於隔離子行程（`cwd=<staged-dir>`、`PYTHONPATH=""`）獨立驗證 `import api.index`，強制確認：
+   - `airguard` 套件確由 `<staged-dir>/src/airguard` 匯入（絕非外部原始工作區）。
+   - `api.index.app` 為有效 FastAPI 實例且註冊 `/api/v1/canary/health`、`/api/v1/canary/probe` 與 7 個 `/api/v1/*` 端點。
+   - 封裝目錄內零私有模型、零憑證檔案。
+4. `--mode probe-remote-canary`：
+   供 Phase 2（Code Review 通過並完成獨立 Vercel Canary 部署後）對隔離 Canary URL 執行認證驗證。
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tomllib
 import urllib.error
@@ -41,13 +51,25 @@ for _p in (str(REPO_ROOT), str(SRC_DIR)):
 from scripts.w6c2b2a_real_w3_local_parity import assert_no_sensitive_paths_or_secrets  # noqa: E402
 
 UTC = timezone.utc
-PROBE_SCHEMA_VERSION = "w6.realml_g2_canary_probe.v1"
+PROBE_SCHEMA_VERSION = "w6.realml_g2_canary_probe.v2"
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 FORBIDDEN_LITE_DEPS: tuple[str, ...] = ("numpy", "scipy", "scikit-learn", "joblib", "xgboost", "psycopg", "nvidia-")
 FORBIDDEN_CANARY_G2_DEPS: tuple[str, ...] = ("nvidia-", "psycopg")
 FORBIDDEN_RAW_PRED_KEYS: frozenset[str] = frozenset(
     {"baseline_pm25_ug_m3", "actual_pm25_ug_m3", "pm25_ug_m3", "predictions", "raw_predictions", "y_pred"}
 )
+FORBIDDEN_STAGED_SUFFIXES: frozenset[str] = frozenset(
+    {".joblib", ".pkl", ".env", ".sqlite", ".db", ".gz", ".tar", ".key", ".pem", ".parquet"}
+)
+ALLOWED_AIRGUARD_SRC_SUFFIXES: frozenset[str] = frozenset({".py", ".json", ".typed"})
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _parse_req_lines(text: str) -> list[tuple[str, str, str]]:
@@ -66,6 +88,202 @@ def _parse_req_lines(text: str) -> list[tuple[str, str, str]]:
         else:
             out.append((line.lower().replace("_", "-"), "", marker))
     return out
+
+
+def stage_isolated_canary_bundle(
+    *,
+    output_dir: Path,
+    repo_root: Path = REPO_ROOT,
+    clean_existing: bool = True,
+) -> dict[str, Any]:
+    """建立可重現、完全自包含、零私有資產之隔離 Vercel Canary 部署目錄（含 `src/airguard`）。"""
+    out_resolved = output_dir.resolve()
+    repo_resolved = repo_root.resolve()
+    if out_resolved == repo_resolved or out_resolved == (repo_resolved / "canary"):
+        raise ValueError("output_dir 不可覆寫倉庫根目錄或 canary/ 原始碼目錄")
+
+    if clean_existing and out_resolved.exists():
+        shutil.rmtree(out_resolved)
+    out_resolved.mkdir(parents=True, exist_ok=True)
+
+    # 1) 複製 canary/ 獨立部署骨架（api/index.py, vercel.json, pyproject.toml, requirements.txt）
+    canary_src = repo_resolved / "canary"
+    skeleton_files = (
+        ("api/index.py", "api/index.py"),
+        ("vercel.json", "vercel.json"),
+        ("pyproject.toml", "pyproject.toml"),
+        ("requirements.txt", "requirements.txt"),
+    )
+    staged_hashes: dict[str, str] = {}
+    total_bytes = 0
+    for src_rel, dst_rel in skeleton_files:
+        src_p = canary_src / src_rel
+        if not src_p.is_file():
+            raise FileNotFoundError(f"缺少必要 Canary 骨架檔案：{src_rel}")
+        dst_p = out_resolved / dst_rel
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_p, dst_p)
+        staged_hashes[dst_rel] = _sha256_file(dst_p)
+        total_bytes += dst_p.stat().st_size
+
+    # 2) 僅複製公開安全之 src/airguard 原始碼（排除 __pycache__、禁止任何私有模型或密鑰）
+    ag_src_root = repo_resolved / "src" / "airguard"
+    if not ag_src_root.is_dir():
+        raise FileNotFoundError("缺少 src/airguard 套件目錄")
+    airguard_file_count = 0
+    for src_file in sorted(ag_src_root.rglob("*")):
+        if src_file.is_dir():
+            continue
+        if "__pycache__" in src_file.parts:
+            continue
+        suf = src_file.suffix.lower()
+        if suf in FORBIDDEN_STAGED_SUFFIXES or src_file.name.startswith(".env"):
+            raise ValueError(f"偵測到禁止進入 Canary 封裝之檔案：{src_file.name}")
+        if suf not in ALLOWED_AIRGUARD_SRC_SUFFIXES:
+            continue
+        rel_inside = src_file.relative_to(repo_resolved / "src").as_posix()
+        dst_p = out_resolved / "src" / rel_inside
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_file, dst_p)
+        staged_hashes[f"src/{rel_inside}"] = _sha256_file(dst_p)
+        total_bytes += dst_p.stat().st_size
+        airguard_file_count += 1
+
+    # 3) 二次掃描確認封裝目錄絕無任何禁止檔案（防殘留）
+    forbidden_found = [
+        p.relative_to(out_resolved).as_posix()
+        for p in out_resolved.rglob("*")
+        if p.is_file() and (p.suffix.lower() in FORBIDDEN_STAGED_SUFFIXES or p.name.startswith(".env"))
+    ]
+    if forbidden_found:
+        raise ValueError(f"封裝目錄殘留禁止檔案：{forbidden_found}")
+
+    stage_manifest = {
+        "schema_version": PROBE_SCHEMA_VERSION,
+        "mode": "stage-canary",
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "self_contained_airguard_bundled": True,
+        "contains_private_models_or_secrets": False,
+        "file_count": len(staged_hashes),
+        "airguard_file_count": airguard_file_count,
+        "total_bytes": total_bytes,
+        "files_sha256": dict(sorted(staged_hashes.items())),
+    }
+    manifest_p = out_resolved / "canary_stage_manifest.json"
+    manifest_p.write_text(json.dumps(stage_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    stage_manifest["stage_manifest_sha256"] = _sha256_file(manifest_p)
+    return stage_manifest
+
+
+def verify_staged_canary_import(
+    staged_dir: Path,
+    *,
+    forbidden_workspace_root: Path | None = REPO_ROOT,
+) -> dict[str, Any]:
+    """在完全隔離的乾淨部署目錄子行程中驗證 `import api.index`，確認絕不依賴外部原始工作區。"""
+    staged_resolved = staged_dir.resolve()
+    violations: list[str] = []
+
+    if not (staged_resolved / "api" / "index.py").is_file():
+        violations.append("staged_missing_api_index_py")
+    if not (staged_resolved / "vercel.json").is_file():
+        violations.append("staged_missing_vercel_json")
+    if not (staged_resolved / "requirements.txt").is_file():
+        violations.append("staged_missing_requirements_txt")
+
+    forbidden_files = [
+        p.relative_to(staged_resolved).as_posix()
+        for p in staged_resolved.rglob("*")
+        if p.is_file() and (p.suffix.lower() in FORBIDDEN_STAGED_SUFFIXES or p.name.startswith(".env"))
+    ]
+    if forbidden_files:
+        violations.append("staged_contains_forbidden_private_or_secret_file")
+
+    if violations:
+        return {
+            "schema_version": PROBE_SCHEMA_VERSION,
+            "mode": "verify-staged-canary",
+            "status": "failed",
+            "passed": False,
+            "violations": violations,
+        }
+
+    # 以乾淨子行程從 staged_dir 匯入 api.index（刻意清空 PYTHONPATH 且在程式內移除原始 workspace 路徑）
+    forbid_str = str(forbidden_workspace_root.resolve()) if forbidden_workspace_root is not None else ""
+    probe_py = (
+        "import importlib, json, pathlib, sys\n"
+        f"staged = pathlib.Path(r'{staged_resolved}').resolve()\n"
+        f"forbid = pathlib.Path(r'{forbid_str}').resolve() if r'{forbid_str}' else None\n"
+        "# 模擬乾淨 Vercel Serverless 容器：移除任何指向原始開發工作區的 sys.path 與 editable finder\n"
+        "clean_path = [str(staged)]\n"
+        "for p in sys.path:\n"
+        "    if not p:\n"
+        "        continue\n"
+        "    rp = pathlib.Path(p).resolve()\n"
+        "    if forbid is not None and (rp == forbid or forbid in rp.parents):\n"
+        "        continue\n"
+        "    clean_path.append(p)\n"
+        "sys.path[:] = clean_path\n"
+        "sys.meta_path[:] = [f for f in sys.meta_path if 'airguard' not in repr(f).lower() and 'editable' not in type(f).__name__.lower()]\n"
+        "try:\n"
+        "    mod = importlib.import_module('api.index')\n"
+        "    import airguard\n"
+        "    ag_file = pathlib.Path(airguard.__file__).resolve()\n"
+        "    imported_from_staged = staged in ag_file.parents\n"
+        "    from fastapi import FastAPI\n"
+        "    app = getattr(mod, 'app', None)\n"
+        "    paths = sorted(app.openapi().get('paths', {}).keys()) if isinstance(app, FastAPI) else []\n"
+        "    print(json.dumps({\n"
+        "        'ok': True,\n"
+        "        'imported_from_staged': imported_from_staged,\n"
+        "        'is_fastapi': isinstance(app, FastAPI),\n"
+        "        'route_count': len(paths),\n"
+        "        'has_canary_health': '/api/v1/canary/health' in paths,\n"
+        "        'has_canary_probe': '/api/v1/canary/probe' in paths,\n"
+        "        'has_v1_forecast': '/api/v1/forecast' in paths,\n"
+        "    }))\n"
+        "except Exception as exc:\n"
+        "    print(json.dumps({'ok': False, 'error_type': type(exc).__name__, 'missing_module': getattr(exc, 'name', None)}))\n"
+        "    sys.exit(1)\n"
+    )
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env["AIRGUARD_CANARY_MODEL_SOURCE"] = "disabled"
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_py],
+        cwd=str(staged_resolved),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    last_line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else "{}"
+    try:
+        sub_res = json.loads(last_line)
+    except json.JSONDecodeError:
+        sub_res = {"ok": False, "error_type": "SubprocessOutputInvalid"}
+
+    if proc.returncode != 0 or not sub_res.get("ok"):
+        err_t = str(sub_res.get("error_type") or "ImportFailed")
+        miss_m = sub_res.get("missing_module")
+        violations.append(f"staged_import_failed:{err_t}" + (f":{miss_m}" if miss_m else ""))
+    else:
+        if not sub_res.get("imported_from_staged"):
+            violations.append("airguard_not_imported_from_staged_directory")
+        if not sub_res.get("is_fastapi"):
+            violations.append("staged_app_not_fastapi")
+        if not (sub_res.get("has_canary_health") and sub_res.get("has_canary_probe") and sub_res.get("has_v1_forecast")):
+            violations.append("staged_app_missing_required_routes")
+
+    return {
+        "schema_version": PROBE_SCHEMA_VERSION,
+        "mode": "verify-staged-canary",
+        "status": "passed" if not violations else "failed",
+        "passed": len(violations) == 0,
+        "subprocess_result": sub_res,
+        "violations": violations,
+    }
 
 
 def audit_canary_configuration(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
@@ -107,7 +325,7 @@ def audit_canary_configuration(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     if "memory" in (root_vc.get("functions", {}).get("api/index.py") or {}):
         violations.append("root_vercel_json_fluid_compute_incompatible")
 
-    # 3) 確認 canary/vercel.json 相容 Fluid Compute、無 rewrite/cron、排除 models/data/app/tests/docs
+    # 3) 確認 canary/vercel.json 相容 Fluid Compute、無 rewrite/cron、排除 models/data/app/tests/docs 且不排除 src/**
     canary_vc = json.loads(canary_vercel_p.read_text(encoding="utf-8"))
     if canary_vc.get("crons"):
         violations.append("canary_vercel_json_forbids_crons")
@@ -123,6 +341,8 @@ def audit_canary_configuration(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
         for must in ("models/**", "data/**", "app/**", "tests/**", "docs/**"):
             if must not in excl:
                 violations.append(f"canary_vercel_json_missing_exclude:{must}")
+        if "src/**" in excl:
+            violations.append("canary_vercel_json_must_not_exclude_src")
 
     # 4) 確認 canary/pyproject.toml 入口與 CPU-only 依賴
     canary_py = tomllib.loads(canary_pyproject_p.read_text(encoding="utf-8"))
@@ -155,10 +375,12 @@ def audit_canary_configuration(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     if not has_xgb_cpu_linux:
         violations.append("canary_requirements_missing_linux_xgboost_cpu_3_2_0")
 
-    # 6) 確認 canary/api/index.py 不含硬編碼密鑰、.joblib 或公開模型 URL
+    # 6) 確認 canary/api/index.py 支援自包含 ./src 匯入、含存取保護與 noindex，不含公開 Blob
     entry_text = canary_entry_p.read_text(encoding="utf-8")
     if "AIRGUARD_CANARY_PROBE_TOKEN" not in entry_text or "X-Robots-Tag" not in entry_text:
         violations.append("canary_entrypoint_missing_access_or_noindex_guard")
+    if '_DEPLOY_ROOT / "src"' not in entry_text:
+        violations.append("canary_entrypoint_must_support_self_contained_local_src")
     if "public.blob.vercel-storage.com" in entry_text:
         violations.append("canary_entrypoint_mentions_public_blob")
 
@@ -237,7 +459,6 @@ def probe_remote_canary(
     if parsed.scheme != "https" or not parsed.hostname:
         return 1, {"schema_version": PROBE_SCHEMA_VERSION, "status": "failed", "diagnostics": ["canary_https_url_required"]}
 
-    # 嚴禁將正式 Production URL 誤傳為 Canary 測試對象
     if parsed.hostname.lower() in {"air-guard-ai-mu.vercel.app", "air-guard-ai-pm7m.vercel.app"}:
         return 1, {
             "schema_version": PROBE_SCHEMA_VERSION,
@@ -265,14 +486,12 @@ def probe_remote_canary(
     checks: dict[str, Any] = {}
     failures: list[str] = []
 
-    # 1) 未帶 Canary Token 必回 HTTP 401（驗證防止匿名網際網路呼叫）
     c_unauth, _, _ = caller("GET", f"{base}/api/v1/canary/health", headers=base_headers)
     unauth_ok = c_unauth == 401
     checks["unauthorized_blocked_401"] = {"http_status": c_unauth, "passed": unauth_ok}
     if not unauth_ok:
         failures.append(f"unauthorized_expected_401_got_{c_unauth}")
 
-    # 2) GET /api/v1/canary/health
     c_health, b_health, h_health = caller("GET", f"{base}/api/v1/canary/health", headers=auth_headers)
     health_ok = (
         c_health == 200
@@ -301,7 +520,6 @@ def probe_remote_canary(
     if not health_ok:
         failures.append("canary_health_contract_failed")
 
-    # 3) POST /api/v1/canary/probe（非生產因果輸入實測 18 模型推論，且絕不含原始預測值）
     c_probe, b_probe, _ = caller("POST", f"{base}/api/v1/canary/probe", headers=auth_headers)
     probe_leaks = _find_forbidden_keys(b_probe) if isinstance(b_probe, Mapping) else []
     probe_ok = (
@@ -325,7 +543,6 @@ def probe_remote_canary(
     if not probe_ok:
         failures.append("canary_18_model_probe_failed")
 
-    # 4) POST /api/v1/forecast (mode=live) 在無 G3 逐時 Store 時必誠實回 HTTP 503（絕不退回 Synthetic）
     c_fc, b_fc, _ = caller(
         "POST",
         f"{base}/api/v1/forecast",
@@ -347,7 +564,6 @@ def probe_remote_canary(
     if not live_fc_honest_503:
         failures.append("live_forecast_did_not_fail_closed_503")
 
-    # 確認整份報告零密鑰／零路徑外洩
     report = {
         "schema_version": PROBE_SCHEMA_VERSION,
         "mode": "probe-remote-canary",
@@ -366,8 +582,14 @@ def probe_remote_canary(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="AirGuard W6-RealML-G2｜隔離 Canary 設定稽核與遠端脫敏驗證工具")
-    parser.add_argument("--mode", choices=("audit-canary-config", "probe-remote-canary"), required=True)
+    parser = argparse.ArgumentParser(description="AirGuard W6-RealML-G2｜隔離 Canary 設定稽核、封裝與遠端驗證工具")
+    parser.add_argument(
+        "--mode",
+        choices=("audit-canary-config", "stage-canary", "verify-staged-canary", "probe-remote-canary"),
+        required=True,
+    )
+    parser.add_argument("--output-dir", default="")
+    parser.add_argument("--staged-dir", default="")
     parser.add_argument("--base-url", default="")
     parser.add_argument("--expected-model-version", default="w3-v1-f25afb32-ffca6a0b")
     parser.add_argument(
@@ -384,6 +606,28 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode == "audit-canary-config":
         res = audit_canary_configuration(REPO_ROOT)
+        text = json.dumps(res, ensure_ascii=False, indent=2)
+        if args.json_out:
+            Path(args.json_out).write_text(text + "\n", encoding="utf-8")
+        print(text)
+        return 0 if res["passed"] else 1
+
+    if args.mode == "stage-canary":
+        if not args.output_dir:
+            print(json.dumps({"status": "failed", "diagnostics": ["output_dir_required"]}, ensure_ascii=False))
+            return 1
+        res = stage_isolated_canary_bundle(output_dir=Path(args.output_dir), repo_root=REPO_ROOT)
+        text = json.dumps(res, ensure_ascii=False, indent=2)
+        if args.json_out:
+            Path(args.json_out).write_text(text + "\n", encoding="utf-8")
+        print(text)
+        return 0
+
+    if args.mode == "verify-staged-canary":
+        if not args.staged_dir:
+            print(json.dumps({"status": "failed", "diagnostics": ["staged_dir_required"]}, ensure_ascii=False))
+            return 1
+        res = verify_staged_canary_import(Path(args.staged_dir), forbidden_workspace_root=REPO_ROOT)
         text = json.dumps(res, ensure_ascii=False, indent=2)
         if args.json_out:
             Path(args.json_out).write_text(text + "\n", encoding="utf-8")

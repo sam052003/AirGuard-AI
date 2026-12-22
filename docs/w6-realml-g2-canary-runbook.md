@@ -53,7 +53,8 @@
 - **`src/airguard/canary_model_delivery.py`**：
   - `CanaryModelRuntime`：支援 `github_private_release`、`vercel_private_blob`、`local_dir`（測試用），預設 `disabled`（Fail-Closed）。
   - **載入前強制守門（`verify_canary_bundle_before_load()`）**：呼叫任何 `joblib.load()` 前強制核對 `nvidia_cuda_mib == 0.0`、`AIRGUARD_MODEL_MANIFEST_SHA256`、`AIRGUARD_MODEL_PARENT_MANIFEST_SHA256`、`AIRGUARD_MODEL_SPLIT_MANIFEST_SHA256`、`AIRGUARD_MODEL_VERSION`、42 維特徵順序、`test_excluded == true`、臺中 6 站 × `1/3/6h` ＝ 18 檔磁碟 SHA256 與零多餘 `.joblib`（暖啟動重用 `/tmp` 快取時亦重複檢核全檔 SHA256）。
-  - **有界下載與安全解壓**：下載上限 `50 MiB`、解壓單檔 `<=50 MiB`／總量 `<=100 MiB`／封鎖 `..`、symlink 與非 `.joblib` 檔案；認證過期（401/403）、逾時、超限一律轉為脫敏錯誤碼，零 Token／路徑／原始預測值外洩。
+  - **暫時性下載失敗有界重試與永久失敗隔離**：暫時性網路逾時／上游 5xx／暫時性認證失敗不會永久鎖死暖實例，改採**退避冷卻（15s → 30s → 60s）＋有界次數上限（預設 3 次）**防止請求濫用，每次重試皆完整重跑 SHA256 守門且絕不退回 Synthetic；任何 SHA 不符、缺站、CUDA、公開來源或封包竄改則立即永久 Fail-Closed，絕不重試。
+  - **有界下載與安全解壓**：`_safe_fetch()` 強制完整安全參數契約（絕不降級略過 `max_bytes`／`allowed_hosts`）；下載上限 `50 MiB`、解壓單檔 `<=50 MiB`／總量 `<=100 MiB`／封鎖 `..`、symlink 與非 `.joblib` 檔案，零 Token／路徑／原始預測值外洩。
 - **`canary/api/index.py` ＋ `canary/pyproject.toml` ＋ `canary/requirements.txt` ＋ `canary/vercel.json`**：
   - 完全獨立於根目錄 `pyproject.toml`（Lite 依賴零污染）與根目錄 `vercel.json`（Production 路由零改動）。
   - 強制存取中介層：未設 `AIRGUARD_CANARY_PROBE_TOKEN`（>= 24 字元）回 `HTTP 503`；未帶或錯帶 `X-AirGuard-Canary-Token` 回 `HTTP 401`；所有回應均帶 `Cache-Control: no-store` 與 `X-Robots-Tag: noindex, nofollow`。
@@ -68,7 +69,25 @@
 > 1. 確認 Hobby 帳號新建獨立專案 `airguard-w3-ml-canary` 維持 `$0` 免費額度。
 > 2. 明確選擇方案 1（短效單倉唯讀 Fine-grained PAT，7 天內到期並撤銷）或方案 2（核准新建 Private Vercel Blob Store）。
 
-### 4.1 獨立部署與隔離環境變數（僅設於 `airguard-w3-ml-canary` Sensitive Env）
+### 4.1 可重現之獨立隔離 Staging 打包與上線前匯入驗證（零依賴上層工作區）
+
+為確保獨立 Vercel Canary 專案在部署根目錄下能 100% 匯入 `airguard` 套件（絕不因缺少 `../src` 發生 `ModuleNotFoundError: airguard`），請先於已審查合併之 `main` Commit 執行確定性封裝與乾淨目錄匯入驗證（全程零 `.joblib`、零 `.env`、零私有資產進入封裝目錄）：
+
+```powershell
+# 1) 產出完全自包含之隔離 Canary 部署目錄（包含 api/index.py, vercel.json, pyproject.toml, requirements.txt, src/airguard/**）
+py scripts/w6_realml_g2_canary_probe.py `
+  --mode stage-canary `
+  --output-dir experiments/outputs/g2_canary_stage
+
+# 2) 於乾淨子行程驗證自包含匯入（強制確認 airguard 由 staging 目錄匯入，非原開發工作區）
+py scripts/w6_realml_g2_canary_probe.py `
+  --mode verify-staged-canary `
+  --staged-dir experiments/outputs/g2_canary_stage
+```
+
+確認 `verify-staged-canary` 回傳 `"passed": true` 與 `"imported_from_staged": true` 後，僅針對該獨立 staging 目錄部署至獨立專案 `airguard-w3-ml-canary`（不更動公開 Repo 結構與既有 Production 專案）。
+
+### 4.2 獨立部署環境變數（僅設於 `airguard-w3-ml-canary` Sensitive Env）
 
 | 環境變數 | 設定值（絕不寫入公開 Repo 或前端） |
 |---|---|
@@ -84,9 +103,7 @@
 | `AIRGUARD_CANARY_GITHUB_ASSET_NAME` | `w3_taichung6_selected18.tar.gz`（方案 1） |
 | `AIRGUARD_CANARY_GITHUB_TOKEN` | 短效單倉唯讀 `contents: read` Fine-grained PAT（Vercel Sensitive Env） |
 
-*(註：若 Vercel Python Builder 以 `canary/` 為 Root Directory 且未自動掛載 `../src`，部署前可採獨立隔離 staging 目錄將 `src/airguard` 與 `canary/*` 合併部署至 `airguard-w3-ml-canary`，不更動公開 Repo 結構。)*
-
-### 4.2 必收實測證據與驗收命令
+### 4.3 必收實測證據與驗收命令
 
 ```powershell
 # 由 Owner／授權流程於 Phase 2 執行遠端脫敏驗證（Token 僅走環境變數）

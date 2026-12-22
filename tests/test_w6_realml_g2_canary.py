@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -45,6 +46,8 @@ from canary.api.index import create_canary_app  # noqa: E402
 from scripts.w6_realml_g2_canary_probe import (  # noqa: E402
     audit_canary_configuration,
     probe_remote_canary,
+    stage_isolated_canary_bundle,
+    verify_staged_canary_import,
 )
 
 TEST_CANARY_TOKEN = "airguard_g2_unit_test_canary_token_32chars_min"
@@ -287,8 +290,18 @@ class TestW6RealMLG2Canary(unittest.TestCase):
             tmp_p = Path(tmp)
             bundle = _build_real_runnable_synthetic_bundle_tar(tmp_p)
 
-            def _stub_blob_fetch(url: str, *, headers: Mapping[str, str], **kwargs: Any) -> tuple[int, bytes]:
-                _ = kwargs
+            def _stub_blob_fetch(
+                url: str,
+                *,
+                headers: Mapping[str, str],
+                timeout_sec: float,
+                max_bytes: int,
+                allowed_hosts: frozenset[str] | None,
+                allowed_redirect_hosts: frozenset[str],
+            ) -> tuple[int, bytes]:
+                assert timeout_sec > 0 and max_bytes > 0
+                assert allowed_hosts == frozenset({"unit.private.blob.vercel-storage.com"})
+                assert allowed_redirect_hosts == frozenset()
                 assert headers.get("Authorization") == "Bearer stub_private_blob_read_token"
                 assert url.startswith("https://unit.private.blob.vercel-storage.com/")
                 return 200, bundle["tar_bytes"]
@@ -352,8 +365,16 @@ class TestW6RealMLG2Canary(unittest.TestCase):
                     self.assertEqual(fb["status"], "unavailable")
 
             # 5) 過期 Token (401) / 超時 / 未設存取權杖 -> 全數 Fail-Closed 503
-            def _expired_token_fetch(*args: Any, **kwargs: Any) -> tuple[int, bytes]:
-                _ = (args, kwargs)
+            def _expired_token_fetch(
+                url: str,
+                *,
+                headers: Mapping[str, str],
+                timeout_sec: float,
+                max_bytes: int,
+                allowed_hosts: frozenset[str] | None,
+                allowed_redirect_hosts: frozenset[str],
+            ) -> tuple[int, bytes]:
+                _ = (url, headers, timeout_sec, max_bytes, allowed_hosts, allowed_redirect_hosts)
                 return 401, b""
 
             with patch.dict(os.environ, {"TEST_GH_TOK": "expired_token_value"}, clear=False):
@@ -480,8 +501,213 @@ class TestW6RealMLG2Canary(unittest.TestCase):
             "2026-12-29",
             "prj_XnmE7Qp5Vao5KxlFcRO8DuEVSVsn",
             "prj_h2b6ASOYVkoZ9nC20t5w9WwJgi95",
+            "--mode stage-canary",
+            "--mode verify-staged-canary",
         ):
             self.assertIn(token, runbook)
+
+    def test_staged_canary_bundle_imports_airguard_cleanly_without_parent_workspace(self) -> None:
+        """P1 BLOCKER 1 回歸：獨立 staging 目錄自包含 src/airguard，乾淨子行程必成功匯入；移除 src/airguard 時必失敗。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            staged_dir = Path(tmp) / "isolated_canary_deploy"
+            stage_manifest = stage_isolated_canary_bundle(output_dir=staged_dir, repo_root=REPO_ROOT)
+            self.assertTrue(stage_manifest["self_contained_airguard_bundled"])
+            self.assertFalse(stage_manifest["contains_private_models_or_secrets"])
+            self.assertGreaterEqual(stage_manifest["airguard_file_count"], 10)
+            self.assertTrue((staged_dir / "canary_stage_manifest.json").is_file())
+            self.assertFalse(any(p.suffix == ".joblib" for p in staged_dir.rglob("*")))
+
+            # 正向：乾淨子行程從 staging 目錄匯入 api.index，強制確認 airguard 來自 staged_dir（非 REPO_ROOT）
+            ver_ok = verify_staged_canary_import(staged_dir, forbidden_workspace_root=REPO_ROOT)
+            self.assertTrue(ver_ok["passed"], msg=ver_ok)
+            self.assertTrue(ver_ok["subprocess_result"]["imported_from_staged"])
+            self.assertTrue(ver_ok["subprocess_result"]["is_fastapi"])
+            self.assertTrue(ver_ok["subprocess_result"]["has_canary_health"])
+            self.assertTrue(ver_ok["subprocess_result"]["has_canary_probe"])
+            self.assertTrue(ver_ok["subprocess_result"]["has_v1_forecast"])
+
+            # 負向：若刪除 staging 目錄內的 src/airguard，乾淨子行程必失敗（絕不透過外部工作區偷渡成功）
+            shutil.rmtree(staged_dir / "src" / "airguard")
+            ver_missing = verify_staged_canary_import(staged_dir, forbidden_workspace_root=REPO_ROOT)
+            self.assertFalse(ver_missing["passed"], msg=ver_missing)
+            self.assertTrue(
+                any(v.startswith("staged_import_failed:ModuleNotFoundError") for v in ver_missing["violations"]),
+                msg=ver_missing,
+            )
+
+    def test_transient_download_failure_recovers_after_cooldown_and_enforces_retry_budget(self) -> None:
+        """P1 BLOCKER 2 回歸：暫時性逾時／5xx 不永久鎖死實例；冷卻內限流、冷卻後安全復原且重驗 SHA256；超次數或永久信任錯必停試。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            bundle = _build_real_runnable_synthetic_bundle_tar(tmp_p)
+            fake_clock = [100.0]
+            fetch_calls = [0]
+
+            def _flaky_blob_fetch(
+                url: str,
+                *,
+                headers: Mapping[str, str],
+                timeout_sec: float,
+                max_bytes: int,
+                allowed_hosts: frozenset[str] | None,
+                allowed_redirect_hosts: frozenset[str],
+            ) -> tuple[int, bytes]:
+                _ = (url, headers, timeout_sec, max_bytes, allowed_hosts, allowed_redirect_hosts)
+                fetch_calls[0] += 1
+                if fetch_calls[0] == 1:
+                    raise TimeoutError("transient upstream timeout")
+                return 200, bundle["tar_bytes"]
+
+            with patch.dict(os.environ, {"TEST_BLOB_RETRY_TOK": "retry_test_token_value"}, clear=False):
+                rt = CanaryModelRuntime(
+                    source_type="vercel_private_blob",
+                    cache_root_dir=tmp_p / "cache_recover",
+                    expected_manifest_sha256=bundle["selected_sha"],
+                    expected_parent_manifest_sha256=bundle["parent_sha"],
+                    expected_split_manifest_sha256=bundle["split_sha"],
+                    expected_model_version=bundle["model_version"],
+                    private_blob_url="https://unit.private.blob.vercel-storage.com/g2/w3_taichung6_selected18.tar.gz",
+                    private_blob_token_env="TEST_BLOB_RETRY_TOK",
+                    allow_synthetic_for_tests=True,
+                    fetch_fn=_flaky_blob_fetch,
+                    nvidia_mib_fn=lambda: 0.0,
+                    max_transient_attempts=3,
+                    retry_cooldown_sec=15.0,
+                    clock_fn=lambda: fake_clock[0],
+                )
+                app = create_canary_app(canary_runtime=rt, probe_token=TEST_CANARY_TOKEN)
+                client = TestClient(app)
+                hdr = {"X-AirGuard-Canary-Token": TEST_CANARY_TOKEN}
+
+                # 1) 第 1 次請求遇暫時性逾時 -> Fail-Closed 503，記錄 attempt=1 且啟動冷卻
+                r1 = client.post("/api/v1/canary/probe", headers=hdr)
+                self.assertEqual(r1.status_code, 503)
+                self.assertEqual(r1.json()["rejection_reason"], "private_asset_download_timeout")
+                self.assertEqual(fetch_calls[0], 1)
+
+                # 2) 冷卻期內（t=105 < 115）再次呼叫 -> 限流快取 503，絕不發動第二次網路請求
+                fake_clock[0] = 105.0
+                r2 = client.post("/api/v1/canary/probe", headers=hdr)
+                self.assertEqual(r2.status_code, 503)
+                self.assertEqual(fetch_calls[0], 1)
+
+                # 3) 過冷卻期後（t=120 >= 115）網路恢復 -> 重試並完整重驗 SHA256 後成功復原（HTTP 200）
+                fake_clock[0] = 120.0
+                r3 = client.post("/api/v1/canary/probe", headers=hdr)
+                self.assertEqual(r3.status_code, 200, msg=r3.text)
+                self.assertTrue(r3.json()["all_18_inferred_ok"])
+                self.assertEqual(fetch_calls[0], 2)
+
+                # 4) 測試重試上限（max_transient_attempts=2）：連續兩次暫時失敗後不再重試，防 DoS 濫用
+                exhaust_calls = [0]
+
+                def _always_503_fetch(
+                    url: str,
+                    *,
+                    headers: Mapping[str, str],
+                    timeout_sec: float,
+                    max_bytes: int,
+                    allowed_hosts: frozenset[str] | None,
+                    allowed_redirect_hosts: frozenset[str],
+                ) -> tuple[int, bytes]:
+                    _ = (url, headers, timeout_sec, max_bytes, allowed_hosts, allowed_redirect_hosts)
+                    exhaust_calls[0] += 1
+                    return 503, b""
+
+                clk2 = [0.0]
+                rt_exhaust = CanaryModelRuntime(
+                    source_type="vercel_private_blob",
+                    cache_root_dir=tmp_p / "cache_exhaust",
+                    expected_manifest_sha256=bundle["selected_sha"],
+                    expected_parent_manifest_sha256=bundle["parent_sha"],
+                    expected_model_version=bundle["model_version"],
+                    private_blob_url="https://unit.private.blob.vercel-storage.com/g2/w3_taichung6_selected18.tar.gz",
+                    private_blob_token_env="TEST_BLOB_RETRY_TOK",
+                    allow_synthetic_for_tests=True,
+                    fetch_fn=_always_503_fetch,
+                    nvidia_mib_fn=lambda: 0.0,
+                    max_transient_attempts=2,
+                    retry_cooldown_sec=10.0,
+                    clock_fn=lambda: clk2[0],
+                )
+                rt_exhaust.ensure_loaded()
+                self.assertEqual(exhaust_calls[0], 1)
+                clk2[0] = 20.0
+                rt_exhaust.ensure_loaded()
+                self.assertEqual(exhaust_calls[0], 2)
+                clk2[0] = 500.0
+                svc_ex, st_ex = rt_exhaust.ensure_loaded()
+                self.assertIsNone(svc_ex)
+                self.assertEqual(exhaust_calls[0], 2)
+                self.assertIn("transient_retry_budget_exhausted", st_ex["diagnostics"])
+
+                # 5) 永久信任失敗（錯 SHA256）-> 立即永久 Fail-Closed，推進時鐘亦絕不重試
+                perm_calls = [0]
+
+                def _ok_fetch_wrong_sha(
+                    url: str,
+                    *,
+                    headers: Mapping[str, str],
+                    timeout_sec: float,
+                    max_bytes: int,
+                    allowed_hosts: frozenset[str] | None,
+                    allowed_redirect_hosts: frozenset[str],
+                ) -> tuple[int, bytes]:
+                    _ = (url, headers, timeout_sec, max_bytes, allowed_hosts, allowed_redirect_hosts)
+                    perm_calls[0] += 1
+                    return 200, bundle["tar_bytes"]
+
+                clk3 = [0.0]
+                rt_perm = CanaryModelRuntime(
+                    source_type="vercel_private_blob",
+                    cache_root_dir=tmp_p / "cache_perm",
+                    expected_manifest_sha256="f" * 64,
+                    expected_parent_manifest_sha256=bundle["parent_sha"],
+                    expected_model_version=bundle["model_version"],
+                    private_blob_url="https://unit.private.blob.vercel-storage.com/g2/w3_taichung6_selected18.tar.gz",
+                    private_blob_token_env="TEST_BLOB_RETRY_TOK",
+                    allow_synthetic_for_tests=True,
+                    fetch_fn=_ok_fetch_wrong_sha,
+                    nvidia_mib_fn=lambda: 0.0,
+                    max_transient_attempts=3,
+                    retry_cooldown_sec=5.0,
+                    clock_fn=lambda: clk3[0],
+                )
+                svc_p1, st_p1 = rt_perm.ensure_loaded()
+                self.assertIsNone(svc_p1)
+                self.assertTrue(st_p1["permanent_failure"])
+                self.assertEqual(st_p1["rejection_reason"], "selected_manifest_sha256_mismatch")
+                clk3[0] = 999.0
+                rt_perm.ensure_loaded()
+                self.assertEqual(perm_calls[0], 1)
+
+    def test_safe_fetch_never_downgrades_on_typeerror_missing_security_kwargs(self) -> None:
+        """Non-blocking 回歸：_safe_fetch 絕不透過 except TypeError 偷偷略過 max_bytes／allowed_hosts 安全參數。"""
+        called = [0]
+
+        def _unsafe_legacy_fetcher(url: str, *, headers: Mapping[str, str], timeout_sec: float = 10.0) -> tuple[int, bytes]:
+            _ = (url, headers, timeout_sec)
+            called[0] += 1
+            return 200, b"should_never_be_called_without_bounds"
+
+        with patch.dict(os.environ, {"TEST_STRICT_TOK": "tok_value"}, clear=False):
+            with tempfile.TemporaryDirectory() as tmp:
+                rt = CanaryModelRuntime(
+                    source_type="vercel_private_blob",
+                    cache_root_dir=Path(tmp) / "cache_strict",
+                    expected_manifest_sha256="1" * 64,
+                    expected_parent_manifest_sha256="2" * 64,
+                    expected_model_version="w3-v1-f25afb32-ffca6a0b",
+                    private_blob_url="https://unit.private.blob.vercel-storage.com/g2/w3_taichung6_selected18.tar.gz",
+                    private_blob_token_env="TEST_STRICT_TOK",
+                    fetch_fn=_unsafe_legacy_fetcher,
+                    nvidia_mib_fn=lambda: 0.0,
+                )
+                svc, st = rt.ensure_loaded()
+                self.assertIsNone(svc)
+                self.assertEqual(called[0], 0)
+                self.assertTrue(st["permanent_failure"])
+                self.assertEqual(st["rejection_reason"], "private_asset_fetcher_contract_error")
 
 
 if __name__ == "__main__":

@@ -79,6 +79,21 @@ ALLOWED_GITHUB_ASSET_REDIRECT_HOSTS: frozenset[str] = frozenset(
     }
 )
 
+# 僅允許以下暫時性網路／權杖／上游錯誤於冷卻時間後在有界次數內重試；
+# 任何 SHA256 不符、缺站、CUDA、公開來源、超限、封包竄改或反序列化不相容一律視為永久拒絕（Fail-Closed，不重試）。
+TRANSIENT_CANARY_FETCH_ERRORS: frozenset[str] = frozenset(
+    {
+        "private_asset_download_timeout",
+        "private_asset_fetch_failed",
+        "private_repo_lookup_failed",
+        "private_asset_download_failed",
+        "private_asset_auth_failed",
+    }
+)
+DEFAULT_MAX_TRANSIENT_ATTEMPTS = 3
+DEFAULT_RETRY_COOLDOWN_SEC = 15.0
+DEFAULT_RETRY_MAX_COOLDOWN_SEC = 60.0
+
 
 class CanaryDownloadLimitError(ValueError):
     """私有模型下載回應超過安全位元組上限。"""
@@ -543,6 +558,10 @@ class CanaryModelRuntime:
         fetch_fn: Callable[..., tuple[int, bytes]] | None = None,
         nvidia_mib_fn: Callable[[], float] | None = None,
         download_timeout_sec: float = 20.0,
+        max_transient_attempts: int = DEFAULT_MAX_TRANSIENT_ATTEMPTS,
+        retry_cooldown_sec: float = DEFAULT_RETRY_COOLDOWN_SEC,
+        retry_max_cooldown_sec: float = DEFAULT_RETRY_MAX_COOLDOWN_SEC,
+        clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self._source_type = (
             source_type if source_type is not None else os.environ.get("AIRGUARD_CANARY_MODEL_SOURCE", "disabled")
@@ -607,9 +626,16 @@ class CanaryModelRuntime:
         self._fetch_fn = fetch_fn or _default_https_fetch
         self._nvidia_mib_fn = nvidia_mib_fn or measure_runtime_nvidia_cuda_mib
         self._download_timeout_sec = float(download_timeout_sec)
+        self._max_transient_attempts = max(1, int(max_transient_attempts))
+        self._retry_cooldown_sec = max(0.0, float(retry_cooldown_sec))
+        self._retry_max_cooldown_sec = max(self._retry_cooldown_sec, float(retry_max_cooldown_sec))
+        self._clock_fn = clock_fn or time.monotonic
 
         self._lock = threading.Lock()
-        self._initialized = False
+        self._loaded_ok = False
+        self._permanent_failure = False
+        self._transient_attempts = 0
+        self._next_retry_at: float | None = None
         self._forecast_service: Any | None = None
         self._resolved_bundle_dir: Path | None = None
         self._state: dict[str, Any] = {
@@ -629,6 +655,10 @@ class CanaryModelRuntime:
             "feature_schema_version": None,
             "feature_count": 0,
             "verified_station_ids": [],
+            "transient_attempts": 0,
+            "max_transient_attempts": self._max_transient_attempts,
+            "retry_cooldown_active": False,
+            "permanent_failure": False,
             "rejection_reason": "not_initialized",
             "diagnostics": [],
         }
@@ -642,23 +672,23 @@ class CanaryModelRuntime:
         allowed_hosts: frozenset[str] | None = None,
         allowed_redirect_hosts: frozenset[str] = frozenset(),
     ) -> tuple[int, bytes, str | None]:
+        """嚴格以完整安全參數契約呼叫 fetch_fn（絕不以 TypeError fallback 偷偷降級略過 max_bytes／allowed_hosts）。"""
         try:
-            try:
-                code, data = self._fetch_fn(
-                    url,
-                    headers=headers,
-                    timeout_sec=self._download_timeout_sec,
-                    max_bytes=max_bytes,
-                    allowed_hosts=allowed_hosts,
-                    allowed_redirect_hosts=allowed_redirect_hosts,
-                )
-            except TypeError:
-                code, data = self._fetch_fn(url, headers=headers, timeout_sec=self._download_timeout_sec)
+            code, data = self._fetch_fn(
+                url,
+                headers=headers,
+                timeout_sec=self._download_timeout_sec,
+                max_bytes=max_bytes,
+                allowed_hosts=allowed_hosts,
+                allowed_redirect_hosts=allowed_redirect_hosts,
+            )
             if len(data) > max_bytes:
                 return 0, b"", "private_asset_size_limit_exceeded"
             return int(code), data, None
         except CanaryDownloadLimitError:
             return 0, b"", "private_asset_size_limit_exceeded"
+        except TypeError:
+            return 0, b"", "private_asset_fetcher_contract_error"
         except TimeoutError:
             return 0, b"", "private_asset_download_timeout"
         except urllib.error.URLError:
@@ -838,17 +868,54 @@ class CanaryModelRuntime:
             shutil.rmtree(stage_dir, ignore_errors=True)
 
     def ensure_loaded(self) -> tuple[Any | None, dict[str, Any]]:
-        """執行一次性安全載入（下載／快取驗證 → 載入前全檔 SHA256 守門 → 可信 18 模型載入）。"""
-        if self._initialized:
+        """執行受控安全載入（下載／快取驗證 → 載入前全檔 SHA256 守門 → 可信 18 模型載入）。
+
+        失敗語意（Fail-Closed 且防 DoS 濫用）：
+        - 永久信任／完整性／組態／SHA／CUDA 錯誤：立即永久快取失敗，絕不重試。
+        - 暫時性下載／逾時／上游 5xx／權杖暫時失效：記錄失敗並於退避冷卻期後允許有界重試
+          （預設上限 3 次、退避 15s→30s→60s），每次重試均重跑完整 SHA256 與載入前守門，絕不退回 Synthetic。
+        """
+        if self._loaded_ok and self._forecast_service is not None:
             return self._forecast_service, dict(self._state)
+        if self._permanent_failure:
+            return None, dict(self._state)
 
         with self._lock:
-            if self._initialized:
+            if self._loaded_ok and self._forecast_service is not None:
                 return self._forecast_service, dict(self._state)
+            if self._permanent_failure:
+                return None, dict(self._state)
+
+            now_mono = float(self._clock_fn())
+            if self._transient_attempts >= self._max_transient_attempts:
+                st = dict(self._state)
+                st["retry_cooldown_active"] = False
+                if "transient_retry_budget_exhausted" not in st["diagnostics"]:
+                    st["diagnostics"] = list(st["diagnostics"]) + ["transient_retry_budget_exhausted"]
+                return None, st
+            if self._next_retry_at is not None and now_mono < self._next_retry_at:
+                st = dict(self._state)
+                st["retry_cooldown_active"] = True
+                return None, st
 
             cuda_mib = self._nvidia_mib_fn()
             bdir, cache_hit, dl_ms, mat_err = self._materialize_bundle_dir()
             if mat_err is not None or bdir is None:
+                err_code = mat_err or "model_bundle_missing"
+                is_transient = err_code in TRANSIENT_CANARY_FETCH_ERRORS
+                if is_transient:
+                    self._transient_attempts += 1
+                    backoff = min(
+                        self._retry_max_cooldown_sec,
+                        self._retry_cooldown_sec * (2 ** max(0, self._transient_attempts - 1)),
+                    )
+                    self._next_retry_at = now_mono + backoff
+                    diags = [err_code]
+                    if self._transient_attempts >= self._max_transient_attempts:
+                        diags.append("transient_retry_budget_exhausted")
+                else:
+                    self._permanent_failure = True
+                    diags = [err_code]
                 self._state.update(
                     {
                         "model_bundle_ready": False,
@@ -857,11 +924,13 @@ class CanaryModelRuntime:
                         "cold_download_ms": dl_ms,
                         "nvidia_cuda_mib": cuda_mib,
                         "peak_rss_mib": measure_peak_rss_mib(),
-                        "rejection_reason": mat_err or "model_bundle_missing",
-                        "diagnostics": [mat_err or "model_bundle_missing"],
+                        "transient_attempts": self._transient_attempts,
+                        "retry_cooldown_active": bool(is_transient and self._transient_attempts < self._max_transient_attempts),
+                        "permanent_failure": self._permanent_failure,
+                        "rejection_reason": err_code,
+                        "diagnostics": diags,
                     }
                 )
-                self._initialized = True
                 return None, dict(self._state)
 
             # 載入任何 joblib 之前強制檢驗全檔 SHA256、雙重 Manifest、18 檔覆蓋、42 維特徵與零 CUDA
@@ -875,6 +944,7 @@ class CanaryModelRuntime:
                 nvidia_mib_fn=lambda: cuda_mib,
             )
             if not ok_pre:
+                self._permanent_failure = True
                 self._state.update(
                     {
                         "model_bundle_ready": False,
@@ -883,11 +953,13 @@ class CanaryModelRuntime:
                         "cold_download_ms": dl_ms,
                         "nvidia_cuda_mib": cuda_mib,
                         "peak_rss_mib": measure_peak_rss_mib(),
+                        "transient_attempts": self._transient_attempts,
+                        "retry_cooldown_active": False,
+                        "permanent_failure": True,
                         "rejection_reason": pre_errs[0] if pre_errs else "model_bundle_untrusted",
                         "diagnostics": pre_errs,
                     }
                 )
-                self._initialized = True
                 return None, dict(self._state)
 
             # 通過全部載入前雜湊檢查後，透過單一信任根載入精選 18 模型
@@ -906,6 +978,7 @@ class CanaryModelRuntime:
 
             if svc is None:
                 reason = str(trust_meta.get("rejection_reason") or "model_bundle_untrusted")
+                self._permanent_failure = True
                 self._state.update(
                     {
                         "model_bundle_ready": False,
@@ -915,15 +988,19 @@ class CanaryModelRuntime:
                         "cold_load_ms": load_ms,
                         "peak_rss_mib": peak_rss,
                         "nvidia_cuda_mib": cuda_mib,
+                        "transient_attempts": self._transient_attempts,
+                        "retry_cooldown_active": False,
+                        "permanent_failure": True,
                         "rejection_reason": reason,
                         "diagnostics": [reason],
                     }
                 )
-                self._initialized = True
                 return None, dict(self._state)
 
             self._forecast_service = svc
             self._resolved_bundle_dir = bdir
+            self._loaded_ok = True
+            self._next_retry_at = None
             self._state.update(
                 {
                     "model_bundle_ready": True,
@@ -944,11 +1021,13 @@ class CanaryModelRuntime:
                     "feature_schema_version": pre_summary["feature_schema_version"],
                     "feature_count": pre_summary["feature_count"],
                     "verified_station_ids": pre_summary["verified_station_ids"],
+                    "transient_attempts": self._transient_attempts,
+                    "retry_cooldown_active": False,
+                    "permanent_failure": False,
                     "rejection_reason": None,
                     "diagnostics": [],
                 }
             )
-            self._initialized = True
             return self._forecast_service, dict(self._state)
 
     def get_sanitized_state(self) -> dict[str, Any]:

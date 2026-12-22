@@ -21,13 +21,15 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-_CANARY_DIR = Path(__file__).resolve().parents[1]
-_REPO_ROOT = _CANARY_DIR.parent
-_SRC_DIR = _REPO_ROOT / "src"
-if _SRC_DIR.is_dir():
-    _src_str = str(_SRC_DIR)
-    if _src_str not in sys.path:
-        sys.path.insert(0, _src_str)
+_DEPLOY_ROOT = Path(__file__).resolve().parents[1]
+# 優先匯入獨立隔離部署目錄內隨附封裝之 ./src/airguard（零依賴外部上層工作區）；
+# 僅本機於公開倉庫內直接測試 canary/api/index.py 時才回退至 ../src/airguard。
+for _candidate_src in (_DEPLOY_ROOT / "src", _DEPLOY_ROOT.parent / "src"):
+    if (_candidate_src / "airguard").is_dir():
+        _src_str = str(_candidate_src)
+        if _src_str not in sys.path:
+            sys.path.insert(0, _src_str)
+        break
 
 from airguard.agent import LiveW1W3ToolProvider  # noqa: E402
 from airguard.api import AirGuardAPIService, create_app  # noqa: E402
