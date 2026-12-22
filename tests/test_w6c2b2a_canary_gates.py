@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import platform
 import subprocess
 import sys
 import tempfile
@@ -14,19 +16,22 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from airguard.baselines import load_hourly_pm25_source  # noqa: E402
 from airguard.hourly_collector import (  # noqa: E402
     TAICHUNG_6_STATION_IDS,
     collect_aqx_p432_payload_once,
     evaluate_collector_readiness,
 )
 from airguard.hourly_store import SQLiteHourlyObservationStore  # noqa: E402
+from airguard.ml import evaluate_station_ml, save_model_bundle  # noqa: E402
 from airguard.moenv import UTC  # noqa: E402
+from scripts.w6c2_model_linux_parity import run_export_and_baseline  # noqa: E402
 from scripts.w6c2b2a_canary_build_manifest import (  # noqa: E402
     build_canary_manifest,
     check_pyproject_default_dependencies_lite,
@@ -36,6 +41,7 @@ from scripts.w6c2b2a_canary_build_manifest import (  # noqa: E402
 from scripts.w6c2b2a_real_w3_local_parity import (  # noqa: E402
     assert_no_sensitive_paths_or_secrets,
     probe_local_linux_runtime,
+    run_export_windows_baseline_mode,
     run_local_parity_workflow,
     run_verify_linux_mode,
     sanitize_parity_report,
@@ -252,11 +258,19 @@ class TestW6c2b2aRealW3LocalParityWrapper(unittest.TestCase):
             win_diff_file = tmp_p / "win_diff_baseline.json"
             win_diff_file.write_text(json.dumps(_fake_windows_baseline_json(system="Windows", offset_pm25=0.25)), encoding="utf-8")
 
-            def _mock_linux_verify_against_baseline(*, baseline_json: Path, **_kwargs: Any) -> dict[str, Any]:
-                base_obj = json.loads(baseline_json.read_text(encoding="utf-8"))
+            def _mock_linux_verify_against_baseline(
+                *,
+                selected_bundle_dir: Path,
+                baseline_report: Mapping[str, Any],
+                expected_manifest_sha256: str | None = None,
+                require_linux_py312: bool = False,
+                allow_synthetic: bool = False,
+            ) -> dict[str, Any]:
+                # 嚴格對齊真實 run_verify_parity() 簽章（接收 baseline_report: Mapping，不吞 **_kwargs）
+                _ = (selected_bundle_dir, expected_manifest_sha256, require_linux_py312, allow_synthetic)
                 comparisons = []
                 any_fail = False
-                for p in base_obj["predictions"]:
+                for p in baseline_report["predictions"]:
                     linux_pred = 25.0  # Linux 本身推論固定為 25.0
                     win_pred = float(p["pm25_ug_m3"])
                     abs_d = abs(linux_pred - win_pred)
@@ -408,9 +422,175 @@ class TestW6c2b2aRealW3LocalParityWrapper(unittest.TestCase):
         )
         self.assertNotIn("secret_owner", json.dumps(cleaned, ensure_ascii=False))
         self.assertIn("redacted_path_diagnostic", cleaned["diagnostics"])
-        self.assertIn("windows_user_path", assert_no_sensitive_paths_or_secrets("C:\\Users\\alice\\project"))
-        self.assertIn("posix_home_path", assert_no_sensitive_paths_or_secrets("/home/alice/project"))
+        self.assertIn("windows_abs_path", assert_no_sensitive_paths_or_secrets("C:\\Users\\alice\\project"))
+        self.assertIn("windows_abs_path", assert_no_sensitive_paths_or_secrets("D:\\Research\\models\\m.joblib"))
+        self.assertIn("windows_unc_path", assert_no_sensitive_paths_or_secrets("\\\\fileserver\\private\\model.joblib"))
+        self.assertIn("posix_abs_path", assert_no_sensitive_paths_or_secrets("/home/alice/project"))
+        self.assertIn("posix_abs_path", assert_no_sensitive_paths_or_secrets("/work/models/s32.joblib"))
+        self.assertIn("posix_abs_path", assert_no_sensitive_paths_or_secrets("/tmp/private/baseline.json"))
         self.assertIn("db_password_url", assert_no_sensitive_paths_or_secrets("postgresql://u:pw@host/db"))
+
+    def test_real_end_to_end_verify_linux_mode_without_mock_synthetic_fixture(self) -> None:
+        """Round 2 BLOCKER 1 端到端整合回歸：不注入 verify_fn Mock，真實呼叫底層 run_verify_parity() 驗證介面與誤差檢核。"""
+        fixture_path = REPO_ROOT / "data" / "fixtures" / "aqx_p_13_ml_synthetic.json"
+        records, prov, dup_log = load_hourly_pm25_source(
+            fixture_path, on_duplicate="dedup_identical", source_kind="synthetic"
+        )
+        eval_res, fitted = evaluate_station_ml(
+            records,
+            rolling_folds=2,
+            duplicate_log=dup_log,
+            random_seed=42,
+            n_jobs=1,
+            fast_grid=True,
+            fit_final_models=True,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_dir = tmp_p / "src_bundle"
+            sel_dir = tmp_p / "selected_bundle"
+            save_model_bundle(
+                src_dir,
+                evaluation=eval_res,
+                fitted_models=fitted,
+                provenances=[prov],
+                split_manifest_sha256="synthetic-w6c2b2a-e2e-split",
+                qc_options={"on_duplicate": "dedup_identical", "max_valid_pm25_ug_m3": 1000.0},
+            )
+            src_sha = hashlib.sha256((src_dir / "bundle_manifest.json").read_bytes()).hexdigest()
+            raw_manifest = json.loads((src_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+            mv = str(raw_manifest["model_version"])
+
+            base_report = run_export_and_baseline(
+                source_bundle_dir=src_dir,
+                output_selected_dir=sel_dir,
+                expected_source_manifest_sha256=src_sha,
+                expected_model_version=mv,
+                allow_synthetic=True,
+            )
+            self.assertEqual(base_report["status"], "passed", msg=base_report.get("diagnostics"))
+            sel_sha = str(base_report["selected_manifest_sha256"])
+
+            # 標記為 Windows 來源之合成基線 JSON，驗證真實 run_verify_parity(baseline_report=...) 端到端介面
+            win_base = json.loads(json.dumps(base_report))
+            win_base.setdefault("runtime", {})["system"] = "Windows"
+            win_base_path = tmp_p / "win_synth_baseline.json"
+            win_base_path.write_text(json.dumps(win_base, ensure_ascii=False), encoding="utf-8")
+
+            is_linux_py312 = platform.system() == "Linux" and sys.version_info[:2] == (3, 12)
+            # 關鍵：verify_fn=None 直接呼叫真實 run_verify_parity()！
+            code_ok, rep_ok = run_verify_linux_mode(
+                selected_bundle_dir=sel_dir,
+                baseline_json=win_base_path,
+                expected_source_manifest_sha256=src_sha,
+                expected_selected_manifest_sha256=sel_sha,
+                expected_model_version=mv,
+                allow_synthetic_fixture=True,
+                require_linux_py312=is_linux_py312,
+                nvidia_mib_fn=lambda: 0.0,
+                verify_fn=None,
+            )
+            self.assertEqual(code_ok, 0, msg=rep_ok)
+            self.assertEqual(rep_ok["status"], "passed")
+            # 誠實界線：合成 Fixture 端到端成功絕不可宣稱真實 W3 Linux ABI 通過
+            self.assertEqual(rep_ok["real_w3_linux_py312_abi_parity"], "not_applicable_synthetic_fixture")
+            self.assertFalse(rep_ok["linux_py312_verified"])
+            self.assertTrue(rep_ok["raw_predictions_omitted_for_sanitization"])
+            self.assertEqual(assert_no_sensitive_paths_or_secrets(json.dumps(rep_ok, ensure_ascii=False)), [])
+
+            # 刻意竄改 Windows 基線數值 +0.5 μg/m³ -> 真實 run_verify_parity() 必回 failed (exit 1)
+            drifted_base = json.loads(json.dumps(win_base))
+            drifted_base["predictions"][0]["pm25_ug_m3"] = float(drifted_base["predictions"][0]["pm25_ug_m3"]) + 0.5
+            drifted_path = tmp_p / "win_synth_baseline_drifted.json"
+            drifted_path.write_text(json.dumps(drifted_base, ensure_ascii=False), encoding="utf-8")
+
+            code_fail, rep_fail = run_verify_linux_mode(
+                selected_bundle_dir=sel_dir,
+                baseline_json=drifted_path,
+                expected_source_manifest_sha256=src_sha,
+                expected_selected_manifest_sha256=sel_sha,
+                expected_model_version=mv,
+                allow_synthetic_fixture=True,
+                require_linux_py312=is_linux_py312,
+                nvidia_mib_fn=lambda: 0.0,
+                verify_fn=None,
+            )
+            self.assertEqual(code_fail, 1)
+            self.assertEqual(rep_fail["status"], "failed")
+            self.assertGreaterEqual(rep_fail["max_abs_diff_ug_m3"], 0.49)
+            self.assertEqual(rep_fail["real_w3_linux_py312_abi_parity"], "not_applicable_synthetic_fixture")
+
+    def test_model_runtime_exceptions_fail_closed_without_traceback_or_path_leak(self) -> None:
+        """Round 2 BLOCKER 2 回歸：模型反序列化／ABI 例外必安全回 failed 與脫敏診斷碼，絕不洩露路徑或密碼。"""
+        native_linux_probe = {"linux_runtime_available": True, "available_backends": ["native_linux_py312"], "os_modified": False}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            sel_dir = tmp_p / "selected_18"
+            sel_dir.mkdir()
+            (sel_dir / "bundle_manifest.json").write_text("{}", encoding="utf-8")
+            win_base_file = tmp_p / "win_base.json"
+            win_base_file.write_text(json.dumps(_fake_windows_baseline_json(system="Windows")), encoding="utf-8")
+
+            for exc_obj, expected_cls in (
+                (ModuleNotFoundError("No module named 'sklearn._legacy' at C:\\Users\\alice\\work\\models\\s32.joblib"), "ModuleNotFoundError"),
+                (AttributeError("Can't get attribute '_xgb' on /work/models/secret.joblib and D:\\Research\\pw=topsecret"), "AttributeError"),
+            ):
+                def _boom(
+                    *,
+                    selected_bundle_dir: Path,
+                    baseline_report: Mapping[str, Any],
+                    expected_manifest_sha256: str | None = None,
+                    require_linux_py312: bool = False,
+                    allow_synthetic: bool = False,
+                    _err: BaseException = exc_obj,
+                ) -> dict[str, Any]:
+                    _ = (selected_bundle_dir, baseline_report, expected_manifest_sha256, require_linux_py312, allow_synthetic)
+                    raise _err
+
+                code, rep = run_verify_linux_mode(
+                    selected_bundle_dir=sel_dir,
+                    baseline_json=win_base_file,
+                    expected_source_manifest_sha256="c" * 64,
+                    expected_selected_manifest_sha256="a" * 64,
+                    expected_model_version="w3-v1-f25afb32-ffca6a0b",
+                    probe_fn=lambda: native_linux_probe,
+                    nvidia_mib_fn=lambda: 0.0,
+                    verify_fn=_boom,
+                )
+                self.assertEqual(code, 1)
+                self.assertEqual(rep["status"], "failed")
+                self.assertEqual(rep["reason"], f"model_runtime_exception:{expected_cls}")
+                self.assertEqual(rep["real_w3_linux_py312_abi_parity"], "failed")
+                self.assertFalse(rep["linux_py312_verified"])
+                self.assertEqual(rep["diagnostics"], [f"model_runtime_exception:{expected_cls}"])
+                dumped = json.dumps(rep, ensure_ascii=False)
+                for secret in ("alice", "C:\\Users", "/work/models", "D:\\Research", "topsecret", "s32.joblib"):
+                    self.assertNotIn(secret, dumped)
+                self.assertEqual(assert_no_sensitive_paths_or_secrets(dumped), [])
+
+            # Windows 匯出路徑發生反序列化例外同樣必須 fail-closed 且零 UNC 路徑洩漏
+            def _boom_export(**_kwargs: Any) -> dict[str, Any]:
+                raise AttributeError("pickle load failed at \\\\fileserver\\private\\model.joblib")
+
+            exp_code, exp_rep = run_export_windows_baseline_mode(
+                source_bundle_dir=sel_dir,
+                output_selected_dir=tmp_p / "out_sel",
+                baseline_json_out=tmp_p / "out_base.json",
+                expected_source_manifest_sha256="c" * 64,
+                expected_selected_manifest_sha256="a" * 64,
+                expected_model_version="w3-v1-f25afb32-ffca6a0b",
+                system_name="Windows",
+                export_fn=_boom_export,
+            )
+            self.assertEqual(exp_code, 1)
+            self.assertEqual(exp_rep["status"], "failed")
+            self.assertEqual(exp_rep["reason"], "model_runtime_exception:AttributeError")
+            self.assertEqual(exp_rep["real_w3_linux_py312_abi_parity"], "blocked")
+            exp_dumped = json.dumps(exp_rep, ensure_ascii=False)
+            self.assertNotIn("fileserver", exp_dumped)
+            self.assertEqual(assert_no_sensitive_paths_or_secrets(exp_dumped), [])
 
     def test_ps1_and_sh_wrappers_route_through_unified_sanitizer_and_probe_backends(self) -> None:
         """修正 2 回歸：確認 .sh 與 .ps1 皆經過同一脫敏入口並依 probe available_backends 選後端。"""

@@ -49,12 +49,24 @@ UTC = timezone.utc
 WRAPPER_SCHEMA_VERSION = "w6c2b2a.real_w3_local_parity.v2"
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SENSITIVE_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("windows_user_path", re.compile(r"[A-Za-z]:\\Users\\[^\s\"']+", re.IGNORECASE)),
-    ("windows_drive_path", re.compile(r"[A-Za-z]:\\(?:Windows|Program Files|Temp|tmp)\\[^\s\"']+", re.IGNORECASE)),
-    ("posix_home_path", re.compile(r"(?:/home/|/Users/)[^\s\"']+")),
+    ("windows_abs_path", re.compile(r"[A-Za-z]:\\[^\s\"']+")),
+    ("windows_unc_path", re.compile(r"\\\\[A-Za-z0-9._-]+\\[^\s\"']+")),
+    (
+        "posix_abs_path",
+        re.compile(r"(?<![A-Za-z0-9:/])/(?:home|Users|work|tmp|var|etc|opt|mnt|root|srv|private)/[^\s\"']+"),
+    ),
     ("db_password_url", re.compile(r"postgres(?:ql)?://[^:\s]+:[^@\s]+@", re.IGNORECASE)),
     ("secret_assignment", re.compile(r"(?:MOENV_API_KEY|AIRGUARD_LLM_API_KEY|AIRGUARD_DATABASE_URL)\s*=\s*\S+")),
 )
+SAFE_EXCEPTION_CLASS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _safe_exception_code(exc: BaseException) -> str:
+    """僅保留已白名單化之例外類別名稱，絕不輸出原始例外訊息、本機路徑或堆疊。"""
+    cls_name = type(exc).__name__
+    if not SAFE_EXCEPTION_CLASS_RE.fullmatch(cls_name):
+        cls_name = "Exception"
+    return f"model_runtime_exception:{cls_name}"
 
 
 def _decode_command_output(raw: bytes) -> str:
@@ -469,6 +481,7 @@ def run_export_windows_baseline_mode(
     expected_model_version: str | None,
     allow_synthetic_fixture: bool = False,
     system_name: str | None = None,
+    export_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """階段 1（僅限 Windows 原始環境）：匯出精選 18 模型並核對雙重外部 SHA256，將完整基線僅留存本機。"""
     linux_probe = probe_local_linux_runtime(system_name=system_name)
@@ -506,13 +519,28 @@ def run_export_windows_baseline_mode(
             expected_model_version=expected_model_version,
         )
 
-    base_report = run_export_and_baseline(
-        source_bundle_dir=source_bundle_dir,
-        output_selected_dir=output_selected_dir,
-        expected_source_manifest_sha256=expected_source_manifest_sha256,
-        expected_model_version=expected_model_version,
-        allow_synthetic=allow_synthetic_fixture,
-    )
+    exporter = export_fn or run_export_and_baseline
+    try:
+        base_report = exporter(
+            source_bundle_dir=source_bundle_dir,
+            output_selected_dir=output_selected_dir,
+            expected_source_manifest_sha256=expected_source_manifest_sha256,
+            expected_model_version=expected_model_version,
+            allow_synthetic=allow_synthetic_fixture,
+        )
+    except Exception as exc:
+        return 1, {
+            "schema_version": WRAPPER_SCHEMA_VERSION,
+            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "mode": "export-windows-baseline",
+            "status": "failed",
+            "reason": _safe_exception_code(exc),
+            "real_w3_linux_py312_abi_parity": "blocked",
+            "linux_py312_verified": False,
+            "cross_platform_windows_to_linux_verified": False,
+            "diagnostics": [_safe_exception_code(exc)],
+            "sanitization_verified": True,
+        }
     if base_report.get("status") != "passed":
         return 1, {
             "schema_version": WRAPPER_SCHEMA_VERSION,
@@ -656,15 +684,38 @@ def run_verify_linux_mode(
         )
 
     # 5) 實測目前 Linux 環境零 NVIDIA CUDA 並執行真實比對 → 統一通過 sanitize_parity_report()
+    # 嚴格使用 run_verify_parity 的正式簽章參數 baseline_report=baseline_data，並捕捉所有模型反序列化／ABI 例外
     cuda_mib = (nvidia_mib_fn or measure_nvidia_cuda_mib)()
     runner = verify_fn or run_verify_parity
-    ver = runner(
-        selected_bundle_dir=selected_bundle_dir,
-        baseline_json=baseline_json,
-        expected_manifest_sha256=expected_selected_manifest_sha256.strip().lower(),
-        require_linux_py312=require_linux_py312,
-        allow_synthetic=allow_synthetic_fixture,
-    )
+    try:
+        ver = runner(
+            selected_bundle_dir=selected_bundle_dir,
+            baseline_report=baseline_data,
+            expected_manifest_sha256=expected_selected_manifest_sha256.strip().lower(),
+            require_linux_py312=require_linux_py312,
+            allow_synthetic=allow_synthetic_fixture,
+        )
+    except Exception as exc:
+        err_code = _safe_exception_code(exc)
+        return 1, {
+            "schema_version": WRAPPER_SCHEMA_VERSION,
+            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "mode": "verify-linux",
+            "status": "failed",
+            "reason": err_code,
+            "real_w3_linux_py312_abi_parity": "failed" if not allow_synthetic_fixture else "not_applicable_synthetic_fixture",
+            "is_synthetic_bundle": bool(allow_synthetic_fixture),
+            "linux_py312_verified": False,
+            "cross_platform_windows_to_linux_verified": False,
+            "linux_runtime_probe": dict(linux_probe),
+            "baseline_provenance": base_prov,
+            "model_version": expected_model_version.strip(),
+            "source_manifest_sha256": expected_source_manifest_sha256.strip().lower(),
+            "selected_manifest_sha256": expected_selected_manifest_sha256.strip().lower(),
+            "diagnostics": [err_code],
+            "raw_predictions_omitted_for_sanitization": True,
+            "sanitization_verified": True,
+        }
     sanitized = sanitize_parity_report(
         ver,
         linux_probe=linux_probe,
@@ -778,17 +829,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json-out", default=None, help="選填：輸出已脫敏之安全摘要 JSON")
     args = parser.parse_args(argv)
 
-    code, report = run_local_parity_workflow(
-        mode=args.mode,
-        source_bundle_dir=Path(args.source_bundle_dir) if args.source_bundle_dir else None,
-        selected_bundle_dir=Path(args.selected_bundle_dir) if args.selected_bundle_dir else None,
-        baseline_json=Path(args.baseline_json) if args.baseline_json else None,
-        expected_source_manifest_sha256=args.expected_source_manifest_sha256,
-        expected_selected_manifest_sha256=args.expected_selected_manifest_sha256,
-        expected_model_version=args.expected_model_version,
-        probe_only=bool(args.probe_only),
-        allow_synthetic_fixture=bool(args.allow_synthetic_fixture),
-    )
+    try:
+        code, report = run_local_parity_workflow(
+            mode=args.mode,
+            source_bundle_dir=Path(args.source_bundle_dir) if args.source_bundle_dir else None,
+            selected_bundle_dir=Path(args.selected_bundle_dir) if args.selected_bundle_dir else None,
+            baseline_json=Path(args.baseline_json) if args.baseline_json else None,
+            expected_source_manifest_sha256=args.expected_source_manifest_sha256,
+            expected_selected_manifest_sha256=args.expected_selected_manifest_sha256,
+            expected_model_version=args.expected_model_version,
+            probe_only=bool(args.probe_only),
+            allow_synthetic_fixture=bool(args.allow_synthetic_fixture),
+        )
+    except Exception as exc:
+        err_code = _safe_exception_code(exc)
+        code = 1
+        report = {
+            "schema_version": WRAPPER_SCHEMA_VERSION,
+            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "mode": args.mode,
+            "status": "failed",
+            "reason": err_code,
+            "real_w3_linux_py312_abi_parity": "failed" if not args.allow_synthetic_fixture else "not_applicable_synthetic_fixture",
+            "linux_py312_verified": False,
+            "cross_platform_windows_to_linux_verified": False,
+            "diagnostics": [err_code],
+            "sanitization_verified": True,
+        }
     text = json.dumps(report, ensure_ascii=False, indent=2)
     if args.json_out:
         out_p = Path(args.json_out)
