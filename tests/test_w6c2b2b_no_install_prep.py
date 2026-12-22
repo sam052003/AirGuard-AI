@@ -318,7 +318,10 @@ class TestW6c2b2bNoInstallPrep(unittest.TestCase):
         for token in (
             "real_w3_linux_py312_abi_parity=passed",
             "51063903844",
-            "vercel_real_ml_function_size=not_run",
+            "dpl_C5JwY72G3Gp9FtkkJkr3998Ekc1J",
+            "cloud_postgres=not_configured",
+            "hourly_collector_schedule=disabled",
+            "ml_live_verified=not_run",
             "actual_real_w3_model_bytes_present",
             "Owner Approval Checklist",
             "w3_test_split=sealed_not_evaluated",

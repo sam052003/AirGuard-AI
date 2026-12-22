@@ -19,7 +19,7 @@ import threading
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence
 
 from ..baselines import ALLOWED_HORIZONS, _require_aware_utc
-from ..hourly_store import HourlyStoreUnavailableError
+from ..hourly_store import HourlyStoreUnavailableError, W3_FULL_LAG_LOOKBACK_SLOTS
 from ..live_history import build_sources_from_hourly_observations, fuse_hourly_pm25_observations
 from ..moenv import (
     DATASET_DETAIL_URL,
@@ -704,11 +704,14 @@ class LiveW1W3ToolProvider:
             if self._hourly_store is not None:
                 ref_dt = _require_aware_utc(as_of_utc, name="as_of_utc") if as_of_utc is not None else datetime.now(UTC)
                 origin_dt = ref_dt.replace(minute=0, second=0, microsecond=0)
+                req_hours = max(1, int(hours))
+                # 查詢完整 168 小時窗時涵蓋 [origin-168h, origin] 兩端點（169 槽），避免截斷 w3.features.v1 的 lag_168h
+                store_slots = W3_FULL_LAG_LOOKBACK_SLOTS if req_hours >= 168 else req_hours
                 fused = self._hourly_store.get_fused_history(
                     station_id=sid,
                     origin_at_utc=origin_dt,
                     as_of_utc=ref_dt,
-                    hours=max(1, int(hours)),
+                    hours=store_slots,
                 )
                 rows = list(fused.get("observations") or [])
                 actual_sources, source_breakdown = build_sources_from_hourly_observations(

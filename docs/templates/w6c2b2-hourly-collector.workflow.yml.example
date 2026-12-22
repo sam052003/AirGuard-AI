@@ -57,7 +57,7 @@ jobs:
       - name: Collect official AQX_P_432 hourly PM2.5 for Taichung 6 stations with bounded retention
         env:
           MOENV_API_KEY: ${{ secrets.MOENV_API_KEY }}
-          # 必須使用最小權限 airguard_collector 角色（無 DDL 權限、強制 sslmode=require）
+          # 必須使用最小權限 airguard_collector 角色（無 DDL 權限、建議 Neon Direct TLS、強制 sslmode=require）
           AIRGUARD_COLLECTOR_DATABASE_URL: ${{ secrets.AIRGUARD_COLLECTOR_DATABASE_URL }}
           AIRGUARD_POSTGRES_AUTO_MIGRATE: "false"
         run: |
@@ -87,10 +87,32 @@ jobs:
             --json-out collector-artifacts/hourly-readiness-verdict.json \
             ${WARMUP_FLAG}
 
-      - name: Upload sanitized collector summary (no secrets)
+      - name: Verify W3 42-feature causal assembly readiness directly from PostgreSQL (no forward-fill, no zero-fill)
+        env:
+          AIRGUARD_COLLECTOR_DATABASE_URL: ${{ secrets.AIRGUARD_COLLECTOR_DATABASE_URL }}
+          AIRGUARD_POSTGRES_AUTO_MIGRATE: "false"
+        run: |
+          WARMUP_FLAG=""
+          if [ "${{ inputs.allow_cold_start_warmup }}" = "true" ]; then
+            WARMUP_FLAG="--allow-warmup-exit-zero"
+          fi
+          # 直接自 PostgreSQL 讀取 169 槽並呼叫真實 extract_origin_features() 驗證 42 維因果特徵；
+          # 僅資料庫連通絕不等於 Live ML Ready，初期不足 6 筆必回報 blocked_warmup。
+          python scripts/w6c2b_hourly_collector.py \
+            --mode verify-42-features \
+            --postgres-dsn-env AIRGUARD_COLLECTOR_DATABASE_URL \
+            --stations 28,29,30,31,32,88 \
+            --max-snapshot-age-hours 2.0 \
+            --json-out collector-artifacts/hourly-42-feature-verdict.json \
+            ${WARMUP_FLAG}
+
+      - name: Upload sanitized collector & 42-feature readiness verdicts (no secrets or DSN)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: w6c2b2-hourly-collector-summary
-          path: collector-artifacts/hourly-collector-summary.json
+          path: |
+            collector-artifacts/hourly-collector-summary.json
+            collector-artifacts/hourly-readiness-verdict.json
+            collector-artifacts/hourly-42-feature-verdict.json
           retention-days: 7

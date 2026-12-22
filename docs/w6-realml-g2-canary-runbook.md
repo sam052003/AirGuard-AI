@@ -2,12 +2,12 @@
 
 **對應 Issue**：`#48`（W6-RealML-G2｜隔離 Vercel ML Canary 真實 18 模型推論、私有交付與實測；Parent `#40` 維持 OPEN／HOLD）  
 **最後更新**：2026-12-22  
-**目前階段**：**G2-Prep（公開可審查之隔離 Canary 程式、打包組態、安全測試與操作書完成；尚未建立實際雲端 Vercel Canary 專案，待本 PR Code Review 通過並確認費用／交付方案後再執行 Phase 2 實測）**
+**目前階段**：**G2 Phase 2 實測已完成並通過驗收（獨立 Canary `prj_pEg3Da7EuTTFwWIhxHFXbNM014Ll`、Deployment `dpl_C5JwY72G3Gp9FtkkJkr3998Ekc1J` READY，18/18 非生產推論 PASS，Issue `#48` 驗收紀錄 `#issuecomment-7954554115`；Issue `#48` 是否關閉由 Owner 獨立確認；G3 雲端資料庫／排程與 G4 Production 切流仍未執行）**
 
-> **嚴格誠實狀態總表（絕不將 G1 通過或離線推估冒充為 G2 雲端實測）**：
-> - **G1｜真實 18 模型 Linux Python 3.12 ABI Parity**：**`passed`** — 2026-12-22 於獨立私人倉庫完成實測（[Run `51063903844`](https://github.com/sam052003/airguard-w3-private-verify/actions/runs/51063903844)，`18/18` 模型、`max_abs_diff_ug_m3=0.0`、`max_rel_diff=0.0`、`nvidia_cuda_mib=0.0`、冷載 `462.56 ms`、Peak RSS `217.43 MiB`；**註：此為 GitHub Runner 度量，非 Vercel Canary 實測**）。
-> - **G2｜隔離 Vercel ML Canary 實際 Function 體積與雲端推論**：**`not_run`**（`vercel_real_ml_function_size=not_run`、`private_model_delivery=not_run`）。
-> - **G3｜雲端 PostgreSQL ＋ 每小時 `AQX_P_432` Collector**：**`not_configured` / `disabled`**（未建立資料庫、未啟用排程）。
+> **嚴格誠實狀態總表（絕不將 G2 隔離實測冒充為 G3／G4 正式上線完成）**：
+> - **G1｜真實 18 模型 Linux Python 3.12 ABI Parity**：**`passed`** — 2026-12-22 獨立私人倉庫實測（[Run `51063903844`](https://github.com/sam052003/airguard-w3-private-verify/actions/runs/51063903844)，`18/18`、`max_abs_diff_ug_m3=0.0`、`nvidia_cuda_mib=0.0`、冷載 `462.56 ms`、Peak RSS `217.43 MiB`）。
+> - **G2｜隔離 Vercel ML Canary 實測**：**`accepted`（Phase 2 PASS）** — 獨立專案 `airguard-w3-ml-canary`（`prj_pEg3Da7EuTTFwWIhxHFXbNM014Ll`，Commit `83f7d23298b79d034dbc774735ace2af0726cc04`，Deployment `dpl_C5JwY72G3Gp9FtkkJkr3998Ekc1J` READY）：Build Log 最佳化前未壓縮 `244.11 MB`、Lambda Artifact `49,392,308 bytes`（`47.10 MiB`）（最終最佳化後未壓縮體積仍待獨立判定）、`cold_download_ms=885.59`、`cold_load_ms=2260.52`、`per_station_infer_ms_avg=11.789`、`peak_rss_mib=228.86`、`nvidia_cuda_mib=0.0`、18/18 非生產推論 PASS、匿名 `302` SSO 防護、未授權 `401`、Live `/forecast` 無 G3 資料誠實 `503`；既有 Production 前後端零異動。
+> - **G3｜雲端 PostgreSQL ＋ 每小時 `AQX_P_432` Collector**：**`not_configured` / `disabled`**（詳見 [G3 操作書](w6-realml-g3-postgres-collector-runbook.md)，尚未建立資料庫、未啟用排程）。
 > - **G4｜7-Case Live ML Smoke ＋ Production 切流**：**`not_run`**（`ml_live_verified=not_run`、`external_llm_verified=not_run`、`w3_test_split=sealed_not_evaluated`）。
 
 ---

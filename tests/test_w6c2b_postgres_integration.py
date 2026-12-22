@@ -26,6 +26,7 @@ from airguard.api.app import create_app
 from airguard.api.service import AirGuardAPIService
 from airguard.hourly_collector import (
     TAICHUNG_6_STATION_IDS,
+    assess_six_station_42_feature_readiness,
     backfill_aqx_p13_payload_once,
     collect_aqx_p432_payload_once,
     evaluate_collector_readiness,
@@ -555,6 +556,83 @@ class TestW6c2bPostgresRealIntegration(unittest.TestCase):
         finally:
             coll_store.close()
             ro_store.close()
+
+    def test_g3_six_station_42_feature_readiness_idempotency_and_retention_on_real_postgres(self) -> None:
+        """W6-RealML-G3：於真實 PostgreSQL 16 驗證六站 warmup → 6h+ → 169h 42 維因果特徵就緒、冪等重收與 168h/30d 清理。"""
+        origin = datetime(2026, 12, 10, 14, 0, tzinfo=UTC)
+        as_of = origin + timedelta(minutes=20)
+
+        def _snap(obs_utc: datetime, val: float) -> dict[str, Any]:
+            taipei = (obs_utc + timedelta(hours=8)).strftime("%Y/%m/%d %H:%M:%S")
+            return {
+                "records": [
+                    {
+                        "siteid": sid,
+                        "sitename": f"站{sid}",
+                        "county": "臺中市",
+                        "aqi": "120",
+                        "pm2.5": f"{val:.1f}",
+                        "pm2.5_avg": "65.0",
+                        "publishtime": taipei,
+                    }
+                    for sid in TAICHUNG_6_STATION_IDS
+                ]
+            }
+
+        # 1) 初期 3 小時（< 6 筆）-> blocked_warmup
+        for h_back in (2, 1, 0):
+            obs = origin - timedelta(hours=h_back)
+            r = collect_aqx_p432_payload_once(_snap(obs, 19.0 + h_back), self.store, retrieved_at_utc=obs + timedelta(minutes=10))
+            self.assertEqual(r["upsert"]["inserted"], 6)
+        v_warm = assess_six_station_42_feature_readiness(self.store, as_of_utc=as_of)
+        self.assertEqual(v_warm["overall_status"], "blocked_warmup")
+        self.assertFalse(v_warm["all_stations_42_features_ready"])
+
+        # 2) 重複收集同一時槽 -> 完全冪等去重（inserted=0, deduplicated=6）
+        dup = collect_aqx_p432_payload_once(_snap(origin, 19.0), self.store, retrieved_at_utc=origin + timedelta(minutes=15))
+        self.assertEqual(dup["upsert"]["inserted"], 0)
+        self.assertEqual(dup["upsert"]["deduplicated"], 6)
+
+        # 3) 補滿 8 小時 -> ready_with_missing_long_lags（缺 lag_48h/lag_168h，不補 0 不前向填補）
+        for h_back in (7, 6, 5, 4, 3):
+            obs = origin - timedelta(hours=h_back)
+            collect_aqx_p432_payload_once(_snap(obs, 20.0 + h_back), self.store, retrieved_at_utc=obs + timedelta(minutes=10))
+        v_short = assess_six_station_42_feature_readiness(self.store, as_of_utc=as_of)
+        self.assertEqual(v_short["overall_status"], "ready_with_missing_long_lags")
+        self.assertTrue(v_short["all_stations_42_features_ready"])
+        self.assertEqual(v_short["per_station"]["32"]["long_lags_missing"], [48, 168])
+
+        # 4) 補齊 lag_12h/24h/48h/168h + 過舊 200h 資料 -> 驗證 ready_full_lags 與 168h 清理
+        backfill_rows = []
+        for sid in TAICHUNG_6_STATION_IDS:
+            for h_back in (12, 24, 48, 168, 200):
+                obs = origin - timedelta(hours=h_back)
+                backfill_rows.append(
+                    {
+                        "source_id": "AQX_P_13",
+                        "station_id": sid,
+                        "pollutant": "PM2.5",
+                        "value_ug_m3": 23.0,
+                        "unit": "μg/m³",
+                        "quality_flag": "ok",
+                        "observed_at_utc": obs.isoformat(),
+                        "published_at_utc": obs.isoformat(),
+                        "retrieved_at_utc": (obs + timedelta(hours=1)).isoformat(),
+                        "available_at_utc": (obs + timedelta(hours=1)).isoformat(),
+                        "averaging_window": "hourly",
+                    }
+                )
+        self.store.upsert_observations(backfill_rows)
+        v_full = assess_six_station_42_feature_readiness(self.store, as_of_utc=as_of)
+        self.assertEqual(v_full["overall_status"], "ready_full_lags")
+        self.assertTrue(v_full["all_stations_full_169h_lags_ready"])
+        self.assertEqual(v_full["per_station"]["32"]["feature_coverage_ratio"], 1.0)
+
+        # 清理超過 168h 之 200h 舊資料（6 站共 6 列被刪）且不影響 30 天內稽核表
+        pruned_obs = self.store.prune_older_than(origin - timedelta(hours=168))
+        self.assertEqual(pruned_obs, 6)
+        pruned_aud = self.store.prune_audit_older_than(datetime.now(UTC) - timedelta(days=30))
+        self.assertEqual(pruned_aud, 0)
 
 
 if __name__ == "__main__":

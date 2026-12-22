@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +26,7 @@ if str(SRC_DIR) not in sys.path:
 
 from airguard.hourly_collector import (  # noqa: E402
     DEFAULT_MAX_P432_SNAPSHOT_AGE_HOURS,
+    assess_six_station_42_feature_readiness,
     backfill_aqx_p13_payload_once,
     collect_aqx_p432_live_once,
     collect_aqx_p432_payload_once,
@@ -32,7 +34,7 @@ from airguard.hourly_collector import (  # noqa: E402
     make_store_from_cli_args,
 )
 from airguard.hourly_store import HourlyStoreUnavailableError  # noqa: E402
-from airguard.moenv import DataError, FetchError  # noqa: E402
+from airguard.moenv import UTC, DataError, FetchError  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -41,10 +43,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=("collect-once", "backfill-p13", "verify-readiness"),
+        choices=("collect-once", "backfill-p13", "verify-readiness", "verify-42-features"),
         default="collect-once",
-        help="collect-once：單次收集 AQX_P_432；backfill-p13：單次回補 AQX_P_13；verify-readiness：驗證六站收集與 ML 就緒摘要 JSON",
+        help="collect-once：單次收集 AQX_P_432；backfill-p13：單次回補 AQX_P_13；verify-readiness：驗證收集摘要；verify-42-features：直接從資料庫實測六站 42 維因果特徵就緒度",
     )
+    parser.add_argument("--as-of-utc", default=None, help="verify-42-features 模式之基準時間 ISO-8601（省略時使用當前 UTC）")
     parser.add_argument("--readiness-input-json", default=None, help="verify-readiness 模式之收集摘要 JSON 檔路徑")
     parser.add_argument(
         "--allow-warmup-exit-zero",
@@ -115,6 +118,52 @@ def main(argv: list[str] | None = None) -> int:
         if verdict["ml_readiness_status"] == "passed" and verdict["ingestion_status"] == "passed":
             return 0
         if verdict["ml_readiness_status"] == "blocked_warmup" and verdict["ingestion_status"] == "passed":
+            return 0 if args.allow_warmup_exit_zero else 2
+        return 1
+
+    if args.mode == "verify-42-features":
+        postgres_dsn_42: str | None = None
+        if args.postgres_dsn_env:
+            postgres_dsn_42 = str(os.environ.get(args.postgres_dsn_env) or "").strip()
+            if not postgres_dsn_42:
+                print(f"ERROR: 環境變數 {args.postgres_dsn_env} 未設定或為空", file=sys.stderr)
+                return 2
+        as_of_arg = args.as_of_utc or datetime.now(UTC).isoformat()
+        store_42 = None
+        try:
+            store_42 = make_store_from_cli_args(
+                sqlite_path=args.sqlite_path,
+                postgres_dsn=postgres_dsn_42,
+                allow_insecure_local_postgres=bool(args.allow_insecure_local_postgres),
+            )
+            verdict_42 = assess_six_station_42_feature_readiness(
+                store_42,
+                as_of_utc=as_of_arg,
+                station_ids=station_list or ("28", "29", "30", "31", "32", "88"),
+                max_observation_age_hours=(
+                    DEFAULT_MAX_P432_SNAPSHOT_AGE_HOURS
+                    if args.max_snapshot_age_hours < 0
+                    else float(args.max_snapshot_age_hours)
+                ),
+            )
+        except (HourlyStoreUnavailableError, ValueError, OSError) as exc:
+            print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            if store_42 is not None and hasattr(store_42, "close"):
+                try:
+                    store_42.close()
+                except Exception:
+                    pass
+        text_42 = json.dumps(verdict_42, ensure_ascii=False, indent=2)
+        if args.json_out:
+            out_p = Path(args.json_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(text_42 + "\n", encoding="utf-8")
+        print(text_42)
+        if verdict_42["all_stations_42_features_ready"]:
+            return 0
+        if verdict_42["overall_status"] == "blocked_warmup":
             return 0 if args.allow_warmup_exit_zero else 2
         return 1
 

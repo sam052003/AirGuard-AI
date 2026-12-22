@@ -281,7 +281,7 @@ class RuleOnlyPlanner:
                 "tool_name": "get_pm25_history",
                 "arguments": {
                     "station_id": sid,
-                    "hours": 24,
+                    "hours": 168,
                     "as_of_utc": interpreted["as_of_utc"],
                 },
             }

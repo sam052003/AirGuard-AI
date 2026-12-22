@@ -32,6 +32,7 @@ from .moenv import MAX_VALID_PM25_UG_M3, UTC, VALID_PM25_UNITS, validate_max_val
 
 HOURLY_STORE_SCHEMA_VERSION = "w6c2.hourly_store.v1"
 DEFAULT_RETENTION_HOURS = 168
+W3_FULL_LAG_LOOKBACK_SLOTS = 169  # 涵蓋 [origin - 168h, origin] 含兩端點共 169 個整點時槽（支援 w3.features.v1 lag_168h）
 DEFAULT_AUDIT_RETENTION_DAYS = 30
 MIN_AUDIT_RETENTION_DAYS = 7
 MIN_VALID_HISTORY_24H = 6
@@ -585,7 +586,7 @@ class SQLiteHourlyObservationStore:
         sid = validate_station_id(station_id)
         origin_dt = _parse_explicit_utc(origin_at_utc, field_name="origin_at_utc")
         as_of_dt = _parse_explicit_utc(as_of_utc, field_name="as_of_utc")
-        lookback_hours = max(1, min(int(hours), 168))
+        lookback_hours = max(1, min(int(hours), W3_FULL_LAG_LOOKBACK_SLOTS))
         start_dt = origin_dt - timedelta(hours=lookback_hours - 1)
 
         raw_rows = self.query_observations(
