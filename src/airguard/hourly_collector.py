@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import math
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -25,6 +26,7 @@ from .hourly_store import (
     HourlyObservationStore,
     MAX_OBSERVATION_AGE_HOURS,
     MIN_AUDIT_RETENTION_DAYS,
+    MIN_VALID_HISTORY_24H,
 )
 from .live_history import _parse_explicit_utc, aqi_record_to_hourly_pm25_observation
 from .moenv import (
@@ -421,6 +423,7 @@ def make_store_from_cli_args(
     sqlite_path: str | None = None,
     postgres_dsn: str | None = None,
     allow_insecure_local_postgres: bool = False,
+    auto_migrate: bool | None = None,
 ) -> HourlyObservationStore:
     """依 CLI 參數建立離線 SQLite 或 PostgreSQL 儲存實例（兩者互斥）。"""
     from .hourly_store import SQLiteHourlyObservationStore
@@ -431,11 +434,161 @@ def make_store_from_cli_args(
     if sqlite_path:
         return SQLiteHourlyObservationStore(sqlite_path)
     assert postgres_dsn is not None
+    if auto_migrate is None:
+        raw_am = str(os.environ.get("AIRGUARD_POSTGRES_AUTO_MIGRATE") or "").strip().lower()
+        eff_auto_migrate = raw_am not in {"0", "false", "no"}
+    else:
+        eff_auto_migrate = bool(auto_migrate)
     return PostgresHourlyObservationStore(
         postgres_dsn,
         allow_insecure_local=allow_insecure_local_postgres,
         lazy_init=False,
+        auto_migrate=eff_auto_migrate,
     )
+
+
+def evaluate_collector_readiness(
+    report: Mapping[str, Any],
+    *,
+    expected_stations: Sequence[str] = TAICHUNG_6_STATION_IDS,
+    max_freshness_lag_hours: float = float(MAX_OBSERVATION_AGE_HOURS),
+    min_valid_count: int = MIN_VALID_HISTORY_24H,
+) -> dict[str, Any]:
+    """嚴格分開檢核六站收集結果（`ingestion_status`）與 W3 ML 歷史就緒度（`ml_readiness_status` / `ml_history_ready`）。
+
+    規則：
+    - 嚴格核對目標測站集合恰好涵蓋全部指定測站（預設臺中六站 `28,29,30,31,32,88`）。
+    - 絕不因 `accepted_for_upsert > 0` 就判定六站可用；缺任一站或任一站過期（`freshness_lag_hours > 2.0h`）必回報失敗／降級。
+    - 明確區分：
+      - `ingestion_status`：`passed`（6/6 接受且零預檢拒收）、`degraded`（部分接受）、`failed`（0 筆或結構錯誤）。
+      - `ml_readiness_status`：
+        - `passed`：僅當全部 6 站皆滿足 `eligible_for_w3_ml=True`、`wall_clock_fresh=True`、`origin_slot_fresh=True`、
+          `valid_count >= 6` 且有限 `0 <= freshness_lag_hours <= 2.0h`（`ml_history_ready=True`）。
+        - `blocked_warmup`：6/6 均具最新 `<= 2.0h` 有效觀測，但尚在初期累積 24h 歷史（至少一站 `valid_count < 6`）；
+          此狀態下 `ml_history_ready=False`，絕不可冒充 ML 已就緒。
+        - `failed`：缺站、任一站無最新有效觀測、任一站過期（`> 2.0h`）或未達新鮮度契約。
+    """
+    targets = _normalize_target_stations(expected_stations)
+    sli_map = report.get("per_station_freshness_sli")
+    if not isinstance(sli_map, Mapping):
+        sli_map = {}
+
+    accepted = int(report.get("accepted_for_upsert") or 0)
+    rejected = int(report.get("rejected_pre_store_count") or 0)
+    if accepted == len(targets) and rejected == 0:
+        ingestion_status = "passed"
+    elif accepted > 0:
+        ingestion_status = "degraded"
+    else:
+        ingestion_status = "failed"
+
+    per_station_verdicts: dict[str, dict[str, Any]] = {}
+    ready_stations: list[str] = []
+    warmup_stations: list[str] = []
+    failing_stations: list[str] = []
+
+    for sid in targets:
+        sli = sli_map.get(sid)
+        if not isinstance(sli, Mapping):
+            failing_stations.append(sid)
+            per_station_verdicts[sid] = {
+                "status": "failed",
+                "reason": "station_missing_from_sli",
+                "eligible_for_w3_ml": False,
+            }
+            continue
+
+        valid_cnt = sli.get("valid_count")
+        lag_h = sli.get("freshness_lag_hours")
+        origin_age = sli.get("origin_observation_age_hours")
+        wall_fresh = bool(sli.get("wall_clock_fresh"))
+        origin_fresh = bool(sli.get("origin_slot_fresh"))
+        eligible = bool(sli.get("eligible_for_w3_ml"))
+
+        lag_valid = (
+            lag_h is not None
+            and not isinstance(lag_h, bool)
+            and isinstance(lag_h, (int, float))
+            and math.isfinite(float(lag_h))
+            and 0.0 <= float(lag_h) <= float(max_freshness_lag_hours) + 1e-6
+        )
+        origin_valid = (
+            origin_age is not None
+            and not isinstance(origin_age, bool)
+            and isinstance(origin_age, int)
+            and 0 <= origin_age <= MAX_OBSERVATION_AGE_HOURS
+        )
+        count_ok = (
+            valid_cnt is not None
+            and not isinstance(valid_cnt, bool)
+            and isinstance(valid_cnt, int)
+            and valid_cnt >= min_valid_count
+        )
+
+        if eligible and wall_fresh and origin_fresh and lag_valid and origin_valid and count_ok:
+            ready_stations.append(sid)
+            per_station_verdicts[sid] = {
+                "status": "passed",
+                "reason": "ml_history_ready",
+                "valid_count": valid_cnt,
+                "freshness_lag_hours": float(lag_h),
+                "origin_observation_age_hours": origin_age,
+                "eligible_for_w3_ml": True,
+            }
+        elif wall_fresh and origin_fresh and lag_valid and origin_valid and isinstance(valid_cnt, int) and valid_cnt > 0 and not count_ok:
+            warmup_stations.append(sid)
+            per_station_verdicts[sid] = {
+                "status": "blocked_warmup",
+                "reason": f"insufficient_24h_history:{valid_cnt}<{min_valid_count}",
+                "valid_count": valid_cnt,
+                "freshness_lag_hours": float(lag_h),
+                "origin_observation_age_hours": origin_age,
+                "eligible_for_w3_ml": False,
+            }
+        else:
+            failing_stations.append(sid)
+            if lag_h is None or not lag_valid:
+                reason = "stale_or_missing_latest_observation"
+            elif not wall_fresh or not origin_fresh or not origin_valid:
+                reason = "freshness_policy_not_met"
+            elif not count_ok:
+                reason = "insufficient_24h_history"
+            else:
+                reason = "not_eligible_for_w3_ml"
+            per_station_verdicts[sid] = {
+                "status": "failed",
+                "reason": reason,
+                "valid_count": valid_cnt,
+                "freshness_lag_hours": lag_h,
+                "origin_observation_age_hours": origin_age,
+                "eligible_for_w3_ml": False,
+            }
+
+    if len(ready_stations) == len(targets) and not failing_stations and not warmup_stations:
+        ml_readiness_status = "passed"
+        ml_history_ready = True
+    elif not failing_stations and len(warmup_stations) > 0:
+        ml_readiness_status = "blocked_warmup"
+        ml_history_ready = False
+    else:
+        ml_readiness_status = "failed"
+        ml_history_ready = False
+
+    return {
+        "schema_version": "w6c2b2a.collector_readiness.v1",
+        "expected_stations": list(targets),
+        "ingestion_status": ingestion_status,
+        "ingestion_success": ingestion_status == "passed",
+        "ml_readiness_status": ml_readiness_status,
+        "ml_history_ready": ml_history_ready,
+        "ready_station_count": len(ready_stations),
+        "warmup_station_count": len(warmup_stations),
+        "failing_station_count": len(failing_stations),
+        "ready_stations": ready_stations,
+        "warmup_stations": warmup_stations,
+        "failing_stations": failing_stations,
+        "per_station_verdicts": per_station_verdicts,
+    }
 
 
 __all__ = [
@@ -447,5 +600,6 @@ __all__ = [
     "backfill_aqx_p13_payload_once",
     "collect_aqx_p432_live_once",
     "collect_aqx_p432_payload_once",
+    "evaluate_collector_readiness",
     "make_store_from_cli_args",
 ]

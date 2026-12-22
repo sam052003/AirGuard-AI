@@ -17,6 +17,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi.testclient import TestClient
 
@@ -442,6 +443,102 @@ class TestW6c2bPostgresRealIntegration(unittest.TestCase):
         self.assertEqual(r_dead.status_code, 503)
         self.assertEqual(r_dead.json()["reason"], "hourly_store_connection_failed")
         self.assertNotIn(bad_pw, r_dead.text)
+
+    def test_least_privilege_three_role_separation_on_real_postgres(self) -> None:
+        """W6c2b2a Task C：於真實 PostgreSQL 16 驗證三組最小權限角色（Migrator / Collector / API Read-Only）權限邊界。"""
+        parsed = urlsplit(TEST_PG_URL)
+        host_port = f"{parsed.hostname}:{parsed.port or 5432}"
+        coll_pw = "CollectorRolePw_CI_123"
+        ro_pw = "ReaderRolePw_CI_456"
+
+        def _setup_roles(conn: Any) -> None:
+            with conn.cursor() as cur:
+                # 冪等建立測試用最小權限角色
+                cur.execute(
+                    """
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'airguard_collector_ci') THEN
+                            CREATE ROLE airguard_collector_ci LOGIN PASSWORD 'CollectorRolePw_CI_123';
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'airguard_reader_ci') THEN
+                            CREATE ROLE airguard_reader_ci LOGIN PASSWORD 'ReaderRolePw_CI_456';
+                        END IF;
+                    END
+                    $$;
+                    """
+                )
+                cur.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+                cur.execute("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM airguard_collector_ci, airguard_reader_ci")
+                cur.execute("GRANT USAGE ON SCHEMA public TO airguard_collector_ci, airguard_reader_ci")
+                # Collector 角色：可 SELECT/INSERT/DELETE 觀測與稽核表，無 CREATE/DROP DDL 權限
+                cur.execute("GRANT SELECT, INSERT, DELETE ON TABLE hourly_pm25_observations TO airguard_collector_ci")
+                cur.execute("GRANT SELECT, INSERT, DELETE ON TABLE hourly_ingest_audit TO airguard_collector_ci")
+                cur.execute("GRANT SELECT ON TABLE hourly_store_schema_migrations TO airguard_collector_ci")
+                cur.execute("GRANT USAGE, SELECT ON SEQUENCE hourly_pm25_observations_arrival_seq_seq TO airguard_collector_ci")
+                cur.execute("GRANT USAGE, SELECT ON SEQUENCE hourly_ingest_audit_audit_id_seq TO airguard_collector_ci")
+                # API Reader 角色：僅可 SELECT 觀測與遷移表，不可 INSERT/DELETE 或存取稽核表／DDL
+                cur.execute("GRANT SELECT ON TABLE hourly_pm25_observations TO airguard_reader_ci")
+                cur.execute("GRANT SELECT ON TABLE hourly_store_schema_migrations TO airguard_reader_ci")
+
+        self.store._run_with_connection(_setup_roles, transactional=True)
+
+        coll_dsn = urlunsplit(("postgresql", f"airguard_collector_ci:{coll_pw}@{host_port}", parsed.path, parsed.query, ""))
+        ro_dsn = urlunsplit(("postgresql", f"airguard_reader_ci:{ro_pw}@{host_port}", parsed.path, parsed.query, ""))
+
+        coll_store = PostgresHourlyObservationStore(coll_dsn, allow_insecure_local=True, lazy_init=True, auto_migrate=False)
+        ro_store = PostgresHourlyObservationStore(ro_dsn, allow_insecure_local=True, lazy_init=True, auto_migrate=False)
+        try:
+            obs_dt = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+            rec = {
+                "source_id": "AQX_P_432",
+                "station_id": "32",
+                "pollutant": "PM2.5",
+                "value_ug_m3": 23.5,
+                "unit": "μg/m³",
+                "quality_flag": "ok",
+                "observed_at_utc": obs_dt.isoformat(),
+                "published_at_utc": obs_dt.isoformat(),
+                "retrieved_at_utc": (obs_dt + timedelta(minutes=5)).isoformat(),
+                "available_at_utc": (obs_dt + timedelta(minutes=5)).isoformat(),
+                "averaging_window": "hourly",
+            }
+            # 1) Collector 角色（auto_migrate=False）：可正常寫入、使用 pg_advisory_xact_lock 與清理，但無法執行 DDL
+            up = coll_store.upsert_observations([rec])
+            self.assertEqual(up["inserted"], 1)
+            self.assertEqual(coll_store.prune_older_than(datetime(2020, 1, 1, tzinfo=UTC)), 0)
+            self.assertEqual(coll_store.prune_audit_older_than(datetime(2020, 1, 1, tzinfo=UTC)), 0)
+
+            # Collector 嘗試執行未授權建表 DDL 必須遭 PostgreSQL 拒絕
+            def _try_ddl(conn: Any) -> None:
+                with conn.cursor() as cur:
+                    cur.execute("CREATE TABLE unauthorized_ddl_test (id INT)")
+
+            with self.assertRaises(HourlyStoreUnavailableError) as cm_ddl:
+                coll_store._run_with_connection(_try_ddl, transactional=True)
+            self.assertNotIn(coll_pw, str(cm_ddl.exception))
+
+            # 2) API Read-Only 角色（auto_migrate=False）：可正常查詢觀測與計算 SLI，但 INSERT／DELETE／讀稽核表皆遭拒且不洩露密碼
+            rows = ro_store.query_observations("32", start_at_utc=obs_dt, end_at_utc=obs_dt)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["value_ug_m3"], 23.5)
+            sli = ro_store.compute_freshness_sli("32", as_of_utc=obs_dt + timedelta(minutes=10))
+            self.assertEqual(sli["valid_count"], 1)
+
+            with self.assertRaises(HourlyStoreUnavailableError) as cm_ins:
+                ro_store.upsert_observations([rec])
+            self.assertNotIn(ro_pw, str(cm_ins.exception))
+
+            with self.assertRaises(HourlyStoreUnavailableError) as cm_del:
+                ro_store.prune_older_than(datetime(2020, 1, 1, tzinfo=UTC))
+            self.assertNotIn(ro_pw, str(cm_del.exception))
+
+            with self.assertRaises(HourlyStoreUnavailableError) as cm_aud:
+                ro_store.get_audit_log(limit=10)
+            self.assertNotIn(ro_pw, str(cm_aud.exception))
+        finally:
+            coll_store.close()
+            ro_store.close()
 
 
 if __name__ == "__main__":
