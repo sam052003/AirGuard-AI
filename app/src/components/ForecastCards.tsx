@@ -5,17 +5,96 @@ import { AlertTriangle, Cpu } from "lucide-react";
 import type { DataMode, ForecastResponse } from "@/types/api";
 import { formatTaipeiDateTime } from "@/lib/format";
 
+const MODEL_NOT_DEPLOYED_REASONS = new Set([
+  "model_bundle_missing",
+  "ml_runtime_not_installed",
+  "model_manifest_sha256_required",
+  "model_manifest_sha256_invalid_format",
+  "model_parent_manifest_sha256_invalid_format",
+  "model_bundle_untrusted",
+  "model_bundle_incomplete_taichung6",
+  "model_runtime_incompatible",
+  "missing_model",
+]);
+
+const DATA_FRESHNESS_OR_HISTORY_REASONS = new Set([
+  "stale_observations",
+  "insufficient_history",
+  "no_recent_valid_observations",
+  "pm25_history_unavailable",
+  "invalid_observations",
+  "contract_validation_failed",
+  "hourly_store_unavailable",
+  "hourly_store_connection_failed",
+]);
+
 interface ForecastCardsProps {
   forecastResponse: ForecastResponse | null;
   loading: boolean;
   mode?: DataMode;
   moenvReady?: boolean;
+  modelBundleReady?: boolean;
+  liveMonitoringOk?: boolean;
 }
 
-export function ForecastCards({ forecastResponse, loading, mode, moenvReady }: ForecastCardsProps) {
+function getUnavailableHeading(params: {
+  isLive: boolean;
+  moenvReady?: boolean;
+  modelBundleReady?: boolean;
+  liveMonitoringOk?: boolean;
+  reason: string;
+}): string {
+  const { isLive, moenvReady, modelBundleReady, liveMonitoringOk, reason } = params;
+  const reasonLabel = reason || "unavailable";
+
+  // 1) 模型已載入（modelBundleReady=true）且非模型缺失原因：絕不可誤報「真實 ML 預測仍未部署」
+  if (modelBundleReady === true && !MODEL_NOT_DEPLOYED_REASONS.has(reason)) {
+    if (DATA_FRESHNESS_OR_HISTORY_REASONS.has(reason)) {
+      return `模型已載入，但資料過期或歷史觀測不足，目前預測不可用（${reasonLabel}）`;
+    }
+    return `模型已載入，但目前預測不可用（${reasonLabel}）`;
+  }
+
+  // 2) Live 模式且明確模型未就緒（modelBundleReady=false 或回傳模型缺失／未鎖定錯誤碼）
+  const explicitlyModelMissing =
+    modelBundleReady === false || MODEL_NOT_DEPLOYED_REASONS.has(reason);
+  if (isLive && explicitlyModelMissing && !DATA_FRESHNESS_OR_HISTORY_REASONS.has(reason)) {
+    if (liveMonitoringOk === true || (liveMonitoringOk === undefined && moenvReady === true)) {
+      return `官方監測正常、真實 ML 預測仍未部署（${reasonLabel}）`;
+    }
+    return `真實 ML 預測仍未部署（${reasonLabel}）`;
+  }
+
+  // 3) 其他一般資料過期或暫時性失敗
+  if (DATA_FRESHNESS_OR_HISTORY_REASONS.has(reason)) {
+    return `近期逐時資料過期或不足，目前無法產出 1／3／6h PM2.5 預測（${reasonLabel}）`;
+  }
+  return `目前無法產出 1／3／6h PM2.5 模型預測（${reasonLabel}）`;
+}
+
+export function ForecastCards({
+  forecastResponse,
+  loading,
+  mode,
+  moenvReady,
+  modelBundleReady,
+  liveMonitoringOk,
+}: ForecastCardsProps) {
   const forecasts = forecastResponse?.forecasts ?? [];
   const isUnavailable = !forecastResponse || forecastResponse.status === "unavailable" || forecasts.length === 0;
-  const isLiveNoModel = (mode === "live" || forecastResponse?.data_mode === "live") && isUnavailable;
+  const isLive = mode === "live" || forecastResponse?.data_mode === "live";
+  const reason = forecastResponse?.reason || "";
+  const unavailableHeading = getUnavailableHeading({
+    isLive,
+    moenvReady,
+    modelBundleReady,
+    liveMonitoringOk,
+    reason,
+  });
+  const defaultLimitation =
+    modelBundleReady === true
+      ? "模型已載入，但因資料過期、歷史不足或暫時性推論異常無法輸出預測；絕不以合成資料、當下／歷史濃度或 LLM 補造未來預測值。"
+      : "模型封包尚未載入或歷史資料不足，絕不以合成資料、當下／歷史濃度或 LLM 補造未來預測值。";
 
   return (
     <section
@@ -53,22 +132,14 @@ export function ForecastCards({ forecastResponse, loading, mode, moenvReady }: F
         >
           <div className="flex items-center gap-2 font-semibold">
             <AlertTriangle className="h-4 w-4 text-amber-700" aria-hidden="true" />
-            <span>
-              {isLiveNoModel && moenvReady
-                ? `官方監測正常、真實 ML 預測仍未部署（${forecastResponse?.reason || "unavailable"}）`
-                : `目前無法產出 1／3／6h PM2.5 模型預測（${forecastResponse?.reason || "unavailable"}）`}
-            </span>
+            <span>{unavailableHeading}</span>
           </div>
           <ul className="mt-2 list-disc space-y-1 pl-4">
-            {(
-              forecastResponse?.limitations?.length
-                ? forecastResponse.limitations
-                : [
-                    "真實 W3 模型封包尚未部署或近期逐時歷史不足，絕不以合成資料、當下／歷史濃度或 LLM 補造未來預測值。",
-                  ]
-            ).map((lim, i) => (
-              <li key={i}>{lim}</li>
-            ))}
+            {(forecastResponse?.limitations?.length ? forecastResponse.limitations : [defaultLimitation]).map(
+              (lim, i) => (
+                <li key={i}>{lim}</li>
+              ),
+            )}
           </ul>
         </div>
       ) : (

@@ -1,6 +1,6 @@
 # 測試
 
-本專案包含 **Python 後端 150 項離線單元／整合測試（另有 CI 暫時性 PostgreSQL 16 `[ml-cpu,postgres]` 整合測試 5 項，合計 155 項）** 與 **Next.js 前端 Vitest 元件／組態／Live-first／競態測試（26 項）＋ Playwright E2E 測試（6 組涵蓋 Live-first、Live 失敗不回退、桌面／手機、正常／失效與延遲競態防護）**，全部 CI 測試均使用合成資料與假金鑰，絕不讀取本機真實 `.env` 或 `data/raw/`。
+本專案包含 **Python 後端 150 項離線單元／整合測試（另有 CI 暫時性 PostgreSQL 16 `[ml-cpu,postgres]` 整合測試 5 項，合計 155 項）** 與 **Next.js 前端 Vitest 元件／組態／Live-first／競態測試（30 項）＋ Playwright E2E 測試（6 組涵蓋 Live-first、Live 失敗不回退、桌面／手機、正常／失效與延遲競態防護）**，全部 CI 測試均使用合成資料與假金鑰，絕不讀取本機真實 `.env` 或 `data/raw/`。
 
 ## 1. Python 測試（`tests/`，共 150 項離線 ＋ 5 項 CI PostgreSQL 16 整合＝155 項）
 
@@ -21,7 +21,7 @@
 
 ## 2. Web 前端測試（`app/`）
 
-- **Vitest + React Testing Library**（`backendConfig.test.ts` 10 項 ＋ `Dashboard.test.tsx` 11 項 ＋ `RaceCondition.test.tsx` 5 項，共 26 項）：驗證 Vercel fail-closed 上游 URL 解析（禁止回退 `127.0.0.1`、拒絕非 HTTPS／私網／帳密 URL）、`/api/v1/[...path]` fallback Route Handler 回傳 `503 backend_not_configured` 與零密鑰洩漏、POST 64 KiB `Content-Length` 快速拒絕與無 `Content-Length` 有界串流提前中止回 `413`、**Live-first 首次載入預設正式模式與「官方監測正常、真實 ML 預測仍未部署」誠實提示、Live 503 絕不自動回退合成示範**、合成示範橫幅、離線與 `Backend Not Configured` 警示、官方 AQI 與觀測 PM2.5 分離、過期 AQI 降級、503 不可用狀態、1/3/6h 離散卡片與反插值聲明、缺值不補 0、2h 部分覆蓋估算、Rule-only Agent Tool Trace 展開，以及 **Deferred-Promise 亂序競態防護**（舊 Synthetic 回覆絕不覆寫 Live 模式、舊測站回覆絕不覆寫新測站、Activity/Agent 切換情境立即丟棄過期回覆）。
+- **Vitest + React Testing Library**（`backendConfig.test.ts` 10 項 ＋ `Dashboard.test.tsx` 14 項 ＋ `RaceCondition.test.tsx` 6 項，共 30 項）：驗證 Vercel fail-closed 上游 URL 解析（禁止回退 `127.0.0.1`、拒絕非 HTTPS／私網／帳密 URL）、`/api/v1/[...path]` fallback Route Handler 回傳 `503 backend_not_configured` 與零密鑰洩漏、POST 64 KiB `Content-Length` 快速拒絕與無 `Content-Length` 有界串流提前中止回 `413`、**Live-first 首次載入預設正式模式、分離 MOENV 金鑰設定與個別資料集查詢失敗提示、依 `model_bundle_ready` 與 API 原因區分模型未部署／`stale_observations` 過期／暫時性推論失敗、Live 503 絕不自動回退合成示範**、合成示範橫幅、離線與 `Backend Not Configured` 警示、官方 AQI 與觀測 PM2.5 分離、過期 AQI 降級、503 不可用狀態、1/3/6h 離散卡片與反插值聲明、缺值不補 0、2h 部分覆蓋估算、Rule-only Agent Tool Trace 展開，以及 **Deferred-Promise 亂序競態防護**（舊 Synthetic 回覆絕不覆寫 Live 模式、舊測站回覆絕不覆寫新測站、Activity/Agent 切換情境立即丟棄過期回覆）。
 - **Playwright E2E**（`app/e2e/dashboard.spec.ts`，6 組情境）：串接真實 FastAPI（`--mode synthetic_demo`）與 Next.js 正式建置伺服器，驗證 **Live-first 首次載入 MOENV 官方資料＋缺失 W3 ML 降級＋手動切換 Demo ↔ Live＋重新整理回復 Live**、**Live API 無金鑰／失敗絕不自動回退合成示範**、桌面（`1440×900`）合成示範主流程、四大失敗路徑（MOENV 503 失效、缺少 W3 模型含 `0%` 未來覆蓋、官方 AQI 過期、`>6h` `out_of_horizon`）、手機（`390×844`）Live 與 Demo 雙模式無水平爆版及降級顯示，以及瀏覽器實測延遲 700ms 亂序競態防護。
 
 執行：`npm.cmd --prefix app test` 與 `npm.cmd --prefix app run test:e2e`。

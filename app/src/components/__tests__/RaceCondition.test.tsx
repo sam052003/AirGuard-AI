@@ -409,6 +409,89 @@ describe("Live-first Default, Fail-Closed Degradation & Async Race Condition Gua
     expect(mockFetchHealth).not.toHaveBeenCalledWith("synthetic_demo", expect.anything());
   });
 
+  it("reports per-dataset failure and loaded-model stale forecast truthfully when moenv_ready=true and model_bundle_ready=true", async () => {
+    mockFetchHealth.mockResolvedValue(
+      makeHealth("live", { moenvReady: true, modelReady: true, hourlyStoreConfigured: true }),
+    );
+    mockFetchStations.mockResolvedValue(makeStations("live"));
+    mockFetchAqi.mockResolvedValue({
+      httpStatus: 503,
+      offline: false,
+      aborted: false,
+      errorMessage: null,
+      data: {
+        status: "unavailable",
+        data_mode: "live",
+        is_synthetic: false,
+        official_aqi: null,
+        official_guidance: null,
+        sources: [],
+        limitations: ["AQX_P_432 上游暫時逾時。"],
+        trace_id: "aqi-live-upstream-fail",
+      },
+    });
+    mockFetchHistory.mockResolvedValue({
+      httpStatus: 503,
+      offline: false,
+      aborted: false,
+      errorMessage: null,
+      data: {
+        status: "unavailable",
+        data_mode: "live",
+        is_synthetic: false,
+        station_id: "32",
+        averaging_window: "hourly",
+        unit: "μg/m³",
+        observations: [],
+        quality: { slots: 0, ok: 0, missing: 0, invalid: 0, valid_ratio: null },
+        sources: [],
+        limitations: ["AQX_P_13 上游暫時不可用。"],
+        trace_id: "hist-live-upstream-fail",
+      },
+    });
+    mockPostForecast.mockResolvedValue({
+      httpStatus: 503,
+      offline: false,
+      aborted: false,
+      errorMessage: null,
+      data: {
+        status: "unavailable",
+        reason: "stale_observations",
+        data_mode: "live",
+        is_synthetic: false,
+        station_id: "32",
+        origin_at_utc: "2026-12-22T03:00:00+00:00",
+        forecasts: [],
+        sources: [],
+        limitations: ["最新有效觀測超過 2 小時新鮮度門檻，不產出預測。"],
+        trace_id: "fc-live-stale",
+      },
+    });
+    mockPostActivityEstimate.mockResolvedValue(makeActivity("32", "live", null));
+
+    render(<DashboardClient />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("live-upstream-degraded-notice")).toBeInTheDocument();
+      expect(screen.getByTestId("forecast-unavailable-state")).toBeInTheDocument();
+    });
+
+    // 1) 絕不宣稱 AQX_P_07/432/13 全部正常，並明確列出失敗之資料集
+    expect(screen.getByTestId("live-moenv-config-badge")).toHaveTextContent(
+      "已設定（個別資料依實際查詢結果判斷）",
+    );
+    expect(screen.getByTestId("live-upstream-degraded-notice")).toHaveTextContent("AQX_P_432 AQI");
+    expect(screen.getByTestId("live-upstream-degraded-notice")).toHaveTextContent("AQX_P_13 歷史 PM2.5");
+    expect(screen.getByTestId("live-mode-banner")).not.toHaveTextContent("官方監測正常");
+
+    // 2) model_bundle_ready=true + stale_observations：絕不可誤報「真實 ML 預測仍未部署」
+    const fcAlert = screen.getByTestId("forecast-unavailable-state");
+    expect(fcAlert).toHaveTextContent("模型已載入，但資料過期或歷史觀測不足，目前預測不可用（stale_observations）");
+    expect(fcAlert).not.toHaveTextContent("真實 ML 預測仍未部署");
+    expect(screen.queryByTestId("forecast-card-1h")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("synthetic-demo-banner")).not.toBeInTheDocument();
+  });
+
   it("never overwrites Live Mode UI when an older Synthetic Demo response arrives late after toggling Live -> Demo -> Live", async () => {
     const slowSyntheticAqi = createDeferred<ApiResult<AqiResponse>>();
     const slowSyntheticFc = createDeferred<ApiResult<ForecastResponse>>();
