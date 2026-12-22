@@ -316,7 +316,8 @@ class TestW6c2b2bNoInstallPrep(unittest.TestCase):
         self.assertTrue(roadmap_path.is_file())
         roadmap_text = roadmap_path.read_text(encoding="utf-8")
         for token in (
-            "real_w3_linux_py312_abi_parity=blocked",
+            "real_w3_linux_py312_abi_parity=passed",
+            "51063903844",
             "vercel_real_ml_function_size=not_run",
             "actual_real_w3_model_bytes_present",
             "Owner Approval Checklist",

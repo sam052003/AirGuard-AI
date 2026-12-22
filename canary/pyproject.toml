@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "airguard-ai-w6-realml-g2-canary"
+version = "0.3.0"
+description = "AirGuard AI W6-RealML-G2 隔離 Vercel ML Canary（僅供獨立 Canary 專案使用，與根目錄 Lite pyproject.toml 完全隔離）"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "python-dotenv==1.2.4",
+    "fastapi==0.142.2",
+    "uvicorn==0.54.0",
+    "httpx==0.28.1",
+    "numpy==2.4.4",
+    "scipy==1.17.1",
+    "scikit-learn==1.7.2",
+    "joblib==1.5.3",
+    "threadpoolctl==3.8.0",
+    "xgboost-cpu==3.2.0; platform_system == 'Linux'",
+    "xgboost==3.2.0; platform_system != 'Linux'",
+]
+
+[tool.vercel]
+entrypoint = "api.index:app"
