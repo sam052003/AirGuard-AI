@@ -26,6 +26,7 @@ from airguard.api.app import create_app
 from airguard.api.service import AirGuardAPIService
 from airguard.hourly_collector import (
     TAICHUNG_6_STATION_IDS,
+    assess_six_station_42_feature_readiness,
     backfill_aqx_p13_payload_once,
     collect_aqx_p432_payload_once,
     evaluate_collector_readiness,
@@ -555,6 +556,148 @@ class TestW6c2bPostgresRealIntegration(unittest.TestCase):
         finally:
             coll_store.close()
             ro_store.close()
+
+    def test_g3_six_station_42_feature_readiness_idempotency_and_retention_on_real_postgres(self) -> None:
+        """W6-RealML-G3：於真實 PostgreSQL 16 驗證六站 warmup → 6h+ → 169h 42 維因果特徵就緒、冪等重收與 168h/30d 清理。"""
+        origin = datetime(2026, 12, 10, 14, 0, tzinfo=UTC)
+        as_of = origin + timedelta(minutes=20)
+
+        def _snap(obs_utc: datetime, val: float) -> dict[str, Any]:
+            taipei = (obs_utc + timedelta(hours=8)).strftime("%Y/%m/%d %H:%M:%S")
+            return {
+                "records": [
+                    {
+                        "siteid": sid,
+                        "sitename": f"站{sid}",
+                        "county": "臺中市",
+                        "aqi": "120",
+                        "pm2.5": f"{val:.1f}",
+                        "pm2.5_avg": "65.0",
+                        "publishtime": taipei,
+                    }
+                    for sid in TAICHUNG_6_STATION_IDS
+                ]
+            }
+
+        # 1) 初期 3 小時（< 6 筆）-> blocked_warmup
+        for h_back in (2, 1, 0):
+            obs = origin - timedelta(hours=h_back)
+            r = collect_aqx_p432_payload_once(_snap(obs, 19.0 + h_back), self.store, retrieved_at_utc=obs + timedelta(minutes=10))
+            self.assertEqual(r["upsert"]["inserted"], 6)
+        v_warm = assess_six_station_42_feature_readiness(self.store, as_of_utc=as_of)
+        self.assertEqual(v_warm["overall_status"], "blocked_warmup")
+        self.assertFalse(v_warm["all_stations_42_features_ready"])
+
+        # 2) 重複收集同一時槽 -> 完全冪等去重（inserted=0, deduplicated=6）
+        dup = collect_aqx_p432_payload_once(_snap(origin, 19.0), self.store, retrieved_at_utc=origin + timedelta(minutes=15))
+        self.assertEqual(dup["upsert"]["inserted"], 0)
+        self.assertEqual(dup["upsert"]["deduplicated"], 6)
+
+        # 3) 補滿 8 小時 -> ready_with_missing_long_lags（缺 lag_48h/lag_168h，不補 0 不前向填補）
+        for h_back in (7, 6, 5, 4, 3):
+            obs = origin - timedelta(hours=h_back)
+            collect_aqx_p432_payload_once(_snap(obs, 20.0 + h_back), self.store, retrieved_at_utc=obs + timedelta(minutes=10))
+        v_short = assess_six_station_42_feature_readiness(self.store, as_of_utc=as_of)
+        self.assertEqual(v_short["overall_status"], "ready_with_missing_long_lags")
+        self.assertTrue(v_short["all_stations_42_features_ready"])
+        self.assertEqual(v_short["per_station"]["32"]["long_lags_missing"], [48, 168])
+
+        # 4) 補齊 lag_12h/24h/48h/168h + 過舊 lag_169h/200h 資料 -> 驗證 12:20/12:59 非整點收集與回補之 168h 整點對齊清理
+        backfill_rows = []
+        for sid in TAICHUNG_6_STATION_IDS:
+            for h_back in (12, 24, 48, 168, 169, 200):
+                obs = origin - timedelta(hours=h_back)
+                backfill_rows.append(
+                    {
+                        "source_id": "AQX_P_13",
+                        "station_id": sid,
+                        "pollutant": "PM2.5",
+                        "value_ug_m3": 23.0,
+                        "unit": "μg/m³",
+                        "quality_flag": "ok",
+                        "observed_at_utc": obs.isoformat(),
+                        "published_at_utc": obs.isoformat(),
+                        "retrieved_at_utc": (obs + timedelta(hours=1)).isoformat(),
+                        "available_at_utc": (obs + timedelta(hours=1)).isoformat(),
+                        "averaging_window": "hourly",
+                    }
+                )
+        self.store.upsert_observations(backfill_rows)
+
+        # 5) 於非整點 14:20 UTC 透過 collect_aqx_p432_payload_once 執行 168h 清理 + 30d 稽核清理：
+        #    必須刪除 lag_169h 與 lag_200h（6×2=12 列），並完整保留 lag_168h 使 6/6 站維持 ready_full_lags
+        res_off20 = collect_aqx_p432_payload_once(
+            _snap(origin, 19.0),
+            self.store,
+            retrieved_at_utc=origin + timedelta(minutes=20),
+            prune_retention_hours=168,
+            prune_audit_retention_days=30,
+        )
+        self.assertEqual(res_off20["observation_prune_cutoff_utc"], (origin - timedelta(hours=168)).isoformat())
+        self.assertEqual(res_off20["pruned_rows"], 12)
+        self.assertEqual(res_off20["pruned_audit_rows"], 0)
+
+        v_full_20 = assess_six_station_42_feature_readiness(self.store, as_of_utc=origin + timedelta(minutes=20))
+        self.assertEqual(v_full_20["overall_status"], "ready_full_lags")
+        self.assertTrue(v_full_20["all_stations_full_169h_lags_ready"])
+        self.assertEqual(v_full_20["per_station"]["32"]["feature_coverage_ratio"], 1.0)
+        self.assertFalse(v_full_20["forward_fill_used"])
+        self.assertFalse(v_full_20["missing_filled_with_zero"])
+
+        # 6) 再補入 lag_169h 並於非整點 14:59 UTC 透過 backfill_aqx_p13_payload_once 執行 168h 清理：
+        #    驗證兩來源契約一致（僅刪 lag_169h，lag_168h 存活，且 14:59 寫入紀錄在 14:20 回放不可見）
+        self.store.upsert_observations(
+            [
+                {
+                    "source_id": "AQX_P_13",
+                    "station_id": sid,
+                    "pollutant": "PM2.5",
+                    "value_ug_m3": 18.5,
+                    "unit": "μg/m³",
+                    "quality_flag": "ok",
+                    "observed_at_utc": (origin - timedelta(hours=169)).isoformat(),
+                    "published_at_utc": (origin - timedelta(hours=169)).isoformat(),
+                    "retrieved_at_utc": (origin - timedelta(hours=168)).isoformat(),
+                    "available_at_utc": (origin - timedelta(hours=168)).isoformat(),
+                    "averaging_window": "hourly",
+                }
+                for sid in TAICHUNG_6_STATION_IDS
+            ]
+        )
+        ret_59 = origin + timedelta(minutes=59)
+        p13_bf = {
+            "records": [
+                {
+                    "SiteId": "32",
+                    "SiteName": "西屯",
+                    "ItemEngName": "PM2.5",
+                    "ItemUnit": "μg/m3",
+                    "MonitorDate": "2026-12-09",
+                    "MonitorValue00": "26.0",
+                }
+            ]
+        }
+        res_off59 = backfill_aqx_p13_payload_once(
+            p13_bf,
+            self.store,
+            retrieved_at_utc=ret_59,
+            prune_retention_hours=168,
+            prune_audit_retention_days=30,
+        )
+        self.assertEqual(res_off59["observation_prune_cutoff_utc"], (origin - timedelta(hours=168)).isoformat())
+        self.assertEqual(res_off59["pruned_rows"], 6)
+        v_full_59 = assess_six_station_42_feature_readiness(self.store, as_of_utc=ret_59)
+        self.assertEqual(v_full_59["overall_status"], "ready_full_lags")
+        self.assertTrue(v_full_59["all_stations_full_169h_lags_ready"])
+
+        # 驗證 as_of_utc 因果界線：14:59 寫入紀錄在 14:20 回放中不可見
+        asof_rows = self.store.query_observations(
+            "32",
+            start_at_utc=datetime(2026, 12, 8, 0, 0, tzinfo=UTC),
+            end_at_utc=origin,
+            as_of_utc=origin + timedelta(minutes=20),
+        )
+        self.assertTrue(all(r["available_at_utc"] <= (origin + timedelta(minutes=20)).isoformat() for r in asof_rows))
 
 
 if __name__ == "__main__":

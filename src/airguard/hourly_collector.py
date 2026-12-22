@@ -19,16 +19,29 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from .features import (
+    FEATURE_NAMES,
+    FEATURE_SCHEMA_VERSION,
+    PM25_LAGS_HOURS,
+    ROLLING_WINDOWS_HOURS,
+    extract_origin_features,
+)
 from .hourly_store import (
     DEFAULT_AUDIT_RETENTION_DAYS,
     DEFAULT_RETENTION_HOURS,
+    FRESHNESS_POLICY_ID,
     HOURLY_STORE_SCHEMA_VERSION,
     HourlyObservationStore,
     MAX_OBSERVATION_AGE_HOURS,
     MIN_AUDIT_RETENTION_DAYS,
     MIN_VALID_HISTORY_24H,
+    W3_FULL_LAG_LOOKBACK_SLOTS,
 )
-from .live_history import _parse_explicit_utc, aqi_record_to_hourly_pm25_observation
+from .live_history import (
+    _parse_explicit_utc,
+    aqi_record_to_hourly_pm25_observation,
+    build_sources_from_hourly_observations,
+)
 from .moenv import (
     MAX_VALID_PM25_UG_M3,
     MOENVClient,
@@ -44,9 +57,31 @@ from .moenv import (
 
 TAICHUNG_6_STATION_IDS: tuple[str, ...] = ("28", "29", "30", "31", "32", "88")
 COLLECTOR_SCHEMA_VERSION = "w6c2b.hourly_collector.v1"
+FEATURE_READINESS_SCHEMA_VERSION = "w6.realml_g3_feature_readiness.v1"
+SHORT_LAG_HOURS: tuple[int, ...] = (0, 1, 3, 6, 12, 24)
+LONG_LAG_HOURS: tuple[int, ...] = (48, 168)
 DEFAULT_P432_INGEST_VERSION = "w6c2b.collector.p432.v1"
 DEFAULT_P13_INGEST_VERSION = "w6c2b.collector.p13.v1"
 DEFAULT_MAX_P432_SNAPSHOT_AGE_HOURS = float(MAX_OBSERVATION_AGE_HOURS)
+
+
+def compute_observation_prune_cutoff_utc(
+    retrieved_at_utc: datetime | str,
+    retention_hours: int = DEFAULT_RETENTION_HOURS,
+) -> datetime:
+    """以 UTC 整點下界計算逐時觀測留存清理界線：`floor_utc_hour(retrieved_at_utc) - retention_hours`。
+
+    不變條件：
+    - `w3.features.v1` 於整點預測起點 `origin = floor_utc_hour(retrieved_at_utc)` 需讀取 `[origin-168h, origin]` 共 169 槽（含 `lag_168h`）。
+    - 在非整點（例如 `12:20 UTC` 或 `12:59 UTC`）執行收集／回補搭配 `retention_hours=168` 時，
+      對齊整點可確保 `origin - 168h` 絕不被提前刪除，同時嚴格清理 `origin - 169h` 及更舊觀測以防止無界成長。
+    - 30 天稽核日誌留存（`prune_audit_older_than`）仍維持獨立日數計算。
+    """
+    if isinstance(retention_hours, bool) or not isinstance(retention_hours, int) or retention_hours < DEFAULT_RETENTION_HOURS:
+        raise ValueError(f"prune_retention_hours 不可低於 {DEFAULT_RETENTION_HOURS} 小時")
+    ret_dt = _parse_explicit_utc(retrieved_at_utc, field_name="retrieved_at_utc")
+    origin_floor = ret_dt.replace(minute=0, second=0, microsecond=0)
+    return origin_floor - timedelta(hours=int(retention_hours))
 
 
 def _normalize_target_stations(station_ids: Sequence[str] | None) -> tuple[str, ...]:
@@ -224,11 +259,12 @@ def collect_aqx_p432_payload_once(
         max_valid_pm25_ug_m3=max_pm25,
     )
 
-    pruned_rows = (
-        store.prune_older_than(ret_dt - timedelta(hours=int(prune_retention_hours)))
+    obs_prune_cutoff = (
+        compute_observation_prune_cutoff_utc(ret_dt, int(prune_retention_hours))
         if prune_retention_hours is not None
-        else 0
+        else None
     )
+    pruned_rows = store.prune_older_than(obs_prune_cutoff) if obs_prune_cutoff is not None else 0
     pruned_audit_rows = (
         store.prune_audit_older_than(ret_dt - timedelta(days=int(prune_audit_retention_days)))
         if prune_audit_retention_days is not None
@@ -256,6 +292,7 @@ def collect_aqx_p432_payload_once(
         "rejected_pre_store_count": len(rejected_pre_store),
         "rejected_pre_store": rejected_pre_store,
         "upsert": upsert_res,
+        "observation_prune_cutoff_utc": obs_prune_cutoff.isoformat() if obs_prune_cutoff is not None else None,
         "pruned_rows": pruned_rows,
         "pruned_audit_rows": pruned_audit_rows,
         "per_station_freshness_sli": per_station_sli,
@@ -378,11 +415,12 @@ def backfill_aqx_p13_payload_once(
         max_valid_pm25_ug_m3=max_pm25,
     )
 
-    pruned_rows = (
-        store.prune_older_than(ret_dt - timedelta(hours=int(prune_retention_hours)))
+    obs_prune_cutoff = (
+        compute_observation_prune_cutoff_utc(ret_dt, int(prune_retention_hours))
         if prune_retention_hours is not None
-        else 0
+        else None
     )
+    pruned_rows = store.prune_older_than(obs_prune_cutoff) if obs_prune_cutoff is not None else 0
     pruned_audit_rows = (
         store.prune_audit_older_than(ret_dt - timedelta(days=int(prune_audit_retention_days)))
         if prune_audit_retention_days is not None
@@ -410,6 +448,7 @@ def backfill_aqx_p13_payload_once(
         "rejected_pre_store": rejected_pre_store,
         "intra_batch_duplicate_events": len(dup_log),
         "upsert": upsert_res,
+        "observation_prune_cutoff_utc": obs_prune_cutoff.isoformat() if obs_prune_cutoff is not None else None,
         "pruned_rows": pruned_rows,
         "pruned_audit_rows": pruned_audit_rows,
         "per_station_freshness_sli": per_station_sli,
@@ -591,15 +630,291 @@ def evaluate_collector_readiness(
     }
 
 
+def assess_station_42_feature_readiness(
+    store: HourlyObservationStore,
+    station_id: str,
+    *,
+    as_of_utc: datetime | str,
+    max_observation_age_hours: float = float(MAX_OBSERVATION_AGE_HOURS),
+    min_valid_history_24h: int = MIN_VALID_HISTORY_24H,
+) -> dict[str, Any]:
+    """真實從 `HourlyObservationStore` 組裝 W3 42 維嚴格因果特徵（`w3.features.v1`）並輸出可觀察覆蓋率／新鮮度／降級契約。
+
+    重要誠實邊界：
+    - 僅憑 PostgreSQL 連線成功絕不等於 Live ML Ready；本函式實際讀取 `[origin-168h, origin]`（169 槽）融合序列，
+      呼叫正式 `extract_origin_features()` 組裝 42 維向量並檢核：
+      1. 無任何未來洩漏（`observed_at_utc <= origin_at_utc` 且 `available_at_utc <= as_of_utc`）。
+      2. 缺值／長時距（如 `lag_48h`／`lag_168h`）一律維持 `NaN` 並標記 `lag_*_is_missing=1.0`，絕不 forward-fill 或補 0。
+      3. 嚴格區分 `failed`、`blocked_warmup`、`ready_with_missing_long_lags` 與 `ready_full_lags`。
+      4. 全程不觸碰密封 W3 Test，且不載入重型 ML 套件，可直接於 Lite＋Postgres 收集器環境執行。
+    """
+    sid = validate_station_id(station_id)
+    as_of_dt = _parse_explicit_utc(as_of_utc, field_name="as_of_utc")
+    origin_dt = as_of_dt.replace(minute=0, second=0, microsecond=0)
+    if (
+        isinstance(max_observation_age_hours, bool)
+        or not isinstance(max_observation_age_hours, (int, float))
+        or not math.isfinite(float(max_observation_age_hours))
+        or float(max_observation_age_hours) < 0.0
+    ):
+        raise ValueError("max_observation_age_hours 必須為非負有限數值")
+    if (
+        isinstance(min_valid_history_24h, bool)
+        or not isinstance(min_valid_history_24h, int)
+        or not (1 <= min_valid_history_24h <= 24)
+    ):
+        raise ValueError("min_valid_history_24h 必須為 1..24 的整數")
+
+    fused = store.get_fused_history(
+        sid,
+        origin_at_utc=origin_dt,
+        as_of_utc=as_of_dt,
+        hours=W3_FULL_LAG_LOOKBACK_SLOTS,
+    )
+    obs_rows = list(fused.get("observations") or [])
+    sources_list, source_breakdown = build_sources_from_hourly_observations(
+        obs_rows, default_retrieved_at_utc=as_of_dt.isoformat()
+    )
+
+    causal_series: dict[datetime, dict[str, Any]] = {}
+    contract_errors: list[str] = []
+    for row in obs_rows:
+        try:
+            obs_dt = _parse_explicit_utc(row.get("observed_at_utc"), field_name="observed_at_utc")
+        except ValueError:
+            contract_errors.append("invalid_observed_timestamp")
+            continue
+        if obs_dt > origin_dt:
+            contract_errors.append("future_observation_detected")
+            continue
+        if obs_dt in causal_series:
+            contract_errors.append("duplicate_slot_after_fusion")
+            continue
+        unit = str(row.get("unit") or "").strip().replace(" ", "")
+        if unit not in VALID_PM25_UNITS:
+            contract_errors.append(f"invalid_unit:{unit or 'empty'}")
+            continue
+        if str(row.get("averaging_window") or "").strip().lower() != "hourly":
+            contract_errors.append("invalid_averaging_window")
+            continue
+        causal_series[obs_dt] = dict(row)
+
+    feat_vec, avail = extract_origin_features(
+        causal_series,
+        origin_dt,
+        min_valid_history_24h=min_valid_history_24h,
+    )
+
+    # 驗證 42 維契約、缺值不補 0／不前向填補、以及週期時間特徵有限
+    if len(feat_vec) != len(FEATURE_NAMES) or len(feat_vec) != 42:
+        contract_errors.append(f"unexpected_feature_dim:{len(feat_vec)}")
+
+    lags_present = [int(h) for h in (avail.get("lags_present") or [])]
+    lags_present_set = set(lags_present)
+    lags_missing = [h for h in PM25_LAGS_HOURS if h not in lags_present_set]
+    short_lags_present = [h for h in SHORT_LAG_HOURS if h in lags_present_set]
+    long_lags_present = [h for h in LONG_LAG_HOURS if h in lags_present_set]
+    long_lags_missing = [h for h in LONG_LAG_HOURS if h not in lags_present_set]
+
+    n_lags = len(PM25_LAGS_HOURS)
+    missing_values_kept_nan = True
+    for i, lag_h in enumerate(PM25_LAGS_HOURS):
+        if lag_h not in lags_present_set:
+            if not math.isnan(feat_vec[i]) or feat_vec[n_lags + i] != 1.0:
+                missing_values_kept_nan = False
+                contract_errors.append(f"missing_lag_not_nan:{lag_h}")
+        else:
+            if not math.isfinite(feat_vec[i]) or feat_vec[n_lags + i] != 0.0:
+                contract_errors.append(f"present_lag_invalid:{lag_h}")
+
+    rolling_valid_counts: dict[str, int] = {}
+    roll_base = 2 * n_lags
+    for idx_w, w in enumerate(ROLLING_WINDOWS_HOURS):
+        cnt_val = feat_vec[roll_base + idx_w * 5 + 4]
+        rolling_valid_counts[f"{w}h"] = int(cnt_val) if math.isfinite(cnt_val) else 0
+
+    time_feats = feat_vec[-6:]
+    cyclical_time_valid = len(time_feats) == 6 and all(math.isfinite(v) for v in time_feats)
+    if not cyclical_time_valid:
+        contract_errors.append("invalid_cyclical_time_features")
+
+    non_nan_count = sum(1 for v in feat_vec if not math.isnan(v))
+    nan_count = len(feat_vec) - non_nan_count
+    feature_coverage_ratio = round(non_nan_count / len(feat_vec), 4) if feat_vec else 0.0
+
+    latest_valid_iso = avail.get("latest_valid_observed_at_utc")
+    origin_age_h = avail.get("observation_age_hours")
+    wall_lag_h: float | None = None
+    if isinstance(latest_valid_iso, str) and latest_valid_iso.strip():
+        latest_dt = _parse_explicit_utc(latest_valid_iso, field_name="latest_valid_observed_at_utc")
+        wall_lag_h = round((as_of_dt - latest_dt).total_seconds() / 3600.0, 3)
+
+    wall_clock_fresh = (
+        wall_lag_h is not None
+        and 0.0 <= wall_lag_h <= float(max_observation_age_hours) + 1e-6
+    )
+    origin_slot_fresh = (
+        origin_age_h is not None
+        and isinstance(origin_age_h, int)
+        and 0 <= origin_age_h <= int(math.floor(max_observation_age_hours + 1e-6))
+    )
+    valid_24h = int(avail.get("valid_history_24h") or 0)
+    has_lag_0h = bool(avail.get("has_lag_0h"))
+
+    if contract_errors:
+        status = "failed"
+        reason = f"feature_contract_error:{contract_errors[0]}"
+        ml_feature_ready = False
+    elif latest_valid_iso is None or valid_24h == 0:
+        status = "failed"
+        reason = "no_recent_valid_observations"
+        ml_feature_ready = False
+    elif not wall_clock_fresh or not origin_slot_fresh:
+        status = "failed"
+        reason = "stale_observations"
+        ml_feature_ready = False
+    elif valid_24h < min_valid_history_24h:
+        status = "blocked_warmup"
+        reason = f"insufficient_24h_history:{valid_24h}<{min_valid_history_24h}"
+        ml_feature_ready = False
+    elif long_lags_missing:
+        status = "ready_with_missing_long_lags"
+        reason = "ready_6_to_168h_missing_long_lags:" + ",".join(str(h) for h in long_lags_missing)
+        ml_feature_ready = True
+    else:
+        status = "ready_full_lags"
+        reason = "ready_full_169h_causal_lags"
+        ml_feature_ready = True
+
+    return {
+        "schema_version": FEATURE_READINESS_SCHEMA_VERSION,
+        "station_id": sid,
+        "as_of_utc": as_of_dt.isoformat(),
+        "origin_at_utc": origin_dt.isoformat(),
+        "lookback_slots_requested": W3_FULL_LAG_LOOKBACK_SLOTS,
+        "fused_slots_returned": len(obs_rows),
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "feature_count": len(feat_vec),
+        "feature_readiness_status": status,
+        "reason": reason,
+        "ml_feature_ready": ml_feature_ready,
+        "full_169h_lags_ready": status == "ready_full_lags",
+        "freshness_policy": FRESHNESS_POLICY_ID,
+        "latest_valid_observed_at_utc": latest_valid_iso,
+        "freshness_lag_hours": wall_lag_h,
+        "origin_observation_age_hours": origin_age_h,
+        "wall_clock_fresh": wall_clock_fresh,
+        "origin_slot_fresh": origin_slot_fresh,
+        "has_lag_0h": has_lag_0h,
+        "valid_history_24h": valid_24h,
+        "min_valid_history_24h": min_valid_history_24h,
+        "non_nan_feature_count": non_nan_count,
+        "nan_feature_count": nan_count,
+        "feature_coverage_ratio": feature_coverage_ratio,
+        "lags_present": lags_present,
+        "lags_missing": lags_missing,
+        "short_lags_present": short_lags_present,
+        "long_lags_present": long_lags_present,
+        "long_lags_missing": long_lags_missing,
+        "rolling_valid_counts": rolling_valid_counts,
+        "cyclical_time_features_valid": cyclical_time_valid,
+        "sources_used": [s["source_id"] for s in sources_list],
+        "source_breakdown": source_breakdown,
+        "conflict_count": len(fused.get("conflict_log") or []),
+        "contract_errors": contract_errors,
+        "forward_fill_used": False,
+        "missing_filled_with_zero": not missing_values_kept_nan,
+        "w3_test_split": "sealed_not_evaluated",
+        "db_connectivity_only_does_not_imply_live_ml_ready": True,
+    }
+
+
+def assess_six_station_42_feature_readiness(
+    store: HourlyObservationStore,
+    *,
+    as_of_utc: datetime | str,
+    station_ids: Sequence[str] = TAICHUNG_6_STATION_IDS,
+    max_observation_age_hours: float = float(MAX_OBSERVATION_AGE_HOURS),
+    min_valid_history_24h: int = MIN_VALID_HISTORY_24H,
+) -> dict[str, Any]:
+    """對臺中六站（28, 29, 30, 31, 32, 88）統一執行 42 維因果特徵組裝與新鮮度就緒驗證。"""
+    targets = _normalize_target_stations(station_ids)
+    as_of_dt = _parse_explicit_utc(as_of_utc, field_name="as_of_utc")
+    origin_dt = as_of_dt.replace(minute=0, second=0, microsecond=0)
+
+    per_station: dict[str, dict[str, Any]] = {}
+    full_ready: list[str] = []
+    degraded_long_lag_ready: list[str] = []
+    warmup: list[str] = []
+    failing: list[str] = []
+
+    for sid in targets:
+        st = assess_station_42_feature_readiness(
+            store,
+            sid,
+            as_of_utc=as_of_dt,
+            max_observation_age_hours=max_observation_age_hours,
+            min_valid_history_24h=min_valid_history_24h,
+        )
+        per_station[sid] = st
+        st_code = st["feature_readiness_status"]
+        if st_code == "ready_full_lags":
+            full_ready.append(sid)
+        elif st_code == "ready_with_missing_long_lags":
+            degraded_long_lag_ready.append(sid)
+        elif st_code == "blocked_warmup":
+            warmup.append(sid)
+        else:
+            failing.append(sid)
+
+    ready_all = len(full_ready) + len(degraded_long_lag_ready) == len(targets) and not failing and not warmup
+    if ready_all and not degraded_long_lag_ready:
+        overall_status = "ready_full_lags"
+    elif ready_all:
+        overall_status = "ready_with_missing_long_lags"
+    elif not failing and len(warmup) > 0:
+        overall_status = "blocked_warmup"
+    else:
+        overall_status = "failed"
+
+    return {
+        "schema_version": FEATURE_READINESS_SCHEMA_VERSION,
+        "as_of_utc": as_of_dt.isoformat(),
+        "origin_at_utc": origin_dt.isoformat(),
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "feature_count": len(FEATURE_NAMES),
+        "expected_stations": list(targets),
+        "overall_status": overall_status,
+        "all_stations_42_features_ready": ready_all,
+        "all_stations_full_169h_lags_ready": overall_status == "ready_full_lags",
+        "full_lags_ready_stations": full_ready,
+        "missing_long_lags_ready_stations": degraded_long_lag_ready,
+        "warmup_stations": warmup,
+        "failing_stations": failing,
+        "forward_fill_used": False,
+        "missing_filled_with_zero": False,
+        "w3_test_split": "sealed_not_evaluated",
+        "ml_live_verified": False,
+        "db_connectivity_only_does_not_imply_live_ml_ready": True,
+        "per_station": per_station,
+    }
+
+
 __all__ = [
     "COLLECTOR_SCHEMA_VERSION",
     "DEFAULT_MAX_P432_SNAPSHOT_AGE_HOURS",
     "DEFAULT_P13_INGEST_VERSION",
     "DEFAULT_P432_INGEST_VERSION",
+    "FEATURE_READINESS_SCHEMA_VERSION",
+    "LONG_LAG_HOURS",
+    "SHORT_LAG_HOURS",
     "TAICHUNG_6_STATION_IDS",
+    "assess_six_station_42_feature_readiness",
+    "assess_station_42_feature_readiness",
     "backfill_aqx_p13_payload_once",
     "collect_aqx_p432_live_once",
     "collect_aqx_p432_payload_once",
+    "compute_observation_prune_cutoff_utc",
     "evaluate_collector_readiness",
     "make_store_from_cli_args",
 ]

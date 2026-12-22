@@ -959,7 +959,7 @@ class AirGuardAPIService:
             request_forecast_origin_utc=forecast_origin_utc,
             trace_id=tid,
         )
-        hist_res = registry.execute("get_pm25_history", {"station_id": req.station_id, "hours": 48})
+        hist_res = registry.execute("get_pm25_history", {"station_id": req.station_id, "hours": 168})
         sources: list[dict[str, Any]] = self._extract_history_sources(hist_res)
         source_breakdown = hist_res.get("source_breakdown") if isinstance(hist_res.get("source_breakdown"), Mapping) else None
         if hist_res.get("status") != "ok":
@@ -1072,6 +1072,15 @@ class AirGuardAPIService:
                 f"預測起點已由伺服器時間（{server_time_utc.isoformat()}）對齊至已完成 UTC 整點時槽（{forecast_origin_utc.isoformat()}，偏移 {slot_lag_min:g} 分鐘）；"
                 "資料新鮮度仍嚴格依真實伺服器時間檢核，未以整點對齊掩蓋延遲。"
             )
+        feat_avail = fc_res.get("feature_availability") if isinstance(fc_res.get("feature_availability"), Mapping) else {}
+        if isinstance(feat_avail.get("lags_present"), list):
+            present_lags = {int(x) for x in feat_avail["lags_present"] if isinstance(x, int)}
+            missing_long = [h for h in (48, 168) if h not in present_lags]
+            if missing_long:
+                lag_labels = "、".join(f"lag_{h}h" for h in missing_long)
+                limitations.append(
+                    f"長時距歷史特徵（{lag_labels}）目前缺漏，已依 w3.features.v1 保留為 NaN 並標記缺值旗標（絕不前向填補或補 0）。"
+                )
         limitations.append("模型輸出為測站尺度逐時 PM2.5 預測（μg/m³），絕不等於官方未來 AQI；error_reference 為離線 Validation MAE，非校準預測區間。")
         app_status = "partial" if (has_delay_warning or len(forecasts_out) < len(set(req.horizons))) else "ok"
         return app_status_to_http_code(app_status), {
@@ -1226,7 +1235,7 @@ class AirGuardAPIService:
                 if lim not in limitations:
                     limitations.append(lim)
 
-        hist_res = registry.execute("get_pm25_history", {"station_id": req.station_id, "hours": 48})
+        hist_res = registry.execute("get_pm25_history", {"station_id": req.station_id, "hours": 168})
         sources = self._merge_sources(sources, self._extract_history_sources(hist_res))
         fc_res: dict[str, Any] = {"status": "unavailable", "forecasts": []}
         if hist_res.get("status") == "ok":

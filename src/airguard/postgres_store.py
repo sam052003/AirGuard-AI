@@ -22,6 +22,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .hourly_store import (
     HOURLY_STORE_SCHEMA_VERSION,
+    W3_FULL_LAG_LOOKBACK_SLOTS,
     HourlyStoreUnavailableError,
     _normalize_and_validate_store_record,
     compute_freshness_sli_from_fused,
@@ -128,6 +129,38 @@ def validate_and_harden_postgres_dsn(
         return urlunsplit((scheme, parsed.netloc, parsed.path, rebuilt_query, ""))
     except ValueError:
         raise HourlyStoreUnavailableError("hourly_store_invalid_dsn", "無法重建合法資料庫連線字串。") from None
+
+
+def classify_postgres_endpoint(dsn: str) -> dict[str, Any]:
+    """唯讀判別 PostgreSQL 連線端點型態（本機／遠端 TLS／Neon Direct vs Pooler），絕不輸出帳密或完整主機字串。"""
+    if not isinstance(dsn, str) or not dsn.strip():
+        return {"valid": False, "is_local": False, "is_neon_host": False, "is_neon_pooler": False, "sslmode": None}
+    try:
+        parsed = urlsplit(dsn.strip())
+        host = (parsed.hostname or "").strip().lower()
+        _ = parsed.port
+        query_pairs = dict(parse_qsl(parsed.query, keep_blank_values=False))
+    except ValueError:
+        return {"valid": False, "is_local": False, "is_neon_host": False, "is_neon_pooler": False, "sslmode": None}
+    if not host:
+        return {"valid": False, "is_local": False, "is_neon_host": False, "is_neon_pooler": False, "sslmode": None}
+    is_local = host in LOCAL_HOSTS
+    is_neon = host.endswith(".neon.tech") or ".neon.tech" in host
+    is_neon_pooler = is_neon and ("-pooler." in host or "-pooler" in host.split(".")[0])
+    sslmode = str(query_pairs.get("sslmode") or "").strip().lower() or None
+    return {
+        "valid": True,
+        "is_local": is_local,
+        "is_neon_host": is_neon,
+        "is_neon_pooler": is_neon_pooler,
+        "connection_mode": (
+            "local"
+            if is_local
+            else ("neon_pooled_tls" if is_neon_pooler else ("neon_direct_tls" if is_neon else "remote_tls"))
+        ),
+        "sslmode": sslmode,
+        "tls_required": (sslmode in SECURE_SSLMODES) if sslmode else (not is_local),
+    }
 
 
 POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
@@ -577,7 +610,7 @@ class PostgresHourlyObservationStore:
         sid = validate_station_id(station_id)
         origin_dt = _parse_explicit_utc(origin_at_utc, field_name="origin_at_utc")
         as_of_dt = _parse_explicit_utc(as_of_utc, field_name="as_of_utc")
-        lookback_hours = max(1, min(int(hours), 168))
+        lookback_hours = max(1, min(int(hours), W3_FULL_LAG_LOOKBACK_SLOTS))
         start_dt = origin_dt - timedelta(hours=lookback_hours - 1)
 
         raw_rows = self.query_observations(

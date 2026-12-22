@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -19,8 +19,8 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from airguard.hourly_collector import compute_observation_prune_cutoff_utc  # noqa: E402
 from airguard.hourly_store import (  # noqa: E402
-    DEFAULT_RETENTION_HOURS,
     HOURLY_STORE_SCHEMA_VERSION,
     SQLiteHourlyObservationStore,
 )
@@ -53,9 +53,8 @@ def main(argv: list[str] | None = None) -> int:
                 else datetime.now(UTC)
             )
             if args.prune_retention_hours is not None:
-                if args.prune_retention_hours < DEFAULT_RETENTION_HOURS:
-                    raise ValueError(f"retention 不可低於 {DEFAULT_RETENTION_HOURS} 小時")
-                pruned = store.prune_older_than(as_of_dt - timedelta(hours=args.prune_retention_hours))
+                cutoff = compute_observation_prune_cutoff_utc(as_of_dt, int(args.prune_retention_hours))
+                pruned = store.prune_older_than(cutoff)
             sli = (
                 store.compute_freshness_sli(args.station_id, as_of_utc=as_of_dt)
                 if args.station_id

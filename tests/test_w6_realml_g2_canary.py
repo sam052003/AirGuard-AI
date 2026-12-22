@@ -494,8 +494,9 @@ class TestW6RealMLG2Canary(unittest.TestCase):
         runbook = (REPO_ROOT / "docs" / "w6-realml-g2-canary-runbook.md").read_text(encoding="utf-8")
         for token in (
             "51063903844",
-            "vercel_real_ml_function_size=not_run",
-            "private_model_delivery=not_run",
+            "dpl_C5JwY72G3Gp9FtkkJkr3998Ekc1J",
+            "prj_pEg3Da7EuTTFwWIhxHFXbNM014Ll",
+            "244.11 MB",
             "ml_live_verified=not_run",
             "w3_test_split=sealed_not_evaluated",
             "2026-12-29",
