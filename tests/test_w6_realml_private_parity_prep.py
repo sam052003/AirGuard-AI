@@ -926,7 +926,9 @@ class TestW6RealMLPrivateParityPrep(unittest.TestCase):
         gates = (REPO_ROOT / "docs" / "w6c2b2a-release-gates.md").read_text(encoding="utf-8")
         self.assertIn("real-w3-private-validation-runbook.md", roadmap)
         self.assertIn("real-w3-private-verify.workflow.yml.example", roadmap)
-        self.assertIn("real_w3_linux_py312_abi_parity=blocked", roadmap)
+        self.assertIn("real_w3_linux_py312_abi_parity=passed", roadmap)
+        self.assertIn("51063903844", roadmap)
+        self.assertIn("vercel_real_ml_function_size=not_run", roadmap)
         self.assertIn("real-w3-private-validation-runbook.md", gates)
         self.assertIn("real-w3-private-verify.workflow.yml.example", gates)
 
