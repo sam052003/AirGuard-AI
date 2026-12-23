@@ -1,0 +1,189 @@
+# ==============================================================================
+# AirGuard AI W6-RealML-G3 Phase 2｜手動單次 AQX_P_432 逐時 PM2.5 收集工作流
+# ==============================================================================
+# 安全邊界：
+# - 本工作流僅限人工手動觸發（workflow_dispatch ONLY），嚴禁設定或啟用 schedule / cron。
+# - 使用最小權限 airguard_collector 角色（AIRGUARD_POSTGRES_AUTO_MIGRATE=false、強制 Neon Direct TLS）。
+# - 每次執行強制帶入 UTC 整點對齊之有界留存清理（168h 觀測保留完整 169 槽 / 30d 稽核留存）。
+# - 所有日誌、Job Summary 與 Artifacts 嚴禁輸出 API Key、資料庫密碼、DSN 或完整主機名稱。
+# ==============================================================================
+
+name: W6-RealML-G3 Manual AQX_P_432 Collector (No Schedule)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run_note:
+        description: "人工執行備註（僅作執行紀錄，不進行任何排程啟用）"
+        required: false
+        default: "g3_phase2_first_live_collect"
+      allow_cold_start_warmup:
+        description: "初期暖機模式（僅於 6/6 站皆成功寫入且最新<=2h 但尚缺 24h>=6 筆時允許以 exit 0 完成；仍明示 blocked_warmup 與 ml_history_ready=false）"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airguard-w6-realml-g3-manual-collector
+  cancel-in-progress: false
+
+jobs:
+  collect-hourly-pm25:
+    name: collect-hourly-pm25 (manual single-shot, no schedule)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Lite + Postgres constraints (no ML or CUDA needed for collector)
+        run: python -m pip install -c requirements.lock.txt -e ".[postgres]"
+
+      - name: Pre-flight verify secrets presence and Neon Direct TLS contract (no secret output)
+        env:
+          MOENV_API_KEY: ${{ secrets.MOENV_API_KEY }}
+          AIRGUARD_COLLECTOR_DATABASE_URL: ${{ secrets.AIRGUARD_COLLECTOR_DATABASE_URL }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          from airguard.postgres_store import classify_postgres_endpoint, validate_and_harden_postgres_dsn
+
+          moenv_ok = bool((os.environ.get("MOENV_API_KEY") or "").strip())
+          dsn = (os.environ.get("AIRGUARD_COLLECTOR_DATABASE_URL") or "").strip()
+          if not moenv_ok:
+              print("ERROR: missing_secret:MOENV_API_KEY", file=sys.stderr)
+              sys.exit(2)
+          if not dsn:
+              print("ERROR: missing_secret:AIRGUARD_COLLECTOR_DATABASE_URL", file=sys.stderr)
+              sys.exit(2)
+          validate_and_harden_postgres_dsn(dsn, allow_insecure_local=False)
+          ep = classify_postgres_endpoint(dsn)
+          if not ep.get("valid") or not ep.get("tls_required") or ep.get("is_local"):
+              print("ERROR: invalid_collector_endpoint_tls_policy", file=sys.stderr)
+              sys.exit(2)
+          if ep.get("is_neon_pooler"):
+              print("ERROR: collector_must_use_neon_direct_tls_not_pooler", file=sys.stderr)
+              sys.exit(2)
+          print(json.dumps({
+              "preflight": "passed",
+              "moenv_secret_present": True,
+              "collector_dsn_secret_present": True,
+              "connection_mode": ep.get("connection_mode"),
+              "tls_required": ep.get("tls_required"),
+              "is_neon_pooler": ep.get("is_neon_pooler"),
+              "scheduler_enabled": False,
+          }, indent=2))
+          PY
+
+      - name: Collect official AQX_P_432 hourly PM2.5 for Taichung 6 stations with bounded retention
+        env:
+          MOENV_API_KEY: ${{ secrets.MOENV_API_KEY }}
+          # 必須使用最小權限 airguard_collector 角色（無 DDL 權限、Neon Direct TLS、強制 sslmode=require）
+          AIRGUARD_COLLECTOR_DATABASE_URL: ${{ secrets.AIRGUARD_COLLECTOR_DATABASE_URL }}
+          AIRGUARD_POSTGRES_AUTO_MIGRATE: "false"
+        run: |
+          mkdir -p collector-artifacts
+          python scripts/w6c2b_hourly_collector.py \
+            --mode collect-once \
+            --live \
+            --postgres-dsn-env AIRGUARD_COLLECTOR_DATABASE_URL \
+            --stations 28,29,30,31,32,88 \
+            --max-snapshot-age-hours 2.0 \
+            --prune-retention-hours 168 \
+            --prune-audit-retention-days 30 \
+            --json-out collector-artifacts/hourly-collector-summary.json
+
+      - name: Verify exact 6-station ingestion_success AND ml_history_ready gate (28,29,30,31,32,88)
+        env:
+          ALLOW_WARMUP: ${{ inputs.allow_cold_start_warmup }}
+        run: |
+          WARMUP_FLAG=""
+          if [ "${ALLOW_WARMUP}" = "true" ]; then
+            WARMUP_FLAG="--allow-warmup-exit-zero"
+          fi
+          python scripts/w6c2b_hourly_collector.py \
+            --mode verify-readiness \
+            --stations 28,29,30,31,32,88 \
+            --readiness-input-json collector-artifacts/hourly-collector-summary.json \
+            --json-out collector-artifacts/hourly-readiness-verdict.json \
+            ${WARMUP_FLAG}
+
+      - name: Verify W3 42-feature causal assembly readiness directly from PostgreSQL (no forward-fill, no zero-fill)
+        env:
+          AIRGUARD_COLLECTOR_DATABASE_URL: ${{ secrets.AIRGUARD_COLLECTOR_DATABASE_URL }}
+          AIRGUARD_POSTGRES_AUTO_MIGRATE: "false"
+          ALLOW_WARMUP: ${{ inputs.allow_cold_start_warmup }}
+        run: |
+          WARMUP_FLAG=""
+          if [ "${ALLOW_WARMUP}" = "true" ]; then
+            WARMUP_FLAG="--allow-warmup-exit-zero"
+          fi
+          python scripts/w6c2b_hourly_collector.py \
+            --mode verify-42-features \
+            --postgres-dsn-env AIRGUARD_COLLECTOR_DATABASE_URL \
+            --stations 28,29,30,31,32,88 \
+            --max-snapshot-age-hours 2.0 \
+            --json-out collector-artifacts/hourly-42-feature-verdict.json \
+            ${WARMUP_FLAG}
+
+      - name: Write sanitized GitHub Step Summary (no secrets or DSN)
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if not summary_path:
+              raise SystemExit(0)
+
+          def load_json(p: str):
+              fp = Path(p)
+              return json.loads(fp.read_text(encoding="utf-8")) if fp.is_file() else None
+
+          col = load_json("collector-artifacts/hourly-collector-summary.json") or {}
+          rd = load_json("collector-artifacts/hourly-readiness-verdict.json") or {}
+          f42 = load_json("collector-artifacts/hourly-42-feature-verdict.json") or {}
+          up = col.get("upsert") or {}
+
+          lines = [
+              "## W6-RealML-G3 Manual AQX_P_432 Collector Summary",
+              "",
+              f"- **scheduler_enabled**: `false` (manual `workflow_dispatch` only)",
+              f"- **retrieved_at_utc**: `{col.get('retrieved_at_utc')}`",
+              f"- **accepted_for_upsert**: `{col.get('accepted_for_upsert')}` / 6",
+              f"- **upsert**: inserted=`{up.get('inserted')}`, deduplicated=`{up.get('deduplicated')}`, conflicts=`{up.get('conflicting_redeliveries')}`, rejected=`{up.get('rejected')}`",
+              f"- **observation_prune_cutoff_utc**: `{col.get('observation_prune_cutoff_utc')}` (pruned_rows=`{col.get('pruned_rows')}`, pruned_audit_rows=`{col.get('pruned_audit_rows')}`)",
+              f"- **ingestion_status**: `{rd.get('ingestion_status')}` (`ingestion_success={rd.get('ingestion_success')}`)",
+              f"- **ml_readiness_status**: `{rd.get('ml_readiness_status')}` (`ml_history_ready={rd.get('ml_history_ready')}`)",
+              f"- **42-feature overall_status**: `{f42.get('overall_status')}` (`all_stations_42_features_ready={f42.get('all_stations_42_features_ready')}`, `all_stations_full_169h_lags_ready={f42.get('all_stations_full_169h_lags_ready')}`)",
+              f"- **honesty flags**: `forward_fill_used={f42.get('forward_fill_used')}`, `missing_filled_with_zero={f42.get('missing_filled_with_zero')}`, `ml_live_verified={f42.get('ml_live_verified')}`, `w3_test_split={f42.get('w3_test_split')}`",
+          ]
+          with open(summary_path, "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Upload sanitized collector & 42-feature readiness verdicts (no secrets or DSN)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: w6-realml-g3-manual-collector-summary
+          if-no-files-found: ignore
+          path: |
+            collector-artifacts/hourly-collector-summary.json
+            collector-artifacts/hourly-readiness-verdict.json
+            collector-artifacts/hourly-42-feature-verdict.json
+          retention-days: 7
