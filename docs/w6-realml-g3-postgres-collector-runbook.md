@@ -120,7 +120,7 @@
    - `MOENV_API_KEY`
    - `AIRGUARD_COLLECTOR_DATABASE_URL`（使用 `airguard_collector` 的 **Direct TLS** 連線字串，`sslmode=require`）
 2. 確認 GitHub Actions 額外預算仍維持 **`$0`**。
-3. 依 Owner 核准將 [`docs/templates/w6c2b2-hourly-collector.workflow.yml.example`](templates/w6c2b2-hourly-collector.workflow.yml.example) 複製為 `.github/workflows/w6-realml-g3-hourly-collector.yml`，**先保持 `schedule:` 註解停用**。
+3. 手動專用工作流 [`.github/workflows/w6-realml-g3-hourly-collector.yml`](../.github/workflows/w6-realml-g3-hourly-collector.yml) 僅保留 `workflow_dispatch`（**零 `schedule:`**，內建 Neon Direct TLS 預檢、最小權限 `AIRGUARD_POSTGRES_AUTO_MIGRATE=false` 與脫敏 Job Summary），待本 PR 審查合併且 Owner 確認後始可手動執行。
 4. 手動觸發一次 `workflow_dispatch`（勾選 `allow_cold_start_warmup=true`）：
    - 預期結果：`ingestion_status="passed"`（6/6 寫入）、`ml_readiness_status="blocked_warmup"`、`verify-42-features` 回 `overall_status="blocked_warmup"`（`all_stations_42_features_ready=false`）——確認初期不足 6 筆時**絕不冒充 Live ML Ready**。
 

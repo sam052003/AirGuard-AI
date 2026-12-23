@@ -616,6 +616,48 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
         self.assertNotIn(secret_host, combined)
         self.assertNotIn("airguard_collector", combined)
 
+    def test_manual_only_g3_collector_workflow_security_and_no_schedule_contract(self) -> None:
+        """G3 Phase 2：正式 `.github/workflows/w6-realml-g3-hourly-collector.yml` 必須僅限 workflow_dispatch、零 schedule、零輸入注入與強制 Direct TLS。"""
+        wf_path = REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector.yml"
+        self.assertTrue(wf_path.is_file(), "缺少手動專用 G3 收集工作流")
+        wf_text = wf_path.read_text(encoding="utf-8")
+
+        # 1) 觸發器嚴格限制：只能 workflow_dispatch，禁止 schedule / push / pull_request / workflow_run
+        self.assertIn("workflow_dispatch:", wf_text)
+        for line in wf_text.splitlines():
+            s = line.strip()
+            if not s.startswith("#"):
+                for forbidden_trig in ("schedule:", "push:", "pull_request:", "pull_request_target:", "workflow_run:"):
+                    self.assertFalse(
+                        s.startswith(forbidden_trig),
+                        msg=f"手動 G3 收集工作流禁止出現觸發器 {forbidden_trig}: {s}",
+                    )
+
+        # 2) 最小權限、安全 checkout、禁自動遷移、有界留存與 42 維驗證
+        for required_tok in (
+            "permissions:\n  contents: read",
+            "persist-credentials: false",
+            'AIRGUARD_POSTGRES_AUTO_MIGRATE: "false"',
+            "--mode collect-once",
+            "--live",
+            "--stations 28,29,30,31,32,88",
+            "--max-snapshot-age-hours 2.0",
+            "--prune-retention-hours 168",
+            "--prune-audit-retention-days 30",
+            "--mode verify-readiness",
+            "--mode verify-42-features",
+            "is_neon_pooler",
+            "if-no-files-found: ignore",
+            "secrets.MOENV_API_KEY",
+            "secrets.AIRGUARD_COLLECTOR_DATABASE_URL",
+        ):
+            self.assertIn(required_tok, wf_text)
+
+        # 3) 避免 shell 直接插值 inputs（必須透過 env 變數傳遞），且嚴禁任何真實金鑰或 Neon 密碼
+        self.assertNotIn('"${{ inputs.', wf_text)
+        self.assertNotIn("npg_", wf_text)
+        self.assertNotIn("postgresql://", wf_text)
+
 
 if __name__ == "__main__":
     unittest.main()
