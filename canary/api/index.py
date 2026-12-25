@@ -138,6 +138,7 @@ def create_canary_app(
             "verified_18_models_loaded": bool(st.get("verified_18_models_loaded")),
             "is_synthetic_model": bool(st.get("is_synthetic_model", False)),
             "delivery_source": st.get("delivery_source"),
+            "blob_token_mode": st.get("blob_token_mode"),
             "cache_hit": bool(st.get("cache_hit", False)),
             "model_version": st.get("model_version"),
             "selected_manifest_sha256": st.get("selected_manifest_sha256"),
