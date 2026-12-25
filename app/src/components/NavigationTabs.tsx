@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { BarChart3, Map, Sparkles } from "lucide-react";
 
 export type WorkspaceTab = "agent" | "map" | "evidence";
@@ -37,6 +37,10 @@ export const WORKSPACE_TABS: readonly WorkspaceTabDefinition[] = [
   },
 ] as const;
 
+export function getTabButtonId(tab: WorkspaceTab, variant: "desktop" | "mobile"): string {
+  return `${variant}-tab-${tab}`;
+}
+
 export function parseTabFromHash(hash: string): WorkspaceTab | null {
   const normalized = hash.replace(/^#/, "").trim().toLowerCase();
   if (normalized === "agent" || normalized === "map" || normalized === "evidence") {
@@ -45,9 +49,41 @@ export function parseTabFromHash(hash: string): WorkspaceTab | null {
   return null;
 }
 
+/**
+ * SSR-safe 媒體查詢 Hook：區分桌機（>= 768px，對應 Tailwind `md:`）與行動版，
+ * 讓 `tabpanel` 的 `aria-labelledby` 精確指向當前可見的分頁按鈕 ID。
+ */
+export function useIsDesktopViewport(): boolean {
+  const [isDesktop, setIsDesktop] = useState<boolean>(true);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (typeof window.matchMedia === "function") {
+      const mql = window.matchMedia("(min-width: 768px)");
+      setIsDesktop(mql.matches);
+      const onChange = (event: MediaQueryListEvent) => {
+        setIsDesktop(event.matches);
+      };
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", onChange);
+        return () => mql.removeEventListener("change", onChange);
+      }
+      if (typeof mql.addListener === "function") {
+        mql.addListener(onChange);
+        return () => mql.removeListener(onChange);
+      }
+      return;
+    }
+    setIsDesktop(window.innerWidth >= 768);
+  }, []);
+
+  return isDesktop;
+}
+
 interface TabListProps {
   activeTab: WorkspaceTab;
   onTabChange: (tab: WorkspaceTab) => void;
+  isDesktop?: boolean;
 }
 
 function handleTabKeyDown(
@@ -74,15 +110,22 @@ function handleTabKeyDown(
   }
 }
 
-export function DesktopTabList({ activeTab, onTabChange }: TabListProps) {
+export function DesktopTabList({ activeTab, onTabChange, isDesktop = true }: TabListProps) {
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const isHidden = !isDesktop;
 
   return (
     <div
       role="tablist"
       aria-label="主要功能分頁"
+      aria-hidden={isHidden || undefined}
+      hidden={isHidden}
       data-testid="desktop-tablist"
-      className="hidden items-center gap-1 rounded-xl border border-slate-200 bg-slate-100/90 p-1 md:inline-flex"
+      className={
+        isHidden
+          ? "hidden"
+          : "hidden items-center gap-1 rounded-xl border border-slate-200 bg-slate-100/90 p-1 md:inline-flex"
+      }
     >
       {WORKSPACE_TABS.map((tab, idx) => {
         const Icon = tab.icon;
@@ -93,12 +136,12 @@ export function DesktopTabList({ activeTab, onTabChange }: TabListProps) {
             ref={(el) => {
               buttonRefs.current[idx] = el;
             }}
-            id={`tab-${tab.id}`}
+            id={getTabButtonId(tab.id, "desktop")}
             type="button"
             role="tab"
             aria-selected={selected}
             aria-controls={`tabpanel-${tab.id}`}
-            tabIndex={selected ? 0 : -1}
+            tabIndex={isHidden ? -1 : selected ? 0 : -1}
             data-testid={`nav-tab-${tab.id}`}
             onClick={() => onTabChange(tab.id)}
             onKeyDown={(e) => handleTabKeyDown(e, idx, onTabChange, buttonRefs)}
@@ -120,14 +163,21 @@ export function DesktopTabList({ activeTab, onTabChange }: TabListProps) {
   );
 }
 
-export function MobileBottomNav({ activeTab, onTabChange }: TabListProps) {
+export function MobileBottomNav({ activeTab, onTabChange, isDesktop = false }: TabListProps) {
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const isHidden = isDesktop;
 
   return (
     <nav
       aria-label="行動版主要功能分頁"
+      aria-hidden={isHidden || undefined}
+      hidden={isHidden}
       data-testid="mobile-bottom-nav"
-      className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden"
+      className={
+        isHidden
+          ? "hidden"
+          : "fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden"
+      }
     >
       <div role="tablist" aria-label="行動版功能分頁" className="mx-auto grid max-w-md grid-cols-3">
         {WORKSPACE_TABS.map((tab, idx) => {
@@ -139,11 +189,12 @@ export function MobileBottomNav({ activeTab, onTabChange }: TabListProps) {
               ref={(el) => {
                 buttonRefs.current[idx] = el;
               }}
+              id={getTabButtonId(tab.id, "mobile")}
               type="button"
               role="tab"
               aria-selected={selected}
               aria-controls={`tabpanel-${tab.id}`}
-              tabIndex={selected ? 0 : -1}
+              tabIndex={isHidden ? -1 : selected ? 0 : -1}
               data-testid={`mobile-nav-tab-${tab.id}`}
               onClick={() => onTabChange(tab.id)}
               onKeyDown={(e) => handleTabKeyDown(e, idx, onTabChange, buttonRefs)}

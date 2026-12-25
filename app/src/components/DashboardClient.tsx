@@ -23,7 +23,13 @@ import {
 } from "@/lib/api";
 import { getAqiVisualStyle } from "@/lib/format";
 import { ModeBanner, type BackendConfigErrorNotice } from "./ModeBanner";
-import { MobileBottomNav, parseTabFromHash, type WorkspaceTab } from "./NavigationTabs";
+import {
+  getTabButtonId,
+  MobileBottomNav,
+  parseTabFromHash,
+  useIsDesktopViewport,
+  type WorkspaceTab,
+} from "./NavigationTabs";
 import { ContextSidebar } from "./ContextSidebar";
 import { TaichungStationMap } from "./TaichungStationMap";
 import { OfficialAqiCard } from "./OfficialAqiCard";
@@ -99,6 +105,8 @@ export function DashboardClient() {
   const [populationGroup, setPopulationGroup] = useState<PopulationGroup>("general");
   // Agent-first UX（Issue #54）：預設進入「AI 決策」分頁，並於 Client mount 後支援 URL hash（#agent / #map / #evidence）
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("agent");
+  const isDesktopViewport = useIsDesktopViewport();
+  const navVariant: "desktop" | "mobile" = isDesktopViewport ? "desktop" : "mobile";
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [offline, setOffline] = useState<boolean>(false);
@@ -325,65 +333,70 @@ export function DashboardClient() {
         backendConfigError={backendConfigError}
         liveDataStatus={liveDataStatus}
         activeTab={activeTab}
+        isDesktopViewport={isDesktopViewport}
         onTabChange={handleTabChange}
         onModeChange={(nextMode) => setMode(nextMode)}
         onScenarioChange={(nextScenario) => setScenario(nextScenario)}
       />
 
       <main className="mx-auto w-full max-w-7xl flex-1 px-3 py-4 sm:px-6 lg:px-8">
-        {/* 分頁 1（預設）：AI 決策 — 桌機約 60/40 雙欄，手機單欄＋固定輸入與底部分頁 */}
-        {activeTab === "agent" && (
-          <div
-            role="tabpanel"
-            id="tabpanel-agent"
-            aria-labelledby="tab-agent"
-            data-testid="tabpanel-agent"
-            className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start"
-          >
-            <div className="lg:col-span-7">
-              <AgentQueryPanel
-                stationId={selectedStationId}
-                stationName={selectedStationName}
-                populationGroup={populationGroup}
-                mode={mode}
-                scenario={scenario}
-                stations={stations}
-                aqiResponse={safeAqi}
-                forecastResponse={safeForecast}
-                modelBundleReady={safeHealth?.readiness.model_bundle_ready}
-                onSelectStation={(sid) => setSelectedStationId(sid)}
-                onPopulationChange={(g) => setPopulationGroup(g)}
-                onNavigateTab={handleTabChange}
-              />
-            </div>
-
-            <div className="lg:col-span-5">
-              <ContextSidebar
-                stations={stations}
-                selectedStationId={selectedStationId}
-                stationsLoading={stationsLoading}
-                stationsError={stationsError}
-                aqiResponse={safeAqi}
-                forecastResponse={safeForecast}
-                populationGroup={populationGroup}
-                detailLoading={detailLoading}
-                mode={mode}
-                moenvReady={safeHealth?.readiness.moenv_ready}
-                modelBundleReady={safeHealth?.readiness.model_bundle_ready}
-                liveMonitoringOk={liveMonitoringOk}
-                onSelectStation={(sid) => setSelectedStationId(sid)}
-                onNavigateTab={handleTabChange}
-              />
-            </div>
+        {/* 分頁 1（預設）：AI 決策 — 保持掛載以保留已完成回答、輸入文字與進行中查詢；隱藏時透過 hidden + aria-hidden 移除鍵盤焦點與無障礙樹曝光 */}
+        <div
+          role="tabpanel"
+          id="tabpanel-agent"
+          aria-labelledby={getTabButtonId("agent", navVariant)}
+          aria-hidden={activeTab !== "agent" || undefined}
+          hidden={activeTab !== "agent"}
+          data-testid="tabpanel-agent"
+          className={
+            activeTab === "agent"
+              ? "grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start"
+              : "hidden"
+          }
+        >
+          <div className="lg:col-span-7">
+            <AgentQueryPanel
+              stationId={selectedStationId}
+              stationName={selectedStationName}
+              populationGroup={populationGroup}
+              mode={mode}
+              scenario={scenario}
+              stations={stations}
+              aqiResponse={safeAqi}
+              forecastResponse={safeForecast}
+              modelBundleReady={safeHealth?.readiness.model_bundle_ready}
+              onSelectStation={(sid) => setSelectedStationId(sid)}
+              onPopulationChange={(g) => setPopulationGroup(g)}
+              onNavigateTab={handleTabChange}
+            />
           </div>
-        )}
+
+          <div className="lg:col-span-5">
+            <ContextSidebar
+              stations={stations}
+              selectedStationId={selectedStationId}
+              stationsLoading={stationsLoading}
+              stationsError={stationsError}
+              aqiResponse={safeAqi}
+              forecastResponse={safeForecast}
+              populationGroup={populationGroup}
+              detailLoading={detailLoading}
+              mode={mode}
+              moenvReady={safeHealth?.readiness.moenv_ready}
+              modelBundleReady={safeHealth?.readiness.model_bundle_ready}
+              liveMonitoringOk={liveMonitoringOk}
+              onSelectStation={(sid) => setSelectedStationId(sid)}
+              onNavigateTab={handleTabChange}
+            />
+          </div>
+        </div>
 
         {/* 分頁 2：空品地圖 — 可互動臺中六站地圖 ＋ 選定站點即時決策導流列 */}
         {activeTab === "map" && (
           <div
             role="tabpanel"
             id="tabpanel-map"
-            aria-labelledby="tab-map"
+            aria-labelledby={getTabButtonId("map", navVariant)}
             data-testid="tabpanel-map"
             className="space-y-4"
           >
@@ -448,7 +461,7 @@ export function DashboardClient() {
           <div
             role="tabpanel"
             id="tabpanel-evidence"
-            aria-labelledby="tab-evidence"
+            aria-labelledby={getTabButtonId("evidence", navVariant)}
             data-testid="tabpanel-evidence"
             className="space-y-5"
           >
@@ -535,7 +548,11 @@ export function DashboardClient() {
         </div>
       </footer>
 
-      <MobileBottomNav activeTab={activeTab} onTabChange={handleTabChange} />
+      <MobileBottomNav
+        activeTab={activeTab}
+        onTabChange={handleTabChange}
+        isDesktop={isDesktopViewport}
+      />
     </div>
   );
 }

@@ -621,4 +621,121 @@ test.describe("AirGuard AI Agent-first UX E2E (Live-first, 3-Tab Navigation & Sy
     await page.waitForTimeout(1000);
     await expect(page.getByTestId("sidebar-aqi-value")).toHaveText(station30AqiText!);
   });
+
+  test("PR #55 R1: preserves Agent answer & in-flight query across tabs on desktop and mobile, invalidates on context change, and enforces responsive ARIA tab IDs", async ({
+    page,
+  }) => {
+    // --- Part A: Desktop 1440x900 ---
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    let agentPostCount = 0;
+    let delayNextAgentMs = 0;
+    await page.route("**/api/v1/agent/query", async (route) => {
+      agentPostCount += 1;
+      if (delayNextAgentMs > 0) {
+        const ms = delayNextAgentMs;
+        delayNextAgentMs = 0;
+        await new Promise((r) => setTimeout(r, ms));
+      }
+      await route.continue();
+    });
+
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: "離線合成示範" }).click();
+    await expect(page.getByTestId("sidebar-aqi-value")).toBeVisible();
+
+    // P2: Desktop ARIA tabpanel aria-labelledby 指向可見的 desktop-tab-agent
+    await expect(page.getByTestId("tabpanel-agent")).toHaveAttribute("aria-labelledby", "desktop-tab-agent");
+    await expect(page.getByTestId("nav-tab-agent")).toHaveAttribute("id", "desktop-tab-agent");
+    await expect(page.getByTestId("mobile-bottom-nav")).toBeHidden();
+
+    // 1. 完成查詢 -> 切至空品地圖 -> 返回 AI 決策 -> 保留回答與輸入文字且不重送 POST
+    const input = page.getByLabel("輸入空氣品質與戶外活動查詢問題");
+    await input.fill("請問西屯 1 小時後散步適合嗎？");
+    await page.getByTestId("agent-submit-btn").click();
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    const firstTraceText = (await page.getByTestId("agent-response-card").textContent()) || "";
+    expect(agentPostCount).toBe(1);
+
+    await page.getByTestId("nav-tab-map").click();
+    await expect(page.getByTestId("tabpanel-map")).toBeVisible();
+    await expect(page.getByTestId("tabpanel-map")).toHaveAttribute("aria-labelledby", "desktop-tab-map");
+    await expect(page.getByTestId("tabpanel-agent")).toBeHidden();
+    await expect(page.getByTestId("tabpanel-agent")).toHaveAttribute("aria-hidden", "true");
+    await expect(page.getByTestId("agent-submit-btn")).toBeHidden();
+
+    await page.getByTestId("nav-tab-agent").click();
+    await expect(page.getByTestId("tabpanel-agent")).toBeVisible();
+    await expect(input).toHaveValue("請問西屯 1 小時後散步適合嗎？");
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    expect(agentPostCount).toBe(1);
+
+    // 2. 查看分析依據再返回 -> 同樣保留上下文與回答，不重送 POST
+    await page.getByTestId("agent-open-evidence-btn").click();
+    await expect(page.getByTestId("tabpanel-evidence")).toBeVisible();
+    await expect(page.getByTestId("tabpanel-evidence")).toHaveAttribute("aria-labelledby", "desktop-tab-evidence");
+    await page.getByTestId("nav-tab-agent").click();
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    expect((await page.getByTestId("agent-response-card").textContent()) || "").toEqual(firstTraceText);
+    expect(agentPostCount).toBe(1);
+
+    // 3. 進行中查詢切換分頁（測站與模式未變）-> 查詢不應無故遺失
+    delayNextAgentMs = 500;
+    await page.getByTestId("task-card-window").click();
+    await page.getByTestId("nav-tab-map").click();
+    await expect(page.getByTestId("tabpanel-map")).toBeVisible();
+    await page.waitForTimeout(750);
+    await page.getByTestId("nav-tab-agent").click();
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    expect(agentPostCount).toBe(2);
+
+    // 4. 在其他分頁切換測站（32 -> 30）-> 返回 AI 決策時舊站回答必須清除
+    await page.getByTestId("nav-tab-map").click();
+    await page.getByTestId("station-btn-30").click();
+    await page.getByTestId("map-ask-agent-btn").click();
+    await expect(page.getByTestId("tabpanel-agent")).toBeVisible();
+    await expect(page.getByTestId("agent-response-card")).toHaveCount(0);
+
+    // --- Part B: Mobile 390x844 ---
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: "離線合成示範" }).click();
+    await expect(page.getByTestId("sidebar-aqi-value")).toBeVisible();
+
+    // P2: Mobile ARIA tabpanel aria-labelledby 指向可見的 mobile-tab-agent，桌機 tablist 隱藏
+    await expect(page.getByTestId("tabpanel-agent")).toHaveAttribute("aria-labelledby", "mobile-tab-agent");
+    await expect(page.getByTestId("mobile-nav-tab-agent")).toHaveAttribute("id", "mobile-tab-agent");
+    await expect(page.getByTestId("desktop-tablist")).toBeHidden();
+
+    // 手機底部分頁列鍵盤導覽
+    await page.getByTestId("mobile-nav-tab-agent").focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(page.getByTestId("tabpanel-map")).toBeVisible();
+    await expect(page.getByTestId("tabpanel-map")).toHaveAttribute("aria-labelledby", "mobile-tab-map");
+    await page.keyboard.press("Home");
+    await expect(page.getByTestId("tabpanel-agent")).toBeVisible();
+
+    // 手機送出查詢 -> 切換至空品地圖再返回 -> 保留回答、不重送 POST、無水平溢位
+    const countBeforeMobile = agentPostCount;
+    await page.getByTestId("task-card-jogging").click();
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    expect(agentPostCount).toBe(countBeforeMobile + 1);
+
+    await page.getByTestId("mobile-nav-tab-map").click();
+    await expect(page.getByTestId("tabpanel-map")).toBeVisible();
+    await page.getByTestId("mobile-nav-tab-agent").click();
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    expect(agentPostCount).toBe(countBeforeMobile + 1);
+
+    const mobileOverflow = await page.evaluate(() => {
+      return document.documentElement.scrollWidth > document.documentElement.clientWidth + 2;
+    });
+    expect(mobileOverflow).toBe(false);
+
+    // 手機在空品地圖換站（32 -> 30）-> 返回 AI 決策時舊回答清除
+    await page.getByTestId("mobile-nav-tab-map").click();
+    await page.getByTestId("station-btn-30").click();
+    await page.getByTestId("mobile-nav-tab-agent").click();
+    await expect(page.getByTestId("agent-response-card")).toHaveCount(0);
+  });
 });

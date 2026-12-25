@@ -37,6 +37,7 @@ interface ModeBannerProps {
   backendConfigError?: BackendConfigErrorNotice | null;
   liveDataStatus?: LiveDataStatus | null;
   activeTab?: WorkspaceTab;
+  isDesktopViewport?: boolean;
   onTabChange?: (tab: WorkspaceTab) => void;
   onModeChange: (mode: DataMode) => void;
   onScenarioChange: (scenario: DemoScenario) => void;
@@ -50,6 +51,7 @@ export function ModeBanner({
   backendConfigError = null,
   liveDataStatus = null,
   activeTab,
+  isDesktopViewport = true,
   onTabChange,
   onModeChange,
   onScenarioChange,
@@ -87,7 +89,11 @@ export function ModeBanner({
           </div>
 
           {activeTab && onTabChange && (
-            <DesktopTabList activeTab={activeTab} onTabChange={onTabChange} />
+            <DesktopTabList
+              activeTab={activeTab}
+              onTabChange={onTabChange}
+              isDesktop={isDesktopViewport}
+            />
           )}
 
           <div className="flex flex-wrap items-center gap-2">

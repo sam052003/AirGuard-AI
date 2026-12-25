@@ -7,7 +7,7 @@ import { ForecastCards } from "@/components/ForecastCards";
 import { Pm25TrendChart } from "@/components/Pm25TrendChart";
 import { ActivityEstimatorPanel } from "@/components/ActivityEstimatorPanel";
 import { AgentQueryPanel } from "@/components/AgentQueryPanel";
-import { DesktopTabList } from "@/components/NavigationTabs";
+import { DesktopTabList, MobileBottomNav } from "@/components/NavigationTabs";
 import { postAgentQuery } from "@/lib/api";
 import type {
   ActivityEstimateResponse,
@@ -723,14 +723,16 @@ describe("AgentQueryPanel", () => {
   });
 });
 
-describe("NavigationTabs keyboard accessibility", () => {
-  it("supports ArrowRight, ArrowLeft, End, and Home keyboard navigation with ARIA tab semantics", () => {
+describe("NavigationTabs keyboard accessibility & responsive ARIA IDs", () => {
+  it("supports ArrowRight, ArrowLeft, End, and Home keyboard navigation with desktop ARIA tab IDs", () => {
     const onTabChange = vi.fn();
-    render(<DesktopTabList activeTab="agent" onTabChange={onTabChange} />);
+    render(<DesktopTabList activeTab="agent" onTabChange={onTabChange} isDesktop={true} />);
 
     const agentTab = screen.getByTestId("nav-tab-agent");
+    expect(agentTab).toHaveAttribute("id", "desktop-tab-agent");
     expect(agentTab).toHaveAttribute("role", "tab");
     expect(agentTab).toHaveAttribute("aria-selected", "true");
+    expect(agentTab).toHaveAttribute("aria-controls", "tabpanel-agent");
 
     fireEvent.keyDown(agentTab, { key: "ArrowRight" });
     expect(onTabChange).toHaveBeenLastCalledWith("map");
@@ -743,5 +745,31 @@ describe("NavigationTabs keyboard accessibility", () => {
 
     fireEvent.keyDown(screen.getByTestId("nav-tab-evidence"), { key: "Home" });
     expect(onTabChange).toHaveBeenLastCalledWith("agent");
+  });
+
+  it("assigns explicit mobile tab IDs, keyboard navigation, and hides inactive viewport tablist from A11y tree", () => {
+    const onTabChange = vi.fn();
+    render(
+      <>
+        <DesktopTabList activeTab="agent" onTabChange={onTabChange} isDesktop={false} />
+        <MobileBottomNav activeTab="agent" onTabChange={onTabChange} isDesktop={false} />
+      </>,
+    );
+
+    expect(screen.getByTestId("desktop-tablist")).toHaveAttribute("hidden");
+    expect(screen.getByTestId("desktop-tablist")).toHaveAttribute("aria-hidden", "true");
+    expect(screen.getByTestId("nav-tab-agent")).toHaveAttribute("tabindex", "-1");
+
+    const mobileAgentTab = screen.getByTestId("mobile-nav-tab-agent");
+    expect(mobileAgentTab).toHaveAttribute("id", "mobile-tab-agent");
+    expect(mobileAgentTab).toHaveAttribute("role", "tab");
+    expect(mobileAgentTab).toHaveAttribute("aria-selected", "true");
+    expect(mobileAgentTab).toHaveAttribute("aria-controls", "tabpanel-agent");
+    expect(mobileAgentTab).toHaveAttribute("tabindex", "0");
+
+    fireEvent.keyDown(mobileAgentTab, { key: "ArrowRight" });
+    expect(onTabChange).toHaveBeenLastCalledWith("map");
+    fireEvent.keyDown(mobileAgentTab, { key: "End" });
+    expect(onTabChange).toHaveBeenLastCalledWith("evidence");
   });
 });

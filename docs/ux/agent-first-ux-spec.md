@@ -27,8 +27,9 @@
 | **空品地圖** | `#map` | 可互動臺中市六座環境部官方測站地圖與搜尋列表 ＋ 選定測站即時摘要與「以此測站詢問 AI 決策」快速導回按鈕 | `TaichungStationMap` |
 | **分析依據** | `#evidence` | 完整官方 AQI 與環境部指引、W3 1／3／6h 離散預測卡、PM2.5 24h 歷史趨勢圖、6h 內活動比較與濃度×時長暴露估算 | `OfficialAqiCard`、`ForecastCards`、`Pm25TrendChart`、`ActivityEstimatorPanel` |
 
-- **SSR／Hydration 安全**：Next.js 初始 render 固定為預設分頁 `agent`，待 Client mount 後再讀取 `window.location.hash`（`#agent` / `#map` / `#evidence`）並監聽 `hashchange`，支援瀏覽器上一頁／下一頁與深連結而不觸發 hydration mismatch。
-- **無障礙鍵盤導覽**：分頁列具備完整 `role="tablist"`、`role="tab"`、`aria-selected`、`aria-controls`、`role="tabpanel"`，支援 `ArrowLeft`、`ArrowRight`、`Home`、`End` 切換焦點與分頁。
+- **SSR／Hydration 安全**：Next.js 初始 render 固定為預設分頁 `agent`，待 Client mount 後再讀取 `window.location.hash`（`#agent` / `#map` / `#evidence`）並監聽 `hashchange`／`popstate`，支援瀏覽器上一頁／下一頁與深連結而不觸發 hydration mismatch。
+- **跨分頁 Agent 狀態保存（PR #55 R1 P1）**：`tabpanel-agent` 保持掛載並於切換至「空品地圖」或「分析依據」時以原生 `hidden` ＋ `aria-hidden="true"` 隱藏（移除鍵盤 Tab 焦點與無障礙樹曝光）；在測站／族群／模式未變更時，保留原輸入文字、已完成的決策回答、展開之 Tool Trace 與進行中的 API 請求，返回後不重送冗餘 POST；一旦於其他分頁切換測站、族群或 Live／Synthetic 模式，`AgentQueryPanel` 仍會立即中止舊請求並清除不相符回答，防止跨情境污染。
+- **無障礙鍵盤導覽與響應式 ARIA ID（PR #55 R1 P2）**：桌機分頁（`desktop-tab-*`）與手機底部分頁（`mobile-tab-*`）各自具備獨立 ID、完整 `role="tablist"`、`role="tab"`、`aria-selected`、`aria-controls`、`role="tabpanel"`，並由 `useIsDesktopViewport()` 確保 `tabpanel-*` 的 `aria-labelledby` 精確對應當前可見分頁按鈕，同時支援 `ArrowLeft`、`ArrowRight`、`Home`、`End` 鍵盤切換。
 
 ---
 
