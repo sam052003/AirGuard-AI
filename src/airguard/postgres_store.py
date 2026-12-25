@@ -726,6 +726,7 @@ class PostgresHourlyObservationStore:
 def create_hourly_store_from_env(
     *,
     env: Mapping[str, str] | None = None,
+    default_auto_migrate: bool = True,
 ) -> tuple[PostgresHourlyObservationStore | None, dict[str, Any]]:
     """從伺服器環境變數建立延遲連線之 PostgreSQL 儲存（未設定時回傳 None，絕不影響 Lite／Demo 模式）。
 
@@ -746,8 +747,15 @@ def create_hourly_store_from_env(
         "yes",
     }
     raw_auto_mig = str(env_map.get("AIRGUARD_POSTGRES_AUTO_MIGRATE") or "").strip().lower()
-    # 正式唯讀／最小權限 API 角色可設 AIRGUARD_POSTGRES_AUTO_MIGRATE=false 避免執行期觸發 DDL
-    auto_migrate = raw_auto_mig not in {"0", "false", "no"}
+    # 正式唯讀／最小權限 API 角色可設 AIRGUARD_POSTGRES_AUTO_MIGRATE=false（或由呼叫端傳入 default_auto_migrate=False）
+    if raw_auto_mig in {"0", "false", "no"}:
+        auto_migrate = False
+    elif raw_auto_mig in {"1", "true", "yes"}:
+        auto_migrate = True
+    else:
+        auto_migrate = bool(default_auto_migrate)
+
+    ep_info = classify_postgres_endpoint(raw_dsn)
     store = PostgresHourlyObservationStore(
         raw_dsn,
         allow_insecure_local=allow_local,
@@ -760,9 +768,12 @@ def create_hourly_store_from_env(
             "backend": "postgres",
             "status": "invalid_config",
             "reason": store.init_error_reason,
+            "connection_mode": ep_info.get("connection_mode"),
         }
     return store, {
         "configured": True,
         "backend": "postgres",
         "status": "configured_lazy",
+        "connection_mode": ep_info.get("connection_mode"),
+        "auto_migrate": auto_migrate,
     }

@@ -54,7 +54,7 @@ UTC = timezone.utc
 PROBE_SCHEMA_VERSION = "w6.realml_g2_canary_probe.v2"
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 FORBIDDEN_LITE_DEPS: tuple[str, ...] = ("numpy", "scipy", "scikit-learn", "joblib", "xgboost", "psycopg", "nvidia-")
-FORBIDDEN_CANARY_G2_DEPS: tuple[str, ...] = ("nvidia-", "psycopg")
+FORBIDDEN_CANARY_G2_DEPS: tuple[str, ...] = ("nvidia-",)
 FORBIDDEN_RAW_PRED_KEYS: frozenset[str] = frozenset(
     {"baseline_pm25_ug_m3", "actual_pm25_ug_m3", "pm25_ug_m3", "predictions", "raw_predictions", "y_pred"}
 )

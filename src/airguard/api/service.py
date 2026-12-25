@@ -6,7 +6,9 @@ import json
 import math
 import os
 import re
+import sys
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -41,6 +43,8 @@ from ..agent.tools import (
     align_utc_hour_slot,
 )
 from ..baselines import ALLOWED_HORIZONS
+from ..canary_model_delivery import CanaryModelRuntime
+from ..hourly_collector import assess_six_station_42_feature_readiness
 from ..hourly_store import HourlyStoreUnavailableError
 from ..moenv import DATASET_DETAIL_URL, UTC, DataError, FetchError, resolve_api_key, validate_station_id
 from ..postgres_store import create_hourly_store_from_env
@@ -106,6 +110,7 @@ class AirGuardAPIService:
         default_mode: DataMode | None = None,
         live_provider: DataToolProvider | None = None,
         model_bundle_dir: Path | str | None = None,
+        private_model_runtime: CanaryModelRuntime | None = None,
         expected_manifest_sha256: str | None = None,
         expected_model_version: str | None = None,
         allow_synthetic_model_bundle: bool = False,
@@ -116,6 +121,7 @@ class AirGuardAPIService:
         max_aqi_age_hours: int = DEFAULT_MAX_AQI_AGE_HOURS,
         now_fn: Callable[[], datetime] | None = None,
         history_range_timeout_sec: float = 10.0,
+        health_freshness_cache_ttl_sec: float = 60.0,
     ) -> None:
         if (
             isinstance(history_range_timeout_sec, bool)
@@ -129,6 +135,7 @@ class AirGuardAPIService:
         self._planner_executor = planner_executor or DEFAULT_PLANNER_EXECUTOR
         self._max_aqi_age_hours = max_aqi_age_hours
         self._history_range_timeout_sec = float(history_range_timeout_sec)
+        self._health_freshness_cache_ttl_sec = max(0.0, float(health_freshness_cache_ttl_sec))
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._bundle_lock = threading.Lock()
         self._bundle_checked = False
@@ -137,9 +144,12 @@ class AirGuardAPIService:
         self._manifest_pinned = False
         self._model_is_synthetic_test = False
         self._model_rejection_reason: str | None = None
+        self._model_nvidia_cuda_mib: float | None = None
         self._expected_manifest_sha256 = expected_manifest_sha256
         self._expected_model_version = expected_model_version
         self._allow_synthetic_model_bundle = bool(allow_synthetic_model_bundle)
+        self._freshness_lock = threading.Lock()
+        self._freshness_cache: tuple[float, bool, str, str | None] | None = None
         if hourly_store is not None:
             self._hourly_store = hourly_store
             self._hourly_store_meta: dict[str, Any] = {
@@ -152,7 +162,21 @@ class AirGuardAPIService:
             self._hourly_store = env_store
             self._hourly_store_meta = env_store_meta
         self._forecast_service: PM25ForecastService | None = None
-        self._model_bundle_dir = self._discover_model_bundle(model_bundle_dir)
+        self._private_model_runtime: CanaryModelRuntime | None = private_model_runtime
+        if self._private_model_runtime is None and model_bundle_dir is None:
+            env_delivery = (
+                os.environ.get("AIRGUARD_MODEL_DELIVERY_SOURCE")
+                or os.environ.get("AIRGUARD_CANARY_MODEL_SOURCE")
+                or ""
+            ).strip().lower()
+            if env_delivery and env_delivery != "disabled":
+                self._private_model_runtime = CanaryModelRuntime(
+                    source_type=env_delivery,
+                    expected_manifest_sha256=expected_manifest_sha256,
+                    expected_model_version=expected_model_version,
+                    allow_synthetic_for_tests=allow_synthetic_model_bundle,
+                )
+        self._model_bundle_dir = None if self._private_model_runtime is not None else self._discover_model_bundle(model_bundle_dir)
         self._live_provider_override = live_provider
         self._live_provider_instance: LiveW1W3ToolProvider | None = None
 
@@ -250,7 +274,29 @@ class AirGuardAPIService:
         return merged
 
     def _get_trusted_forecast_service(self) -> PM25ForecastService | None:
-        """載入可信任之 W3 模型封包（重用 adapters.resolve_trusted_forecast_service 單一信任根）。"""
+        """載入可信任之 W3 模型封包（支援私有遠端交付 CanaryModelRuntime 或本機 resolve_trusted_forecast_service 單一信任根）。"""
+        if self._private_model_runtime is not None:
+            svc, st = self._private_model_runtime.ensure_loaded()
+            with self._bundle_lock:
+                self._forecast_service = svc
+                self._model_bundle_present = bool(
+                    st.get("model_bundle_ready")
+                    or st.get("selected_manifest_sha256") is not None
+                    or svc is not None
+                )
+                self._manifest_pinned = bool(
+                    svc is not None
+                    and bool(st.get("selected_manifest_sha256"))
+                    and bool(st.get("parent_bundle_manifest_sha256"))
+                )
+                self._model_is_synthetic_test = bool(st.get("is_synthetic_model", False))
+                rej = st.get("rejection_reason")
+                self._ml_runtime_missing = rej == "ml_runtime_not_installed"
+                self._model_rejection_reason = str(rej) if rej else None
+                raw_cuda = st.get("nvidia_cuda_mib")
+                self._model_nvidia_cuda_mib = float(raw_cuda) if isinstance(raw_cuda, (int, float)) else None
+            return svc
+
         if self._bundle_checked:
             return self._forecast_service
         with self._bundle_lock:
@@ -270,6 +316,44 @@ class AirGuardAPIService:
             self._model_rejection_reason = meta["rejection_reason"]
             self._bundle_checked = True
             return self._forecast_service
+
+    def _check_hourly_history_freshness(self) -> tuple[bool, str, str | None]:
+        """唯讀檢核臺中六站逐時觀測新鮮度與 42 維因果特徵就緒度（帶短 TTL 快取，失敗一律 fail-closed）。
+
+        絕不因資料庫連通成功就回報 True；僅在全部六站（28,29,30,31,32,88）皆滿足
+        freshness <= 2.0h、valid_history_24h >= 6 且 42 維特徵組裝合法時，才回報 `hourly_history_fresh_verified=True`。
+        """
+        base_status = str(self._hourly_store_meta.get("status") or "not_configured")
+        if self._hourly_store is None or base_status == "invalid_config":
+            return False, base_status, None
+
+        now_mono = time.monotonic()
+        with self._freshness_lock:
+            if self._freshness_cache is not None and self._health_freshness_cache_ttl_sec > 0.0:
+                cached_ts, cached_ok, cached_status, cached_overall = self._freshness_cache
+                if (now_mono - cached_ts) < self._health_freshness_cache_ttl_sec:
+                    return cached_ok, cached_status, cached_overall
+
+        try:
+            server_now = _parse_explicit_aware_utc(self._now_fn(), name="server_time_utc")
+            verdict = assess_six_station_42_feature_readiness(
+                self._hourly_store,
+                as_of_utc=server_now,
+            )
+            overall = str(verdict.get("overall_status") or "failed")
+            ready = bool(verdict.get("all_stations_42_features_ready")) and overall in {
+                "ready_with_missing_long_lags",
+                "ready_full_lags",
+            }
+            eff_status = overall
+        except (HourlyStoreUnavailableError, ValueError, OSError):
+            ready = False
+            eff_status = "unavailable"
+            overall = "unavailable"
+
+        with self._freshness_lock:
+            self._freshness_cache = (now_mono, ready, eff_status, overall)
+        return ready, eff_status, overall
 
     def _resolve_mode(self, requested_mode: DataMode | None) -> DataMode:
         return requested_mode or self._default_mode
@@ -373,6 +457,32 @@ class AirGuardAPIService:
         if not llm_ready:
             notes.append("未啟用外部 LLM API Key，Agent 採確定性 Rule-only 模式運作（絕不將 Mock LLM 冒稱為真實 LLM）。")
 
+        hourly_store_configured = bool(self._hourly_store_meta.get("configured", False))
+        hourly_store_backend = str(self._hourly_store_meta.get("backend") or "none")
+        if is_synthetic:
+            hourly_history_fresh_verified = False
+            hourly_store_status = str(self._hourly_store_meta.get("status") or "not_configured")
+            linux_abi_verified = False
+            ml_live_verified = False
+        else:
+            hourly_history_fresh_verified, hourly_store_status, _feat_overall = self._check_hourly_history_freshness()
+            linux_abi_verified = bool(
+                trusted_svc is not None
+                and not self._model_is_synthetic_test
+                and manifest_pinned
+                and sys.platform.startswith("linux")
+                and (self._model_nvidia_cuda_mib is None or self._model_nvidia_cuda_mib == 0.0)
+            )
+            ml_live_verified = bool(
+                moenv_ready
+                and model_ready
+                and manifest_pinned
+                and model_trust_status == "verified_pinned"
+                and model_rejection_reason is None
+                and hourly_store_configured
+                and hourly_history_fresh_verified
+            )
+
         overall = "ok" if (is_synthetic or moenv_ready) else "degraded"
         return 200, {
             "status": overall,
@@ -386,12 +496,12 @@ class AirGuardAPIService:
                 "manifest_pinned": manifest_pinned,
                 "model_trust_status": model_trust_status,
                 "model_rejection_reason": model_rejection_reason,
-                "linux_abi_verified": False,
-                "hourly_history_fresh_verified": False,
-                "hourly_store_configured": bool(self._hourly_store_meta.get("configured", False)),
-                "hourly_store_backend": str(self._hourly_store_meta.get("backend") or "none"),
-                "hourly_store_status": str(self._hourly_store_meta.get("status") or "not_configured"),
-                "ml_live_verified": False,
+                "linux_abi_verified": linux_abi_verified,
+                "hourly_history_fresh_verified": hourly_history_fresh_verified,
+                "hourly_store_configured": hourly_store_configured,
+                "hourly_store_backend": hourly_store_backend,
+                "hourly_store_status": hourly_store_status,
+                "ml_live_verified": ml_live_verified,
                 "llm_ready": llm_ready,
                 "planner_mode": planner_mode,
                 "rule_version": RULE_VERSION,
