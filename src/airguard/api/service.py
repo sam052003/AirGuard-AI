@@ -621,7 +621,17 @@ class AirGuardAPIService:
     def get_health(self, *, mode: DataMode | None = None) -> tuple[int, dict[str, Any]]:
         resolved_mode = self._resolve_mode(mode)
         is_synthetic = resolved_mode == "synthetic_demo"
-        moenv_ready = True if is_synthetic else (self._live_provider_override is not None or self._has_moenv_api_key())
+        if is_synthetic:
+            moenv_ready = True
+        elif self._live_provider_override is None:
+            moenv_ready = self._has_moenv_api_key()
+        elif bool(getattr(self._live_provider_override, "requires_moenv_api_key", False)):
+            moenv_ready = (
+                getattr(self._live_provider_override, "_client", None) is not None
+                or self._has_moenv_api_key()
+            )
+        else:
+            moenv_ready = True
         trusted_svc = None if is_synthetic else self._get_trusted_forecast_service()
         model_ready = True if is_synthetic else (trusted_svc is not None)
         llm_ready = self._is_live_llm_enabled()

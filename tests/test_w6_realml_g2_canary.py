@@ -816,6 +816,26 @@ class TestW6RealMLG2Canary(unittest.TestCase):
                 self.assertNotIn(ro_secret, json.dumps(st3))
                 self.assertNotIn(rw_secret, json.dumps(st3))
 
+    def test_canary_live_health_reports_moenv_ready_false_when_moenv_key_missing(self) -> None:
+        """G4 Phase 1 實測發現回歸：Canary 注入 _CanaryLiveProvider（未帶 client）且未設 MOENV_API_KEY 時，/api/v1/health?mode=live 必須誠實回報 moenv_ready=False。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = CanaryModelRuntime(
+                source_type="disabled",
+                cache_root_dir=Path(tmp) / "c_moenv",
+                nvidia_mib_fn=lambda: 0.0,
+            )
+            with patch.dict(os.environ, {"MOENV_API_KEY": ""}, clear=False):
+                with patch("airguard.api.service.AirGuardAPIService._has_moenv_api_key", return_value=False):
+                    app = create_canary_app(canary_runtime=rt, probe_token=TEST_CANARY_TOKEN)
+                    client = TestClient(app)
+                    r = client.get("/api/v1/health?mode=live", headers={"X-AirGuard-Canary-Token": TEST_CANARY_TOKEN})
+                    self.assertEqual(r.status_code, 200)
+                    body = r.json()
+                    self.assertEqual(body["status"], "degraded")
+                    self.assertFalse(body["readiness"]["moenv_ready"])
+                    self.assertFalse(body["readiness"]["ml_runtime_ready"])
+                    self.assertFalse(body["readiness"]["ml_live_verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

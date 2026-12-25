@@ -62,6 +62,8 @@ def create_canary_app(
     class _CanaryLiveProvider(LiveW1W3ToolProvider):
         """重用既有 W1 MOENV、G3 唯讀逐時庫與 W3 推論契約，但模型來源嚴格鎖定為 CanaryModelRuntime 單一信任根。"""
 
+        requires_moenv_api_key = True
+
         def __init__(self) -> None:
             super().__init__(
                 forecast_service=None,
