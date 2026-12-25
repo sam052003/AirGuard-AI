@@ -585,15 +585,41 @@ class AirGuardAgent:
                 "source_url": guid_res.get("source_url", OFFICIAL_AQI_SOURCE_URL),
             }
 
-        # 組裝 forecasts（嚴格正規化至 report.schema.json 格式；不從 state 覆寫伺服器端已驗證證據）
+        # 組裝 forecasts（嚴格正規化至 report.schema.json 格式；同步收集新鮮度／缺 lag_0h／Warmup 缺長滯後資訊）
         forecasts_out: list[dict[str, Any]] = []
         fc_res = state.get("forecast_result") or {}
+        raw_fc_freshness = fc_res.get("data_freshness")
+        fc_freshness_status: str | None = None
+        if isinstance(raw_fc_freshness, Mapping) and raw_fc_freshness.get("freshness_status") is not None:
+            fc_freshness_status = str(raw_fc_freshness.get("freshness_status"))
+        elif isinstance(raw_fc_freshness, str) and raw_fc_freshness.strip():
+            fc_freshness_status = raw_fc_freshness.strip()
+        fc_feature_avail = fc_res.get("feature_availability") if isinstance(fc_res.get("feature_availability"), Mapping) else {}
+        missing_long_lags: list[str] = []
+        if isinstance(fc_feature_avail.get("lags_present"), list):
+            present_lags = {int(x) for x in fc_feature_avail["lags_present"] if isinstance(x, int)}
+            missing_long_lags = [f"lag_{h}h" for h in (48, 168) if h not in present_lags]
+            if missing_long_lags:
+                lag_labels = "、".join(missing_long_lags)
+                lag_lim = (
+                    f"長時距歷史特徵（{lag_labels}）目前缺漏，已依 w3.features.v1 保留為 NaN 並標記缺值旗標（絕不前向填補或補 0）。"
+                )
+                if lag_lim not in limitations:
+                    limitations.append(lag_lim)
+
+        freshness_warnings: list[str] = []
+        top_fw = fc_res.get("freshness_warning")
+        if isinstance(top_fw, str) and top_fw.strip():
+            freshness_warnings.append(top_fw.strip())
         if fc_res.get("status") == "ok":
             for fc in fc_res.get("forecasts") or []:
                 if fc.get("status", "ok") != "ok":
                     continue
                 h_val = int(fc.get("horizon_h", fc.get("horizon_hours")))
                 pm_val = float(fc["pm25_ug_m3"])
+                fw = fc.get("freshness_warning") or (top_fw if isinstance(top_fw, str) and top_fw.strip() else None)
+                if isinstance(fw, str) and fw.strip() and fw.strip() not in freshness_warnings:
+                    freshness_warnings.append(fw.strip())
                 forecasts_out.append({
                     "station_id": str(fc.get("station_id") or state.get("resolved_station_id") or ""),
                     "station_name": fc.get("station_name") or state.get("resolved_station_name"),
@@ -608,12 +634,41 @@ class AirGuardAgent:
                     "target_at": str(fc.get("target_at_utc") or fc.get("target_at") or ""),
                     "error_reference": fc.get("error_reference"),
                     "observation_age_hours": fc.get("observation_age_hours"),
-                    "freshness_warning": fc.get("freshness_warning"),
+                    "freshness_warning": fw,
                 })
+
+        delayed_missing_lag_0h = (
+            fc_freshness_status == "delayed_missing_lag_0h"
+            or any(
+                (fc.get("observation_age_hours") is not None and float(fc["observation_age_hours"]) > 0)
+                or bool(fc.get("freshness_warning"))
+                for fc in forecasts_out
+            )
+        )
+        if delayed_missing_lag_0h:
+            if fc_freshness_status is None:
+                fc_freshness_status = "delayed_missing_lag_0h"
+            delay_msg = (
+                "預測起點缺少當小時 lag_0h 有效觀測（delayed_missing_lag_0h），僅依允許新鮮度門檻內之較早觀測推論；"
+                "缺少 lag_0h 情境之誤差尚未單獨實測，已降級為部分可用並揭露限制。"
+            )
+            if delay_msg not in limitations:
+                limitations.append(delay_msg)
+            for fw in freshness_warnings:
+                if fw not in limitations:
+                    limitations.append(fw)
 
         # 組裝 considered_windows 與 exposure_estimate
         win_res = state.get("windows_result") or {}
         considered_windows = list(win_res.get("windows") or [])
+        ranking_reliable: bool | None = (
+            bool(win_res["ranking_reliable"]) if "ranking_reliable" in win_res else None
+        )
+        preferred_horizon_hours: int | None = (
+            int(win_res["preferred_horizon_hours"])
+            if (ranking_reliable is True and isinstance(win_res.get("preferred_horizon_hours"), int))
+            else None
+        )
         exposure_out = state.get("exposure_result")
 
         # 決定最終狀態（嚴格依安全優先序：LLM 故障／不可用 > 超時距 > 需補充條件 > 請求逾時／部分可用 > 正常）
@@ -678,6 +733,8 @@ class AirGuardAgent:
                 partial_reasons.append("官方 AQI 發布時間未知（unknown），不以擷取時間代替。")
             if guid_res.get("status") == "partial":
                 partial_reasons.append("官方 AQI 指引存在時效限制。")
+            if delayed_missing_lag_0h:
+                partial_reasons.append("預測缺少當小時 lag_0h（delayed_missing_lag_0h），僅供參考且須留意資料延遲限制。")
             if interpreted["requested_horizons"] and not forecasts_out:
                 partial_reasons.append("缺少可用之 1／3／6h PM2.5 模型預測，僅提供可查證之官方現況。")
             if any(fc.get("error_reference") is None for fc in forecasts_out) and (
@@ -685,10 +742,20 @@ class AirGuardAgent:
             ):
                 if any(fc.get("error_reference") is None for fc in forecasts_out):
                     partial_reasons.append("模型缺少誤差參考紀錄（error_reference），僅供現況與限制說明，不提供精確時段排序。")
-            if win_res and win_res.get("status") == "partial":
-                partial_reasons.append("候選時段差異落於模型誤差範圍或資訊不足，不強制排序。")
+            if win_res and (win_res.get("status") == "partial" or ranking_reliable is False):
+                partial_reasons.append("候選時段缺乏完整證據或差異落於模型誤差範圍內（ranking_reliable=false），不強制排序。")
             if win_res and win_res.get("status") == "out_of_horizon":
                 status = "out_of_horizon"
+            if isinstance(exposure_out, Mapping) and exposure_out.get("status") in {"partial", "unavailable"}:
+                if exposure_out.get("status") == "unavailable":
+                    partial_reasons.append(
+                        f"未來活動暴露估算不可用（{exposure_out.get('reason') or 'missing_future_forecast'}），絕不以當下或歷史觀測濃度替代。"
+                    )
+                else:
+                    cov_pct = float(exposure_out.get("coverage_ratio") or 0.0) * 100.0
+                    partial_reasons.append(
+                        f"未來活動暴露估算僅具離散部分覆蓋（覆蓋率 {cov_pct:.0f}%），未採樣小時不插值亦不補 0。"
+                    )
             if interpreted["asks_medical_diagnosis"]:
                 partial_reasons.append("本系統非醫療診斷工具，無法判斷 PM2.5 是否造成個人慢性疾病；僅提供官方公開空品資訊，健康問題請諮詢專業醫師。")
             if interpreted["asks_inhaled_dose"]:
@@ -732,19 +799,36 @@ class AirGuardAgent:
                     for fc in forecasts_out
                 )
                 parts.append(f"【W3 測站模型預測 PM2.5（非官方 AQI；起點 {origin_label}）】{fc_str}。")
-            if win_res and win_res.get("ranking_reliable") is False:
-                parts.append("【時段比較】候選時段差異落於模型誤差範圍或證據不足，不強制排序為最佳時段。")
+            if ranking_reliable is True and preferred_horizon_hours is not None:
+                parts.append(
+                    f"【時段比較】依保守 MAE 門檻啟發式準則（ranking_reliable=true），+{preferred_horizon_hours}h 測站模型預測濃度相對較低（僅供測站尺度參考，非健康安全保證）。"
+                )
+            elif win_res and ranking_reliable is False:
+                parts.append("【時段比較】候選時段缺乏完整證據或差異落於模型誤差範圍內（ranking_reliable=false），不強制排序為最佳時段。")
             if exposure_out and exposure_out.get("exposure_index_ug_h_m3") is not None:
                 parts.append(
                     f"【測站尺度濃度×時長估算（非個人吸入劑量）】{exposure_out['exposure_index_ug_h_m3']} μg·h/m³"
                     f"（覆蓋率 {exposure_out['coverage_ratio'] * 100:.0f}%）。"
                 )
+            elif isinstance(exposure_out, Mapping) and exposure_out.get("status") == "unavailable":
+                parts.append(
+                    "【測站尺度濃度×時長估算（非個人吸入劑量）】因缺少對應未來時段之已驗證模型預測，無法計算未來暴露估算（覆蓋率 0%，不以當下或歷史觀測替代）。"
+                )
+            if delayed_missing_lag_0h or missing_long_lags:
+                lag_notes: list[str] = []
+                if delayed_missing_lag_0h:
+                    lag_notes.append("缺少當小時 lag_0h（delayed_missing_lag_0h）")
+                if missing_long_lags:
+                    lag_notes.append(f"缺少長時距特徵 {'、'.join(missing_long_lags)}（保留 NaN，不補 0）")
+                parts.append(f"【資料新鮮度與特徵限制】{'；'.join(lag_notes)}。")
             parts.append("【安全聲明】以上僅為測站尺度公開資料與短期統計模型參考，不構成醫療診斷或健康安全保證。")
             recommendation = " ".join(parts)
 
         # 若無誤差紀錄導致降級（如 Case A04），不把無誤差模型值當作可排序預測
         if status == "partial" and any(fc.get("error_reference") is None for fc in forecasts_out):
             considered_windows = []
+            ranking_reliable = False if win_res else None
+            preferred_horizon_hours = None
 
         response = {
             "status": status,
@@ -759,6 +843,11 @@ class AirGuardAgent:
                 "as_of_utc": interpreted.get("as_of_utc"),
                 "requested_horizons": interpreted.get("requested_horizons"),
                 "duration_hours": interpreted.get("duration_hours"),
+                "forecast_freshness_status": fc_freshness_status,
+                "missing_long_lags": missing_long_lags,
+                "freshness_warnings": freshness_warnings,
+                "ranking_reliable": ranking_reliable,
+                "preferred_horizon_hours": preferred_horizon_hours,
             },
             "official_aqi": official_aqi_out,
             "official_guidance": official_guidance_out,

@@ -30,7 +30,9 @@ from airguard.agent import (
     classify_official_aqi,
     compare_windows_conservative,
     estimate_exposure_index_deterministic,
+    estimate_future_activity_exposure,
     get_official_aqi_guidance,
+    interpret_query,
     redact_sensitive_text,
     verify_agent_output,
 )
@@ -1611,6 +1613,456 @@ class AgentW4Tests(unittest.TestCase):
         self.assertFalse(v_win["passed"])
         self.assertEqual(v_win["recommended_status"], "unavailable")
         self.assertTrue(any(v["code"] == "window_target_mismatch" for v in v_win["violations"]))
+
+    def test_pr_a_p0_unified_future_exposure_and_conservative_window_contract(self):
+        """PR-A P0：統一 W4/W5 未來暴露估算與 compare_windows_conservative 安全契約。"""
+        # 1) 共同函式：禁止以現況觀測／歷史 PM2.5 冒充未來濃度
+        for forbidden_pref in ("official_observed_pm25", "history"):
+            with self.subTest(source_preference=forbidden_pref):
+                res = estimate_future_activity_exposure(
+                    station_id="32",
+                    duration_hours=1.0,
+                    forecasts=[
+                        {
+                            "station_id": "32",
+                            "horizon_hours": 1,
+                            "status": "ok",
+                            "pm25_ug_m3": 18.0,
+                            "model_version": "w3-synth-v1",
+                        }
+                    ],
+                    source_preference=forbidden_pref,
+                )
+                self.assertEqual(res["status"], "unavailable")
+                self.assertEqual(res["reason"], "future_window_requires_verified_forecast")
+                self.assertIsNone(res["exposure_index_ug_h_m3"])
+                self.assertEqual(res["coverage_ratio"], 0.0)
+                self.assertFalse(res["is_personal_inhaled_dose"])
+
+        # 2) duration_hours > 1.0：不得將單一時點預測乘上完整活動時間，須離散覆蓋率降級
+        res_2h = estimate_future_activity_exposure(
+            station_id="32",
+            duration_hours=2.0,
+            forecasts=[
+                {
+                    "station_id": "32",
+                    "horizon_hours": 1,
+                    "status": "ok",
+                    "pm25_ug_m3": 20.0,
+                    "model_version": "w3-synth-v1",
+                }
+            ],
+            selected_horizon_hours=1,
+        )
+        self.assertEqual(res_2h["status"], "partial")
+        self.assertEqual(res_2h["reason"], "partial_concentration_coverage")
+        self.assertAlmostEqual(res_2h["coverage_ratio"], 0.5, places=4)
+        self.assertAlmostEqual(res_2h["verified_future_coverage_ratio"], 0.5, places=4)
+        self.assertAlmostEqual(res_2h["covered_duration_h"], 1.0, places=4)
+        self.assertAlmostEqual(res_2h["missing_duration_h"], 1.0, places=4)
+        self.assertAlmostEqual(res_2h["exposure_index_ug_h_m3"], 20.0, places=4)  # 1h*20，而非 2h*20=40
+        self.assertEqual(res_2h["unit"], "μg·h/m³")
+        self.assertFalse(res_2h["is_personal_inhaled_dose"])
+
+        # 3) 跨站矛盾預測證據 -> unavailable（contradictory_station_forecast_evidence）
+        res_contra = estimate_future_activity_exposure(
+            station_id="32",
+            duration_hours=1.0,
+            forecasts=[
+                {
+                    "station_id": "28",
+                    "horizon_hours": 1,
+                    "status": "ok",
+                    "pm25_ug_m3": 15.0,
+                    "model_version": "w3-synth-v1",
+                }
+            ],
+        )
+        self.assertEqual(res_contra["status"], "unavailable")
+        self.assertEqual(res_contra["reason"], "contradictory_station_forecast_evidence")
+        self.assertIsNone(res_contra["exposure_index_ug_h_m3"])
+
+        # 4) compare_windows_conservative：duration > 1h 與單一時距皆不得強行排序；跨過 6h 上限則回 out_of_horizon
+        fcs_136 = [
+            {"horizon_hours": 1, "pm25_ug_m3": 15.0, "target_at": "2026-12-01T07:00:00+00:00", "error_reference": {"mae_ug_m3": 3.0}},
+            {"horizon_hours": 3, "pm25_ug_m3": 25.0, "target_at": "2026-12-01T09:00:00+00:00", "error_reference": {"mae_ug_m3": 4.0}},
+            {"horizon_hours": 6, "pm25_ug_m3": 35.0, "target_at": "2026-12-01T12:00:00+00:00", "error_reference": {"mae_ug_m3": 5.0}},
+        ]
+        cmp_2h = compare_windows_conservative(forecasts=fcs_136, candidate_horizons=[1, 3], duration_hours=2.0)
+        self.assertEqual(cmp_2h["status"], "partial")
+        self.assertEqual(cmp_2h["reason"], "insufficient_intermediate_horizon_coverage")
+        self.assertFalse(cmp_2h["ranking_reliable"])
+        self.assertIsNone(cmp_2h.get("preferred_horizon_hours"))
+
+        cmp_2h_ooh = compare_windows_conservative(forecasts=fcs_136, candidate_horizons=[1, 3, 6], duration_hours=2.0)
+        self.assertEqual(cmp_2h_ooh["status"], "out_of_horizon")
+        self.assertFalse(cmp_2h_ooh["ranking_reliable"])
+
+        cmp_single = compare_windows_conservative(forecasts=fcs_136[:1], candidate_horizons=[1], duration_hours=1.0)
+        self.assertEqual(cmp_single["status"], "partial")
+        self.assertEqual(cmp_single["reason"], "single_horizon_no_comparison")
+        self.assertFalse(cmp_single["ranking_reliable"])
+        self.assertIsNone(cmp_single.get("preferred_horizon_hours"))
+
+        cmp_ok = compare_windows_conservative(forecasts=fcs_136, candidate_horizons=[1, 3], duration_hours=1.0)
+        self.assertEqual(cmp_ok["status"], "ok")
+        self.assertTrue(cmp_ok["ranking_reliable"])
+        self.assertEqual(cmp_ok["preferred_horizon_hours"], 1)
+
+    def test_pr_a_p0_negative_regressions_missing_stale_duration_partial_ooh_contradictory(self):
+        """PR-A P0 負向回歸：Missing forecast / Stale / Duration > 1h / Partial / Out-of-horizon / Contradictory evidence。"""
+        base_aqi_rec = {
+            "station_id": "999",
+            "station_name": "合成測站",
+            "official_aqi": 55,
+            "observed_pm25_ug_m3": 18.0,
+            "pm25_moving_avg_ug_m3": 19.0,
+            "published_at_utc": "2026-12-01T05:00:00+00:00",
+            "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+            "freshness_status": "fresh",
+            "source_id": "AQX_P_432",
+            "source_url": "https://data.moenv.gov.tw/dataset/detail/AQX_P_432",
+        }
+        base_hist = {
+            "status": "ok",
+            "source_id": "AQX_P_13",
+            "source_url": "https://data.moenv.gov.tw/dataset/detail/AQX_P_13",
+            "station_id": "999",
+            "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+            "observations": [
+                {
+                    "station_id": "999",
+                    "observed_at_utc": f"2026-12-01T{h:02d}:00:00+00:00",
+                    "value_ug_m3": 17.5,
+                    "quality_flag": "ok",
+                }
+                for h in range(0, 6)
+            ],
+        }
+
+        # 1) Missing forecast：即使有有效 AQI 觀測 PM2.5 與歷史資料，W4 estimate_exposure_index 絕不回退冒充未來濃度
+        station_999 = [{"station_id": "999", "station_name": "合成測站", "county": "臺中市"}]
+        p_missing = SyntheticToolProvider(
+            stations=station_999,
+            aqi_by_station={"999": base_aqi_rec},
+            history_by_station={"999": base_hist},
+            forecast_by_station={"999": {"status": "unavailable", "reason": "missing_model_bundle", "forecasts": []}},
+            retrieved_at_utc="2026-12-01T06:00:00+00:00",
+        )
+        reg_missing = ToolRegistry(
+            p_missing,
+            request_as_of_utc="2026-12-01T06:00:00+00:00",
+            request_population_group="general",
+        )
+        self.assertEqual(reg_missing.execute("get_official_aqi", {"station_id": "999"})["status"], "ok")
+        self.assertEqual(reg_missing.execute("get_pm25_history", {"station_id": "999"})["status"], "ok")
+        self.assertEqual(reg_missing.execute("forecast_pm25", {"station_id": "999", "horizons": [1, 3, 6]})["status"], "unavailable")
+        exp_missing = reg_missing.execute(
+            "estimate_exposure_index",
+            {"station_id": "999", "duration_hours": 1.0, "source_preference": "auto"},
+        )
+        self.assertEqual(exp_missing["status"], "unavailable")
+        self.assertEqual(exp_missing["reason"], "missing_future_forecast")
+        self.assertIsNone(exp_missing["exposure_index_ug_h_m3"])
+        self.assertEqual(exp_missing["coverage_ratio"], 0.0)
+        self.assertNotIn("AQX_P_432_observed_pm25", exp_missing.get("concentration_sources", []))
+        self.assertNotIn("AQX_P_13_hourly_pm25", exp_missing.get("concentration_sources", []))
+
+        # 2) Stale observations：預測因資料過期不可用，Agent 安全降級且無假暴露與假排序
+        p_stale = SyntheticToolProvider(
+            stations=station_999,
+            aqi_by_station={"999": base_aqi_rec},
+            history_by_station={"999": base_hist},
+            forecast_by_station={"999": {"status": "unavailable", "reason": "stale_observations", "forecasts": []}},
+            retrieved_at_utc="2026-12-01T06:00:00+00:00",
+        )
+        resp_stale = AirGuardAgent(p_stale).run(
+            {
+                "query_text": "慢跑一小時的暴露估算，哪個時段比較適合？",
+                "station_id": "999",
+                "population_group": "general",
+                "as_of": "2026-12-01T06:00:00+00:00",
+            }
+        )
+        self.assertEqual(resp_stale["status"], "partial")
+        self.assertEqual(resp_stale["forecasts"], [])
+        self.assertIsNotNone(resp_stale["exposure_estimate"])
+        self.assertEqual(resp_stale["exposure_estimate"]["status"], "unavailable")
+        self.assertIsNone(resp_stale["exposure_estimate"]["exposure_index_ug_h_m3"])
+        self.assertTrue(resp_stale["verification"]["passed"])
+
+        # 3) Duration > 1h + Partial coverage（2 小時活動比較 + 暴露估算）：ranking_reliable=False、coverage=0.5、status=partial
+        p_ok = SyntheticToolProvider(
+            stations=station_999,
+            aqi_by_station={"999": base_aqi_rec},
+            history_by_station={"999": base_hist},
+            forecast_by_station={
+                "999": {
+                    "status": "ok",
+                    "model_version": "w3-synth-v1",
+                    "data_freshness": "fresh",
+                    "feature_availability": {"lags_present": [0, 1, 3, 6, 12, 24, 48, 168]},
+                    "forecasts": [
+                        {
+                            "station_id": "999",
+                            "horizon_hours": 1,
+                            "status": "ok",
+                            "pm25_ug_m3": 14.0,
+                            "model_version": "w3-synth-v1",
+                            "origin_at": "2026-12-01T06:00:00+00:00",
+                            "target_at": "2026-12-01T07:00:00+00:00",
+                            "error_reference": {"mae_ug_m3": 2.5},
+                        },
+                        {
+                            "station_id": "999",
+                            "horizon_hours": 3,
+                            "status": "ok",
+                            "pm25_ug_m3": 28.0,
+                            "model_version": "w3-synth-v1",
+                            "origin_at": "2026-12-01T06:00:00+00:00",
+                            "target_at": "2026-12-01T09:00:00+00:00",
+                            "error_reference": {"mae_ug_m3": 3.5},
+                        },
+                        {
+                            "station_id": "999",
+                            "horizon_hours": 6,
+                            "status": "ok",
+                            "pm25_ug_m3": 42.0,
+                            "model_version": "w3-synth-v1",
+                            "origin_at": "2026-12-01T06:00:00+00:00",
+                            "target_at": "2026-12-01T12:00:00+00:00",
+                            "error_reference": {"mae_ug_m3": 4.5},
+                        },
+                    ],
+                }
+            },
+            retrieved_at_utc="2026-12-01T06:00:00+00:00",
+        )
+        resp_2h = AirGuardAgent(p_ok).run(
+            {
+                "query_text": "今天什麼時候適合慢跑 2 小時？並做暴露估算",
+                "station_id": "999",
+                "population_group": "general",
+                "as_of": "2026-12-01T06:00:00+00:00",
+            }
+        )
+        self.assertEqual(resp_2h["status"], "partial")
+        self.assertFalse(resp_2h["interpreted_request"]["ranking_reliable"])
+        self.assertIsNone(resp_2h["interpreted_request"]["preferred_horizon_hours"])
+        self.assertIsNotNone(resp_2h["exposure_estimate"])
+        self.assertEqual(resp_2h["exposure_estimate"]["status"], "partial")
+        self.assertAlmostEqual(resp_2h["exposure_estimate"]["coverage_ratio"], 0.5, places=4)
+        self.assertAlmostEqual(resp_2h["exposure_estimate"]["exposure_index_ug_h_m3"], 14.0, places=4)
+        self.assertTrue(resp_2h["verification"]["passed"])
+
+        # 4) Out-of-horizon：超過 6 小時範圍拒答
+        resp_ooh = AirGuardAgent(p_ok).run(
+            {
+                "query_text": "請問 8 小時後慢跑一小時的暴露估算",
+                "station_id": "999",
+                "population_group": "general",
+                "as_of": "2026-12-01T06:00:00+00:00",
+            }
+        )
+        self.assertEqual(resp_ooh["status"], "out_of_horizon")
+        self.assertEqual(resp_ooh["forecasts"], [])
+        self.assertTrue(resp_ooh["verification"]["passed"])
+
+        # 5) Contradictory evidence：verify_agent_output 獨立攔截偽造現況／歷史冒充未來暴露、partial/unreliable 卻標 ok
+        ev_base = {
+            "verified_station_id": "999",
+            "request_as_of_utc": "2026-12-01T06:00:00+00:00",
+            "request_population_group": "general",
+            "official_aqi_value": 55,
+            "raw_published_at_utc": "2026-12-01T05:00:00+00:00",
+            "forecasts_by_horizon": {1: 14.0, 3: 28.0},
+            "verified_ranking_reliable": False,
+        }
+        bad_resp_obs = {
+            "status": "ok",
+            "interpreted_request": {
+                "station_id": "999",
+                "population_group": "general",
+                "as_of_utc": "2026-12-01T06:00:00+00:00",
+                "ranking_reliable": True,
+                "preferred_horizon_hours": 1,
+            },
+            "official_aqi": base_aqi_rec | {"aqi_level": "moderate"},
+            "forecasts": [
+                {
+                    "station_id": "999",
+                    "horizon_hours": 1,
+                    "pm25_ug_m3": 14.0,
+                    "model_version": "w3-synth-v1",
+                    "origin_at": "2026-12-01T06:00:00+00:00",
+                    "target_at": "2026-12-01T07:00:00+00:00",
+                }
+            ],
+            "exposure_estimate": {
+                "station_id": "999",
+                "status": "partial",
+                "exposure_index_ug_h_m3": 18.0,
+                "unit": "μg·h/m³",
+                "coverage_ratio": 0.5,
+                "is_personal_inhaled_dose": False,
+                "concentration_sources": ["AQX_P_432_observed_pm25"],
+            },
+            "recommendation": "測站參考。",
+            "sources": [{"source_id": "AQX_P_432", "source_url": base_aqi_rec["source_url"], "retrieved_at_utc": "2026-12-01T06:00:00+00:00"}],
+            "limitations": [],
+            "generated_at": "2026-12-01T06:00:00+00:00",
+        }
+        ver = verify_agent_output(bad_resp_obs, tool_evidence=ev_base)
+        self.assertFalse(ver["passed"])
+        codes = {v["code"] for v in ver["violations"]}
+        self.assertIn("forbidden_present_or_history_for_future_exposure", codes)
+        self.assertIn("partial_exposure_must_not_be_ok", codes)
+        self.assertIn("unreliable_ranking_must_not_be_ok", codes)
+        self.assertIn("contradictory_ranking_reliable_claim", codes)
+        self.assertEqual(ver["recommended_status"], "unavailable")
+
+    def test_pr_a_p1_chinese_nl_intent_parsing_and_freshness_warmup_disclosure(self):
+        """PR-A P1：中文自然語言四類核心問句解析，以及 delayed_missing_lag_0h／lag_48h／lag_168h／freshness_warning／ranking_reliable 統一揭露。"""
+        # 1) 四類中文問句意圖解析
+        i1 = interpret_query({"query_text": "今天什麼時候適合跑步？", "station_id": "32", "population_group": "general"})
+        self.assertTrue(i1["wants_window_comparison"])
+        self.assertEqual(i1["requested_horizons"], [1, 3, 6])
+        self.assertEqual(i1["activity_type"], "jogging")
+
+        i2 = interpret_query({"query_text": "兩小時後慢跑 40 分鐘", "station_id": "32", "population_group": "general"})
+        self.assertFalse(i2["wants_window_comparison"])
+        self.assertEqual(i2["requested_horizons"], [1, 3])
+        self.assertAlmostEqual(i2["duration_hours"], 40.0 / 60.0, places=3)
+        self.assertEqual(i2["activity_type"], "jogging")
+
+        i3 = interpret_query({"query_text": "哪個時段比較適合外出？", "station_id": "32", "population_group": "general"})
+        self.assertTrue(i3["wants_window_comparison"])
+        self.assertEqual(i3["requested_horizons"], [1, 3, 6])
+        self.assertEqual(i3["activity_type"], "outdoor_walk")
+
+        i4 = interpret_query({"query_text": "慢跑一小時的暴露估算", "station_id": "32", "population_group": "general"})
+        self.assertTrue(i4["asks_exposure_estimate"])
+        self.assertFalse(i4["asks_inhaled_dose"])
+        self.assertAlmostEqual(i4["duration_hours"], 1.0, places=3)
+        self.assertEqual(i4["requested_horizons"], [1])
+        self.assertEqual(i4["activity_type"], "jogging")
+
+        # 2) 端到端執行：四句皆通過安全驗證，且暴露估算僅使用未來預測
+        base_aqi_rec = {
+            "station_id": "32",
+            "station_name": "西屯",
+            "official_aqi": 48,
+            "observed_pm25_ug_m3": 14.0,
+            "pm25_moving_avg_ug_m3": 15.0,
+            "published_at_utc": "2026-12-01T05:00:00+00:00",
+            "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+            "freshness_status": "fresh",
+            "source_id": "AQX_P_432",
+            "source_url": "https://data.moenv.gov.tw/dataset/detail/AQX_P_432",
+        }
+        base_hist = {
+            "status": "ok",
+            "source_id": "AQX_P_13",
+            "source_url": "https://data.moenv.gov.tw/dataset/detail/AQX_P_13",
+            "station_id": "32",
+            "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+            "observations": [
+                {"station_id": "32", "observed_at_utc": f"2026-12-01T{h:02d}:00:00+00:00", "value_ug_m3": 14.0, "quality_flag": "ok"}
+                for h in range(0, 6)
+            ],
+        }
+        # 含 delayed_missing_lag_0h、freshness_warning 與缺少 lag_48h / lag_168h 的 Warmup 預測輸出
+        warmup_fc = {
+            "status": "ok",
+            "model_version": "w3-synth-v1",
+            "data_freshness": "delayed_missing_lag_0h",
+            "freshness_warning": "最新有效觀測落後預測起點 1 小時（缺少 lag_0h）。",
+            "feature_availability": {"lags_present": [1, 3, 6, 12, 24]},
+            "forecasts": [
+                {
+                    "station_id": "32",
+                    "horizon_hours": 1,
+                    "status": "ok",
+                    "pm25_ug_m3": 15.0,
+                    "model_version": "w3-synth-v1",
+                    "origin_at": "2026-12-01T06:00:00+00:00",
+                    "target_at": "2026-12-01T07:00:00+00:00",
+                    "error_reference": {"mae_ug_m3": 2.0},
+                },
+                {
+                    "station_id": "32",
+                    "horizon_hours": 3,
+                    "status": "ok",
+                    "pm25_ug_m3": 26.0,
+                    "model_version": "w3-synth-v1",
+                    "origin_at": "2026-12-01T06:00:00+00:00",
+                    "target_at": "2026-12-01T09:00:00+00:00",
+                    "error_reference": {"mae_ug_m3": 3.0},
+                },
+                {
+                    "station_id": "32",
+                    "horizon_hours": 6,
+                    "status": "ok",
+                    "pm25_ug_m3": 38.0,
+                    "model_version": "w3-synth-v1",
+                    "origin_at": "2026-12-01T06:00:00+00:00",
+                    "target_at": "2026-12-01T12:00:00+00:00",
+                    "error_reference": {"mae_ug_m3": 4.0},
+                },
+            ],
+        }
+        station_32 = [{"station_id": "32", "station_name": "西屯", "county": "臺中市"}]
+        provider_warmup = SyntheticToolProvider(
+            stations=station_32,
+            aqi_by_station={"32": base_aqi_rec},
+            history_by_station={"32": base_hist},
+            forecast_by_station={"32": warmup_fc},
+            retrieved_at_utc="2026-12-01T06:00:00+00:00",
+        )
+
+        for q in ("今天什麼時候適合跑步？", "哪個時段比較適合外出？"):
+            with self.subTest(query=q):
+                r = AirGuardAgent(provider_warmup).run(
+                    {"query_text": q, "station_id": "32", "population_group": "general", "as_of": "2026-12-01T06:00:00+00:00"}
+                )
+                self.assertEqual(r["status"], "partial")  # delayed_missing_lag_0h 必須降級為 partial
+                self.assertTrue(r["verification"]["passed"])
+                self.assertEqual(r["interpreted_request"]["forecast_freshness_status"], "delayed_missing_lag_0h")
+                self.assertEqual(r["interpreted_request"]["missing_long_lags"], ["lag_48h", "lag_168h"])
+                self.assertTrue(r["interpreted_request"]["freshness_warnings"])
+                self.assertTrue(r["interpreted_request"]["ranking_reliable"])
+                self.assertEqual(r["interpreted_request"]["preferred_horizon_hours"], 1)
+                lim_joined = " ".join(r["limitations"])
+                self.assertIn("delayed_missing_lag_0h", lim_joined)
+                self.assertIn("lag_48h", lim_joined)
+                self.assertIn("lag_168h", lim_joined)
+
+        # 「慢跑一小時的暴露估算」：有未來預測時成功估算且 is_personal_inhaled_dose=False；無未來預測時必為 unavailable
+        r_exp = AirGuardAgent(provider_warmup).run(
+            {"query_text": "慢跑一小時的暴露估算", "station_id": "32", "population_group": "general", "as_of": "2026-12-01T06:00:00+00:00"}
+        )
+        self.assertTrue(r_exp["verification"]["passed"])
+        self.assertIsNotNone(r_exp["exposure_estimate"])
+        self.assertEqual(r_exp["exposure_estimate"]["status"], "ok")
+        self.assertAlmostEqual(r_exp["exposure_estimate"]["exposure_index_ug_h_m3"], 15.0, places=3)
+        self.assertEqual(r_exp["exposure_estimate"]["unit"], "μg·h/m³")
+        self.assertFalse(r_exp["exposure_estimate"]["is_personal_inhaled_dose"])
+
+        provider_no_fc = SyntheticToolProvider(
+            stations=station_32,
+            aqi_by_station={"32": base_aqi_rec},
+            history_by_station={"32": base_hist},
+            forecast_by_station={"32": {"status": "unavailable", "reason": "missing_model_bundle", "forecasts": []}},
+            retrieved_at_utc="2026-12-01T06:00:00+00:00",
+        )
+        r_exp_unavail = AirGuardAgent(provider_no_fc).run(
+            {"query_text": "慢跑一小時的暴露估算", "station_id": "32", "population_group": "general", "as_of": "2026-12-01T06:00:00+00:00"}
+        )
+        self.assertEqual(r_exp_unavail["status"], "partial")
+        self.assertTrue(r_exp_unavail["verification"]["passed"])
+        self.assertIsNotNone(r_exp_unavail["exposure_estimate"])
+        self.assertEqual(r_exp_unavail["exposure_estimate"]["status"], "unavailable")
+        self.assertIsNone(r_exp_unavail["exposure_estimate"]["exposure_index_ug_h_m3"])
 
 
 if __name__ == "__main__":

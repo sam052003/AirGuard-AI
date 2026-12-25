@@ -25,6 +25,7 @@ from ..agent import (
     ToolWorkerPoolExhaustedError,
     compare_windows_conservative,
     estimate_exposure_index_deterministic,
+    estimate_future_activity_exposure,
     redact_sensitive_text,
 )
 from ..agent.adapters import resolve_trusted_forecast_service
@@ -1244,7 +1245,7 @@ class AirGuardAPIService:
                 if lim not in limitations:
                     limitations.append(lim)
 
-        # 4) 保守活動時段比較（僅對 1/3/6h 有效預測；duration > 1h 時嚴禁將單點預測當作連續多小時已知）
+        # 4) 保守活動時段比較（共用 W4/W5 單一實作 compare_windows_conservative，含 duration > 1h 與單一時距降級保護）
         win_comp: dict[str, Any] | None = None
         if fc_res.get("status") == "ok" and fc_res.get("forecasts"):
             win_comp = compare_windows_conservative(
@@ -1252,71 +1253,24 @@ class AirGuardAPIService:
                 candidate_horizons=dedup_horizons,
                 duration_hours=req.duration_hours,
             )
-            if req.duration_hours > 1.0:
-                win_comp["status"] = "partial"
-                win_comp["reason"] = "insufficient_intermediate_horizon_coverage"
-                win_comp["ranking_reliable"] = False
-                win_comp.pop("preferred_horizon_hours", None)
-                msg = (
-                    f"活動時長為 {req.duration_hours:g}h，但 W3 僅提供離散 1／3／6h 預測點（每點最多涵蓋 1h），"
-                    "缺少中間未採樣小時之實測或模型證據，絕不插值補齊亦不強制選出最佳時段。"
-                )
-                win_comp.setdefault("limitations", []).append(msg)
             for lim in win_comp.get("limitations") or []:
                 if lim not in limitations:
                     limitations.append(lim)
 
-        # 5) 確定性測站尺度濃度×時間估算（嚴禁以當下 AQX_P_432 或歷史 AQX_P_13 冒充未來濃度；僅能使用對應未來時點已驗證 W3 預測）
+        # 5) 確定性測站尺度濃度×時間估算（共用 W4/W5 單一契約 estimate_future_activity_exposure：嚴禁現況／歷史替代未來、duration > 1h 僅覆蓋 1h）
         selected_h = (
             win_comp.get("preferred_horizon_hours")
             if (win_comp and win_comp.get("ranking_reliable") and win_comp.get("preferred_horizon_hours") is not None)
             else dedup_horizons[0]
         )
-        conc_val: float | None = None
-        conc_src = "missing_future_forecast"
-        if fc_res.get("status") == "ok":
-            for fc in fc_res.get("forecasts") or []:
-                if fc.get("status", "ok") == "ok" and int(fc.get("horizon_h", fc.get("horizon_hours", -1))) == int(selected_h):
-                    val_candidate = fc.get("pm25_ug_m3")
-                    if val_candidate is not None and not isinstance(val_candidate, bool) and math.isfinite(float(val_candidate)) and float(val_candidate) >= 0.0:
-                        conc_val = float(val_candidate)
-                        conc_src = f"model_pm25:{fc.get('model_version')} (+{selected_h}h)"
-                    break
-
-        covered_slot_h = min(float(req.duration_hours), 1.0)
-        segments: list[dict[str, Any]] = [
-            {
-                "segment_label": f"+{selected_h}h 未來時段（前 {covered_slot_h:g}h）",
-                "station_id": req.station_id,
-                "concentration_ug_m3": conc_val,
-                "duration_h": round(covered_slot_h, 4),
-                "unit": "μg/m³",
-                "concentration_source": conc_src if conc_val is not None else "missing_future_forecast",
-            }
-        ]
-        if float(req.duration_hours) > 1.0:
-            rem_h = round(float(req.duration_hours) - 1.0, 4)
-            segments.append({
-                "segment_label": f"+{selected_h}h 後續未覆蓋區間（{rem_h:g}h，無驗證逐時預測）",
-                "station_id": req.station_id,
-                "concentration_ug_m3": None,
-                "duration_h": rem_h,
-                "unit": "μg/m³",
-                "concentration_source": "unknown_unmodeled_intermediate_hour",
-            })
-
-        exposure = estimate_exposure_index_deterministic(station_id=req.station_id, segments=segments)
-        exposure["segments"] = segments
-        exposure["evaluated_horizon_hours"] = int(selected_h)
-        exposure["verified_future_coverage_ratio"] = exposure["coverage_ratio"]
-        if conc_val is None:
-            exposure["reason"] = str(fc_res.get("reason") or "missing_future_forecast")
-            no_fc_msg = (
-                f"未來 +{selected_h}h 時段缺少已驗證之 W3 模型預測，無法計算未來暴露指數（coverage_ratio=0）；"
-                "絕不以當下 AQX_P_432 或歷史 AQX_P_13 觀測濃度冒充未來數值。"
-            )
-            if no_fc_msg not in exposure.get("limitations", []):
-                exposure.setdefault("limitations", []).append(no_fc_msg)
+        exposure = estimate_future_activity_exposure(
+            station_id=req.station_id,
+            duration_hours=float(req.duration_hours),
+            forecasts=fc_res.get("forecasts") if fc_res.get("status") == "ok" else [],
+            selected_horizon_hours=int(selected_h),
+            forecast_unavailable_reason=str(fc_res.get("reason") or "missing_future_forecast"),
+            source_preference="forecast",
+        )
         for lim in exposure.get("limitations") or []:
             if lim not in limitations:
                 limitations.append(lim)

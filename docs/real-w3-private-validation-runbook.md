@@ -1,23 +1,24 @@
 # AirGuard AI｜W6-RealML-G1 私有 W3 模型 Linux Python 3.12 驗證操作書與威脅模型
 
 **對應 Issue**：`#46`（W6-RealML-G1-Prep，Parent `#45`，總 Release Gate `#40` 維持 OPEN／HOLD）  
-**最後更新**：2026-12-22  
-**目前狀態**：**僅完成可審查之未啟用工作流範本、守門腳本與安全操作書（零私有模型傳輸、零建立私有倉庫、零雲端執行）**
+**最後更新**：2026-12-25  
+**目前狀態**：**G1 真實 18 模型 Linux Python 3.12 ABI Parity 已於 2026-12-22 獨立私有倉庫實測通過（Run `51063903844`），惟短期 Private Release 清理期限為 `2026-12-29`，且 G3／G4 正式上線仍維持未通過／HOLD**
 
-> **嚴格授權與誠實聲明**：
-> - 本文件與 [`docs/templates/real-w3-private-verify.workflow.yml.example`](templates/real-w3-private-verify.workflow.yml.example) **僅為準備與審查交付物**，不構成私有模型上傳、Private Repo 建立、GitHub Actions 執行或任何雲端資源啟用之授權。**目前尚未執行任何真實 18 模型 Linux Python 3.12 Parity 測試**。
-> - **前置順序強制規定**：唯有在 **PR `#47` 正式合併至 `main`**、**且**專案負責人於 Issue `#45` 逐項書面核准（A–E）之後，始得由負責人親自建立獨立 Private Repo、檢視並鎖定「合併後之 `main` 40 位 commit SHA」，才可啟用該私有工作流。
-> - **禁止未修改直接執行**：範本中不可變之 `env.APPROVED_PUBLIC_REPO_COMMIT_SHA` 預設為 Fail-Closed 佔位符 `REPLACE_WITH_OWNER_AUDITED_MERGED_MAIN_40HEX_SHA`（且已明文封鎖合併前之過時 SHA `80173d80210c60b864b9d592d62e10190afc624b`）；未經人工審查並手動填入已合併之 `main` 40 位 SHA 前，工作流會於 Checkout 前自動中止。
-> - 專案負責人完成 Issue `#45` 全部五項（A–E）書面逐項核准並親自在獨立 Private Repo 完成驗證前，所有真實上線 Gate 強制維持以下狀態：
->   - `real_w3_linux_py312_abi_parity=blocked`
->   - `private_model_delivery=not_run`
->   - `vercel_real_ml_function_size=not_run`
+> **G1 真實驗證紀錄與嚴格授權／清理聲明**：
+> - **G1 已實測通過（2026-12-22）**：在 PR `#47` 正式合併至 `main`（審查鎖定公開 Commit `9a737257440cb63f5206b7e05829a820c17d5aca`）且專案負責人完成 Issue `#45` 授權後，已於獨立私有倉庫 `sam052003/airguard-w3-private-verify` 手動執行 `workflow_dispatch`（**Run ID `51063903844`**，UTC `2026-12-22 13:00:55–13:01:46`，51s，`completed/success`）：
+>   - `real_w3_linux_py312_abi_parity=passed`（`18/18` 精選真實模型、`max_abs_diff_ug_m3=0.0`、`max_rel_diff=0.0`、`nvidia_cuda_mib=0.0`、冷載 `462.56 ms`、Peak RSS `217.43 MiB`、`is_synthetic_bundle=false`）。
+>   - 僅保留脫敏摘要作為 Issue `#45` 證據；公開倉庫持續零 `.joblib`、零 Windows 基線與零私有憑證。
+> - **短期資產清理期限（最遲 `2026-12-29`）**：Private Release `w3-g1-parity-20261222`（`w3_taichung6_selected18.tar.gz`、`windows_baseline_minimal.json`）與 Run `51063903844` 日誌須於 **`2026-12-29`** 前依序清理（**先撤銷 G2 Canary PAT 並停用／刪除一次性 Canary `airguard-w3-ml-canary`，再刪除 Release 與 Tag**），絕不可將短期 Release 當作長期 Production 模型來源。
+> - **範本重用與 Fail-Closed 前置規則**：本文件與 [`docs/templates/real-w3-private-verify.workflow.yml.example`](templates/real-w3-private-verify.workflow.yml.example) 範本仍維持 Fail-Closed 佔位符 `REPLACE_WITH_OWNER_AUDITED_MERGED_MAIN_40HEX_SHA`（且明文封鎖合併前過時 SHA `80173d80210c60b864b9d592d62e10190afc624b`）；未來若因依賴升級或模型變更需重跑 G1，仍須人工審查並替換為最新已合併之 `main` 40 位 SHA 後始得執行。
+> - **G3／G4 誠實未通過狀態（嚴禁以 G1／G2 通過冒充正式 Live ML 上線）**：
+>   - `real_w3_linux_py312_abi_parity=passed`（Run `51063903844`，`2026-12-22`；短期 Release 待 `2026-12-29` 前清理）
+>   - `g1_private_release_cleanup=pending_due_2026-12-29`
 >   - `cloud_postgres=not_configured`
 >   - `hourly_collector_schedule=disabled`
 >   - `ml_live_verified=not_run`
 >   - `external_llm_verified=not_run`
 >   - `w3_test_split=sealed_not_evaluated`
-> - **重要風險揭露**：**GitHub Actions Private Repo Runner 並非完全零風險的離線環境**。上傳至私有 Release Assets 與於 GitHub-hosted Ubuntu Runner 執行期間，檔案會經由第三方雲端供應商（GitHub／Microsoft）之網路、暫存磁碟與記憶體處理，且刪除後備份系統並非密碼學即時抹除；專案負責人必須明確核准此資料處理方式後始得執行。
+> - **重要風險揭露**：**GitHub Actions Private Repo Runner 並非完全零風險的離線環境**。上傳至私有 Release Assets 與於 GitHub-hosted Ubuntu Runner 執行期間，檔案會經由第三方雲端供應商（GitHub／Microsoft）之網路、暫存磁碟與記憶體處理，且刪除後備份系統並非密碼學即時抹除；任何再次傳輸皆須專案負責人明確核准。
 
 ---
 

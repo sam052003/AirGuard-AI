@@ -901,12 +901,16 @@ class TestW6RealMLPrivateParityPrep(unittest.TestCase):
             self.assertIn("invalid_numeric_field:max_abs_diff_ug_m3", errs_m4)
 
     def test_runbook_and_release_gates_preserve_honest_blocked_and_not_run_states(self) -> None:
-        """Task B/C：操作書與 Release Gates 文件維持誠實未通過狀態，並揭露合併前置順序、非零風險 Runner、計費與 7 天刪除規定。"""
+        """Task B/C + PR-A：操作書與 Release Gates 同步 G1 已驗證證據（Run 51063903844／清理期限 2026-12-29），同時維持 G3/G4 誠實未通過狀態與風險揭露。"""
         self.assertTrue(RUNBOOK_PATH.is_file())
         runbook = RUNBOOK_PATH.read_text(encoding="utf-8")
         for token in (
-            "real_w3_linux_py312_abi_parity=blocked",
-            "private_model_delivery=not_run",
+            "real_w3_linux_py312_abi_parity=passed",
+            "51063903844",
+            "2026-12-22",
+            "2026-12-29",
+            "g1_private_release_cleanup=pending_due_2026-12-29",
+            "cloud_postgres=not_configured",
             "ml_live_verified=not_run",
             "w3_test_split=sealed_not_evaluated",
             "並非完全零風險",
