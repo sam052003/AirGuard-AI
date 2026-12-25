@@ -710,6 +710,112 @@ class TestW6RealMLG2Canary(unittest.TestCase):
                 self.assertTrue(st["permanent_failure"])
                 self.assertEqual(st["rejection_reason"], "private_asset_fetcher_contract_error")
 
+    def test_private_blob_token_precedence_and_fail_closed_rw_fallback(self) -> None:
+        """G4 Private Blob：優先專用唯讀 Token；無唯讀 Token 時預設拒用 BLOB_READ_WRITE_TOKEN（Fail-Closed），僅於顯式授權時以 GET-only 讀取且零權杖洩漏。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            bundle = _build_real_runnable_synthetic_bundle_tar(tmp_p)
+            seen_auth: list[str] = []
+
+            def _mock_blob_fetch(
+                url: str,
+                *,
+                headers: Mapping[str, str],
+                timeout_sec: float,
+                max_bytes: int,
+                allowed_hosts: frozenset[str] | None,
+                allowed_redirect_hosts: frozenset[str],
+            ) -> tuple[int, bytes]:
+                self.assertIn(".private.blob.vercel-storage.com", url)
+                self.assertEqual(allowed_redirect_hosts, frozenset())
+                self.assertIsNotNone(allowed_hosts)
+                seen_auth.append(str(headers.get("Authorization") or ""))
+                return 200, bundle["tar_bytes"]
+
+            rw_secret = "vercel_blob_rw_unit_test_secret_must_never_leak_001"
+            ro_secret = "vercel_blob_ro_unit_test_secret_must_never_leak_002"
+            blob_url = "https://store6rjozj7kujf091xu.private.blob.vercel-storage.com/models/w3_taichung6_selected18.tar.gz"
+
+            # 1) Fail-Closed 預設：僅有 BLOB_READ_WRITE_TOKEN 但未啟用 AIRGUARD_CANARY_ALLOW_BLOB_RW_TOKEN_FALLBACK -> 拒絕且零網路請求
+            with patch.dict(
+                os.environ,
+                {"BLOB_READ_WRITE_TOKEN": rw_secret, "AIRGUARD_CANARY_BLOB_READ_TOKEN": "", "AIRGUARD_CANARY_ALLOW_BLOB_RW_TOKEN_FALLBACK": "false"},
+                clear=False,
+            ):
+                rt_denied = CanaryModelRuntime(
+                    source_type="vercel_private_blob",
+                    cache_root_dir=tmp_p / "c1",
+                    expected_manifest_sha256=bundle["selected_sha"],
+                    expected_parent_manifest_sha256=bundle["parent_sha"],
+                    expected_split_manifest_sha256=bundle["split_sha"],
+                    expected_model_version=bundle["model_version"],
+                    private_blob_url=blob_url,
+                    allow_synthetic_for_tests=True,
+                    fetch_fn=_mock_blob_fetch,
+                    nvidia_mib_fn=lambda: 0.0,
+                )
+                svc1, st1 = rt_denied.ensure_loaded()
+                self.assertIsNone(svc1)
+                self.assertEqual(st1["rejection_reason"], "blob_rw_token_fallback_not_enabled")
+                self.assertEqual(st1["blob_token_mode"], "blocked_rw_token_requires_explicit_opt_in")
+                self.assertEqual(seen_auth, [])
+                self.assertNotIn(rw_secret, json.dumps(st1))
+
+            # 2) 顯式授權 GET-only 回退：啟用 AIRGUARD_CANARY_ALLOW_BLOB_RW_TOKEN_FALLBACK=true -> 成功載入且零權杖洩漏
+            with patch.dict(
+                os.environ,
+                {"BLOB_READ_WRITE_TOKEN": rw_secret, "AIRGUARD_CANARY_BLOB_READ_TOKEN": "", "AIRGUARD_CANARY_ALLOW_BLOB_RW_TOKEN_FALLBACK": "true"},
+                clear=False,
+            ):
+                rt_fb = CanaryModelRuntime(
+                    source_type="vercel_private_blob",
+                    cache_root_dir=tmp_p / "c2",
+                    expected_manifest_sha256=bundle["selected_sha"],
+                    expected_parent_manifest_sha256=bundle["parent_sha"],
+                    expected_split_manifest_sha256=bundle["split_sha"],
+                    expected_model_version=bundle["model_version"],
+                    private_blob_url=blob_url,
+                    allow_synthetic_for_tests=True,
+                    fetch_fn=_mock_blob_fetch,
+                    nvidia_mib_fn=lambda: 0.0,
+                )
+                svc2, st2 = rt_fb.ensure_loaded()
+                self.assertIsNotNone(svc2)
+                self.assertTrue(st2["model_bundle_ready"])
+                self.assertEqual(st2["blob_token_mode"], "vercel_rw_token_get_only_fallback")
+                self.assertEqual(seen_auth[-1], f"Bearer {rw_secret}")
+                app2 = create_canary_app(canary_runtime=rt_fb, probe_token=TEST_CANARY_TOKEN)
+                c2 = TestClient(app2)
+                r_h = c2.get("/api/v1/canary/health", headers={"X-AirGuard-Canary-Token": TEST_CANARY_TOKEN})
+                self.assertEqual(r_h.status_code, 200)
+                self.assertEqual(r_h.json()["blob_token_mode"], "vercel_rw_token_get_only_fallback")
+                self.assertNotIn(rw_secret, r_h.text)
+
+            # 3) 專用唯讀 Token 優先權：兩者皆存在時優先使用 AIRGUARD_CANARY_BLOB_READ_TOKEN
+            with patch.dict(
+                os.environ,
+                {"BLOB_READ_WRITE_TOKEN": rw_secret, "AIRGUARD_CANARY_BLOB_READ_TOKEN": ro_secret, "AIRGUARD_CANARY_ALLOW_BLOB_RW_TOKEN_FALLBACK": "true"},
+                clear=False,
+            ):
+                rt_ro = CanaryModelRuntime(
+                    source_type="vercel_private_blob",
+                    cache_root_dir=tmp_p / "c3",
+                    expected_manifest_sha256=bundle["selected_sha"],
+                    expected_parent_manifest_sha256=bundle["parent_sha"],
+                    expected_split_manifest_sha256=bundle["split_sha"],
+                    expected_model_version=bundle["model_version"],
+                    private_blob_url=blob_url,
+                    allow_synthetic_for_tests=True,
+                    fetch_fn=_mock_blob_fetch,
+                    nvidia_mib_fn=lambda: 0.0,
+                )
+                svc3, st3 = rt_ro.ensure_loaded()
+                self.assertIsNotNone(svc3)
+                self.assertEqual(st3["blob_token_mode"], "dedicated_read_token")
+                self.assertEqual(seen_auth[-1], f"Bearer {ro_secret}")
+                self.assertNotIn(ro_secret, json.dumps(st3))
+                self.assertNotIn(rw_secret, json.dumps(st3))
+
 
 if __name__ == "__main__":
     unittest.main()

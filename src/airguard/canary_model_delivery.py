@@ -554,6 +554,8 @@ class CanaryModelRuntime:
         github_token_env: str = "AIRGUARD_CANARY_GITHUB_TOKEN",
         private_blob_url: str | None = None,
         private_blob_token_env: str = "AIRGUARD_CANARY_BLOB_READ_TOKEN",
+        private_blob_rw_fallback_token_env: str = "BLOB_READ_WRITE_TOKEN",
+        allow_blob_rw_token_fallback: bool | None = None,
         allow_synthetic_for_tests: bool = False,
         fetch_fn: Callable[..., tuple[int, bytes]] | None = None,
         nvidia_mib_fn: Callable[[], float] | None = None,
@@ -621,6 +623,13 @@ class CanaryModelRuntime:
             private_blob_url if private_blob_url is not None else os.environ.get("AIRGUARD_CANARY_BLOB_URL", "")
         ).strip()
         self._private_blob_token_env = private_blob_token_env
+        self._private_blob_rw_fallback_token_env = private_blob_rw_fallback_token_env
+        self._allow_blob_rw_token_fallback = (
+            bool(allow_blob_rw_token_fallback)
+            if allow_blob_rw_token_fallback is not None
+            else (os.environ.get("AIRGUARD_CANARY_ALLOW_BLOB_RW_TOKEN_FALLBACK", "").strip().lower() == "true")
+        )
+        self._blob_token_mode: str = "not_applicable"
 
         self._allow_synthetic_for_tests = bool(allow_synthetic_for_tests)
         self._fetch_fn = fetch_fn or _default_https_fetch
@@ -641,6 +650,7 @@ class CanaryModelRuntime:
         self._state: dict[str, Any] = {
             "schema_version": CANARY_RUNTIME_SCHEMA_VERSION,
             "delivery_source": self._source_type,
+            "blob_token_mode": self._blob_token_mode,
             "model_bundle_ready": False,
             "verified_18_models_loaded": False,
             "cache_hit": False,
@@ -789,13 +799,27 @@ class CanaryModelRuntime:
             return None, "private_asset_download_failed"
         return b_dl, None
 
+    def _resolve_private_blob_token(self) -> tuple[str | None, str, str | None]:
+        """解析 Private Blob 認證憑證（優先專用唯讀 Token；Vercel 目前無靜態唯讀 Token 時僅於顯式授權下以 GET-only 回退 `BLOB_READ_WRITE_TOKEN`）。"""
+        dedicated_read = (os.environ.get(self._private_blob_token_env) or "").strip()
+        if dedicated_read:
+            return dedicated_read, "dedicated_read_token", None
+        rw_fallback = (os.environ.get(self._private_blob_rw_fallback_token_env) or "").strip()
+        if rw_fallback:
+            if self._allow_blob_rw_token_fallback:
+                return rw_fallback, "vercel_rw_token_get_only_fallback", None
+            return None, "blocked_rw_token_requires_explicit_opt_in", "blob_rw_token_fallback_not_enabled"
+        return None, "missing", "missing_private_blob_token"
+
     def _download_archive_from_vercel_private_blob(self) -> tuple[bytes | None, str | None]:
         ok_u, u_err = validate_private_vercel_blob_url(self._private_blob_url)
         if not ok_u:
             return None, u_err or "invalid_private_blob_url"
-        token = (os.environ.get(self._private_blob_token_env) or "").strip()
-        if not token:
-            return None, "missing_private_blob_token"
+        token, tok_mode, tok_err = self._resolve_private_blob_token()
+        self._blob_token_mode = tok_mode
+        self._state["blob_token_mode"] = tok_mode
+        if tok_err is not None or not token:
+            return None, tok_err or "missing_private_blob_token"
 
         host = (urllib.parse.urlparse(self._private_blob_url).hostname or "").lower()
         blob_headers = {
