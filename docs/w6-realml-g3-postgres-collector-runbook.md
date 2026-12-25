@@ -115,10 +115,18 @@
 3. 回到 SQL Editor 套用 [`docs/sql/w6c2b_postgres_least_privilege.sql`](sql/w6c2b_postgres_least_privilege.sql) 第 3、4 節之 `GRANT`/`REVOKE` 授權（確認 `airguard_collector` 無 DDL、`airguard_api_reader` 無法寫入或讀取 `hourly_ingest_audit`）。
 4. 執行雙連線並行異值寫入檢核（驗證 `airguard_collector` Direct TLS 連線下 `pg_advisory_xact_lock` 與衝突降級為 `invalid` 正常運作）。
 
-### Step 3｜手動單次真實收集測試（確認初期呈現 `blocked_warmup`）
-1. 在 GitHub Repository Secrets 設定：
+### Step 3｜安全設定 `airguard_collector` 高熵密碼與手動單次真實收集測試（確認初期呈現 `blocked_warmup`）
+1. 在本機使用經公開審查的安全遮罩工具 [`scripts/w6_realml_g3_neon_collector_setup.py`](../scripts/w6_realml_g3_neon_collector_setup.py)（不接受 `--dsn`/`--password` 參數、僅改 `airguard_collector` 密碼、驗證 Direct TLS 與拒絕 DDL、以 libsodium `crypto_box_seal` 加密上傳 Secret）：
+   ```powershell
+   # 先執行唯讀檢查（不改密碼、不上傳 Secret）
+   py scripts/w6_realml_g3_neon_collector_setup.py --dry-run-audit-only
+
+   # 確認無誤後執行正式設定（遮罩貼入 neondb_owner Direct TLS DSN，自動加密上傳 AIRGUARD_COLLECTOR_DATABASE_URL）
+   py scripts/w6_realml_g3_neon_collector_setup.py
+   ```
+   並確認 GitHub Repository Secrets 已具備：
    - `MOENV_API_KEY`
-   - `AIRGUARD_COLLECTOR_DATABASE_URL`（使用 `airguard_collector` 的 **Direct TLS** 連線字串，`sslmode=require`）
+   - `AIRGUARD_COLLECTOR_DATABASE_URL`（`airguard_collector` 的 **Direct TLS** 連線字串，`sslmode=require`）
 2. 確認 GitHub Actions 額外預算仍維持 **`$0`**。
 3. 手動專用工作流 [`.github/workflows/w6-realml-g3-hourly-collector.yml`](../.github/workflows/w6-realml-g3-hourly-collector.yml) 僅保留 `workflow_dispatch`（**零 `schedule:`**，內建 Neon Direct TLS 預檢、最小權限 `AIRGUARD_POSTGRES_AUTO_MIGRATE=false` 與脫敏 Job Summary），待本 PR 審查合併且 Owner 確認後始可手動執行。
 4. 手動觸發一次 `workflow_dispatch`（勾選 `allow_cold_start_warmup=true`）：
