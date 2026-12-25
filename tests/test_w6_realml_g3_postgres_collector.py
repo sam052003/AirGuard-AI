@@ -414,7 +414,7 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
             self.assertEqual(p_stale.returncode, 1, msg=p_stale.stderr)
             self.assertEqual(json.loads(p_stale.stdout)["overall_status"], "failed")
 
-    def test_g3_runbook_disabled_template_and_zero_active_schedules_in_workflows(self) -> None:
+    def test_g3_runbook_disabled_template_and_bounded_hourly_schedule_policy(self) -> None:
         runbook = REPO_ROOT / "docs" / "w6-realml-g3-postgres-collector-runbook.md"
         self.assertTrue(runbook.is_file())
         rb_text = runbook.read_text(encoding="utf-8")
@@ -429,8 +429,7 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
             "w3.features.v1",
             "blocked_warmup",
             "verify-42-features",
-            "cloud_postgres=not_configured",
-            "hourly_collector_schedule=disabled",
+            "51778009920",
             "ml_live_verified=not_run",
             "w3_test_split=sealed_not_evaluated",
         ):
@@ -448,13 +447,15 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
             if not s.startswith("#"):
                 self.assertNotRegex(s, r"^schedule\s*:")
 
-        # 正式 .github/workflows/ 下不可有任何未授權啟用中的 schedule:
+        # 正式 .github/workflows/ 下，除經授權之 w6-realml-g3-hourly-collector.yml（固定 :20 UTC）外，不可有任何 schedule:
         wf_dir = REPO_ROOT / ".github" / "workflows"
         for wf_file in wf_dir.glob("*.yml"):
+            if wf_file.name == "w6-realml-g3-hourly-collector.yml":
+                continue
             for line in wf_file.read_text(encoding="utf-8").splitlines():
                 s = line.strip()
                 if not s.startswith("#"):
-                    self.assertNotRegex(s, r"^schedule\s*:", msg=f"Active schedule found in {wf_file.name}")
+                    self.assertNotRegex(s, r"^schedule\s*:", msg=f"Unexpected active schedule in {wf_file.name}")
 
     def test_off_hour_1220_and_1259_retention_preserves_lag_168h_and_prunes_lag_169h_for_p432_and_p13(self) -> None:
         """PR #51 Round 1 P1 回歸：12:20 UTC 與 12:59 UTC 非整點執行 168h 清理必保留 lag_168h、刪除 lag_169h，維持 ready_full_lags 與 as_of 因果邊界。"""
@@ -625,21 +626,28 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
         self.assertEqual(safe_line, "ERROR: HourlyStoreUnavailableError:hourly_store_unavailable")
         self.assertNotIn("raw_untrusted", safe_line)
 
-    def test_manual_only_g3_collector_workflow_security_and_no_schedule_contract(self) -> None:
-        """G3 Phase 2：正式 `.github/workflows/w6-realml-g3-hourly-collector.yml` 必須僅限 workflow_dispatch、零 schedule、零輸入注入與強制 Direct TLS。"""
+    def test_hourly_g3_collector_workflow_security_and_exact_20_utc_cron_contract(self) -> None:
+        """G3 Phase 2：正式 `.github/workflows/w6-realml-g3-hourly-collector.yml` 僅允許精確 `20 * * * *` 排程＋手動觸發、零輸入注入與強制 Direct TLS。"""
         wf_path = REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector.yml"
-        self.assertTrue(wf_path.is_file(), "缺少手動專用 G3 收集工作流")
+        self.assertTrue(wf_path.is_file(), "缺少 G3 逐時收集工作流")
         wf_text = wf_path.read_text(encoding="utf-8")
 
-        # 1) 觸發器嚴格限制：只能 workflow_dispatch，禁止 schedule / push / pull_request / workflow_run
+        # 1) 觸發器嚴格限制：僅允許 workflow_dispatch 與單一每小時 :20 UTC schedule，禁止 push / pull_request / workflow_run
         self.assertIn("workflow_dispatch:", wf_text)
+        self.assertIn("schedule:", wf_text)
+        cron_lines = [
+            line.strip()
+            for line in wf_text.splitlines()
+            if line.strip().startswith("- cron:")
+        ]
+        self.assertEqual(cron_lines, ['- cron: "20 * * * *"'])
         for line in wf_text.splitlines():
             s = line.strip()
             if not s.startswith("#"):
-                for forbidden_trig in ("schedule:", "push:", "pull_request:", "pull_request_target:", "workflow_run:"):
+                for forbidden_trig in ("push:", "pull_request:", "pull_request_target:", "workflow_run:"):
                     self.assertFalse(
                         s.startswith(forbidden_trig),
-                        msg=f"手動 G3 收集工作流禁止出現觸發器 {forbidden_trig}: {s}",
+                        msg=f"G3 收集工作流禁止出現觸發器 {forbidden_trig}: {s}",
                     )
 
         # 2) 最小權限、安全 checkout、禁自動遷移、有界留存與 42 維驗證
@@ -655,6 +663,7 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
             "--prune-audit-retention-days 30",
             "--mode verify-readiness",
             "--mode verify-42-features",
+            "if: steps.collect.outcome == 'success'",
             "is_neon_pooler",
             "if-no-files-found: ignore",
             "secrets.MOENV_API_KEY",

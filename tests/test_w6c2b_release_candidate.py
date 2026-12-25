@@ -579,6 +579,18 @@ class TestW6c2bHourlyCollectorAndNoScheduler(unittest.TestCase):
 
         for wf in (REPO_ROOT / ".github" / "workflows").glob("*.yml"):
             text = wf.read_text(encoding="utf-8")
+            if wf.name == "w6-realml-g3-hourly-collector.yml":
+                cron_lines = [
+                    line.strip()
+                    for line in text.splitlines()
+                    if line.strip().startswith("- cron:")
+                ]
+                self.assertEqual(
+                    cron_lines,
+                    ['- cron: "20 * * * *"'],
+                    msg="G3 逐時收集工作流僅允許單一每小時 :20 UTC 排程",
+                )
+                continue
             for line in text.splitlines():
                 stripped = line.strip()
                 if stripped.startswith("#"):
@@ -586,7 +598,7 @@ class TestW6c2bHourlyCollectorAndNoScheduler(unittest.TestCase):
                 self.assertNotRegex(
                     stripped,
                     r"^schedule\s*:",
-                    msg=f"W6c2b1 禁止提交自動排程 schedule，但 {wf.name} 偵測到：{stripped}",
+                    msg=f"除經授權之 G3 逐時收集工作流外禁止提交自動排程 schedule，但 {wf.name} 偵測到：{stripped}",
                 )
 
 
