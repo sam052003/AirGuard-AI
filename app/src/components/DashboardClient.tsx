@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowRight, MapPin, Sparkles } from "lucide-react";
 import type {
   ActivityEstimateResponse,
   AqiResponse,
@@ -20,7 +21,10 @@ import {
   postActivityEstimate,
   postForecast,
 } from "@/lib/api";
+import { getAqiVisualStyle } from "@/lib/format";
 import { ModeBanner, type BackendConfigErrorNotice } from "./ModeBanner";
+import { MobileBottomNav, parseTabFromHash, type WorkspaceTab } from "./NavigationTabs";
+import { ContextSidebar } from "./ContextSidebar";
 import { TaichungStationMap } from "./TaichungStationMap";
 import { OfficialAqiCard } from "./OfficialAqiCard";
 import { ForecastCards } from "./ForecastCards";
@@ -93,6 +97,8 @@ export function DashboardClient() {
   const [scenario, setScenario] = useState<DemoScenario>("normal");
   const [selectedStationId, setSelectedStationId] = useState<string>("32");
   const [populationGroup, setPopulationGroup] = useState<PopulationGroup>("general");
+  // Agent-first UX（Issue #54）：預設進入「AI 決策」分頁，並於 Client mount 後支援 URL hash（#agent / #map / #evidence）
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("agent");
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [offline, setOffline] = useState<boolean>(false);
@@ -112,6 +118,31 @@ export function DashboardClient() {
   const detailSeqRef = useRef<number>(0);
   const selectedStationRef = useRef<string>(selectedStationId);
   selectedStationRef.current = selectedStationId;
+
+  // SSR-safe URL hash deep-link 與瀏覽器返回／前進同步
+  useEffect(() => {
+    const syncFromHash = () => {
+      const parsed = parseTabFromHash(window.location.hash);
+      setActiveTab(parsed ?? "agent");
+    };
+    syncFromHash();
+    window.addEventListener("hashchange", syncFromHash);
+    window.addEventListener("popstate", syncFromHash);
+    return () => {
+      window.removeEventListener("hashchange", syncFromHash);
+      window.removeEventListener("popstate", syncFromHash);
+    };
+  }, []);
+
+  const handleTabChange = useCallback((nextTab: WorkspaceTab) => {
+    setActiveTab(nextTab);
+    if (typeof window !== "undefined") {
+      const targetHash = `#${nextTab}`;
+      if (window.location.hash !== targetHash) {
+        window.history.pushState(null, "", targetHash);
+      }
+    }
+  }, []);
 
   // 1. 載入健康檢查與測站清單（綁定 AbortController ＋ monotonic sequence id，切換 mode／scenario 立即清除舊狀態）
   useEffect(() => {
@@ -278,8 +309,14 @@ export function DashboardClient() {
         }
       : null;
 
+  const liveMonitoringOk = liveDataStatus
+    ? !liveDataStatus.loading && liveDataStatus.stationsOk && liveDataStatus.aqiOk && liveDataStatus.historyOk
+    : undefined;
+
+  const selectedAqiVisual = getAqiVisualStyle(safeAqi?.official_aqi?.aqi_level);
+
   return (
-    <div className="min-h-screen bg-[#f5f7fa]">
+    <div className="flex min-h-screen flex-col bg-[#f5f7fa]">
       <ModeBanner
         mode={mode}
         scenario={scenario}
@@ -287,81 +324,218 @@ export function DashboardClient() {
         offline={offline}
         backendConfigError={backendConfigError}
         liveDataStatus={liveDataStatus}
+        activeTab={activeTab}
+        onTabChange={handleTabChange}
         onModeChange={(nextMode) => setMode(nextMode)}
         onScenarioChange={(nextScenario) => setScenario(nextScenario)}
       />
 
-      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 lg:px-8">
-        {/* 1. 臺中六站地圖與列表 */}
-        <TaichungStationMap
-          stations={stations}
-          selectedStationId={selectedStationId}
-          loading={stationsLoading}
-          error={stationsError}
-          onSelectStation={(sid) => setSelectedStationId(sid)}
-        />
+      <main className="mx-auto w-full max-w-7xl flex-1 px-3 py-4 sm:px-6 lg:px-8">
+        {/* 分頁 1（預設）：AI 決策 — 桌機約 60/40 雙欄，手機單欄＋固定輸入與底部分頁 */}
+        {activeTab === "agent" && (
+          <div
+            role="tabpanel"
+            id="tabpanel-agent"
+            aria-labelledby="tab-agent"
+            data-testid="tabpanel-agent"
+            className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start"
+          >
+            <div className="lg:col-span-7">
+              <AgentQueryPanel
+                stationId={selectedStationId}
+                stationName={selectedStationName}
+                populationGroup={populationGroup}
+                mode={mode}
+                scenario={scenario}
+                stations={stations}
+                aqiResponse={safeAqi}
+                forecastResponse={safeForecast}
+                modelBundleReady={safeHealth?.readiness.model_bundle_ready}
+                onSelectStation={(sid) => setSelectedStationId(sid)}
+                onPopulationChange={(g) => setPopulationGroup(g)}
+                onNavigateTab={handleTabChange}
+              />
+            </div>
 
-        {/* 2. 官方 AQI 與 W3 1/3/6h 預測嚴格分卡 */}
-        <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-          <div className="xl:col-span-6">
-            <OfficialAqiCard
-              aqiResponse={safeAqi}
+            <div className="lg:col-span-5">
+              <ContextSidebar
+                stations={stations}
+                selectedStationId={selectedStationId}
+                stationsLoading={stationsLoading}
+                stationsError={stationsError}
+                aqiResponse={safeAqi}
+                forecastResponse={safeForecast}
+                populationGroup={populationGroup}
+                detailLoading={detailLoading}
+                mode={mode}
+                moenvReady={safeHealth?.readiness.moenv_ready}
+                modelBundleReady={safeHealth?.readiness.model_bundle_ready}
+                liveMonitoringOk={liveMonitoringOk}
+                onSelectStation={(sid) => setSelectedStationId(sid)}
+                onNavigateTab={handleTabChange}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* 分頁 2：空品地圖 — 可互動臺中六站地圖 ＋ 選定站點即時決策導流列 */}
+        {activeTab === "map" && (
+          <div
+            role="tabpanel"
+            id="tabpanel-map"
+            aria-labelledby="tab-map"
+            data-testid="tabpanel-map"
+            className="space-y-4"
+          >
+            <div
+              data-testid="map-selected-station-bar"
+              className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                  <MapPin className="h-4 w-4 text-sky-600" aria-hidden="true" />
+                  已選擇：{selectedStationName}（ID {selectedStationId}）
+                </span>
+                {safeAqi?.official_aqi?.official_aqi != null ? (
+                  <span
+                    className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold tabular-nums ${selectedAqiVisual.badgeClass}`}
+                  >
+                    官方 AQI {safeAqi.official_aqi.official_aqi} · {safeAqi.official_aqi.aqi_category || selectedAqiVisual.label}
+                  </span>
+                ) : detailLoading ? (
+                  <span className="text-xs text-slate-500">載入官方 AQI 中…</span>
+                ) : (
+                  <span className="rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-xs font-semibold text-rose-800">
+                    官方 AQI 不可用
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="map-ask-agent-btn"
+                  onClick={() => handleTabChange("agent")}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-indigo-700"
+                >
+                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>以此測站詢問 AI 決策</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="map-open-evidence-btn"
+                  onClick={() => handleTabChange("evidence")}
+                  className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
+                >
+                  <span>查看分析依據</span>
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            <TaichungStationMap
+              stations={stations}
+              selectedStationId={selectedStationId}
+              loading={stationsLoading}
+              error={stationsError}
+              onSelectStation={(sid) => setSelectedStationId(sid)}
+            />
+          </div>
+        )}
+
+        {/* 分頁 3：分析依據 — 完整官方 AQI、W3 1/3/6h 模型卡、24h 趨勢圖與活動暴露估算 */}
+        {activeTab === "evidence" && (
+          <div
+            role="tabpanel"
+            id="tabpanel-evidence"
+            aria-labelledby="tab-evidence"
+            data-testid="tabpanel-evidence"
+            className="space-y-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold text-slate-900">
+                  分析依據 · {selectedStationName}（ID {selectedStationId}）
+                </span>
+                {stations.length > 0 && (
+                  <select
+                    aria-label="切換分析依據測站"
+                    value={selectedStationId}
+                    onChange={(e) => setSelectedStationId(e.target.value)}
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-800 focus:border-indigo-500 focus:outline-none"
+                  >
+                    {stations.map((s) => (
+                      <option key={s.station_id} value={s.station_id}>
+                        {s.station_name}（ID {s.station_id}）
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => handleTabChange("agent")}
+                className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-700 hover:underline"
+              >
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>返回「AI 決策」提問</span>
+              </button>
+            </div>
+
+            {/* 官方 AQI 與 W3 1/3/6h 預測嚴格分卡 */}
+            <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+              <div className="xl:col-span-6">
+                <OfficialAqiCard
+                  aqiResponse={safeAqi}
+                  populationGroup={populationGroup}
+                  loading={detailLoading}
+                  onPopulationChange={(g) => setPopulationGroup(g)}
+                />
+              </div>
+              <div className="xl:col-span-6">
+                <ForecastCards
+                  forecastResponse={safeForecast}
+                  loading={detailLoading}
+                  mode={mode}
+                  moenvReady={safeHealth?.readiness.moenv_ready}
+                  modelBundleReady={safeHealth?.readiness.model_bundle_ready}
+                  liveMonitoringOk={liveMonitoringOk}
+                />
+              </div>
+            </div>
+
+            {/* PM2.5 24h 歷史趨勢與 1/3/6h 離散預測圖 */}
+            <Pm25TrendChart
+              historyResponse={safeHistory}
+              forecasts={safeForecast?.forecasts ?? []}
+              originAtUtc={safeForecast?.origin_at_utc ?? safeHistory?.as_of_utc ?? null}
+              loading={detailLoading}
+            />
+
+            {/* 6h 內活動比較（FR-06）與測站尺度濃度×時間估算（FR-08） */}
+            <ActivityEstimatorPanel
+              stationId={selectedStationId}
               populationGroup={populationGroup}
-              loading={detailLoading}
-              onPopulationChange={(g) => setPopulationGroup(g)}
-            />
-          </div>
-          <div className="xl:col-span-6">
-            <ForecastCards
-              forecastResponse={safeForecast}
-              loading={detailLoading}
               mode={mode}
-              moenvReady={safeHealth?.readiness.moenv_ready}
-              modelBundleReady={safeHealth?.readiness.model_bundle_ready}
-              liveMonitoringOk={
-                liveDataStatus ? !liveDataStatus.loading && liveDataStatus.stationsOk && liveDataStatus.aqiOk && liveDataStatus.historyOk : undefined
-              }
+              scenario={scenario}
+              initialResult={safeActivity}
             />
           </div>
-        </div>
-
-        {/* 3. PM2.5 24h 歷史趨勢與 1/3/6h 離散預測圖 */}
-        <Pm25TrendChart
-          historyResponse={safeHistory}
-          forecasts={safeForecast?.forecasts ?? []}
-          originAtUtc={safeForecast?.origin_at_utc ?? safeHistory?.as_of_utc ?? null}
-          loading={detailLoading}
-        />
-
-        {/* 4. 6h 內活動比較（FR-06）與測站尺度濃度×時間估算（FR-08） */}
-        <ActivityEstimatorPanel
-          stationId={selectedStationId}
-          populationGroup={populationGroup}
-          mode={mode}
-          scenario={scenario}
-          initialResult={safeActivity}
-        />
-
-        {/* 5. W4 Domain Agent 自然語言查詢面板 */}
-        <AgentQueryPanel
-          stationId={selectedStationId}
-          stationName={selectedStationName}
-          populationGroup={populationGroup}
-          mode={mode}
-          scenario={scenario}
-        />
+        )}
       </main>
 
-      <footer className="mt-8 border-t border-slate-200 bg-white py-6">
-        <div className="mx-auto max-w-7xl px-4 text-xs leading-relaxed text-slate-500 sm:px-6 lg:px-8">
+      <footer className="mt-6 border-t border-slate-200 bg-white pb-24 pt-4 md:pb-5">
+        <div className="mx-auto max-w-7xl px-4 text-[11px] leading-relaxed text-slate-500 sm:px-6 lg:px-8">
           <p className="font-medium text-slate-700">
-            AirGuard AI｜物聯網數據分析與應用（AIoT-DA）第二組專題原型（v3 / W5）
+            AirGuard AI｜物聯網數據分析與應用（AIoT-DA）第二組專題原型（Agent-first UX）
           </p>
-          <p className="mt-1">
-            資料來源：環境部資料開放平臺（AQX_P_07、AQX_P_432、AQX_P_13）與空氣品質監測網官方分級規則（moenv-aqi-rules-2025.1，生效 2025-01-01）。本系統僅供測站尺度公開資料與短期模型參考，不提供街道級低污染導航、醫療診斷、個人真實吸入劑量或保證降低暴露宣稱。
+          <p className="mt-0.5">
+            資料來源：環境部資料開放平臺（AQX_P_07、AQX_P_432、AQX_P_13）與空氣品質監測網官方分級規則（moenv-aqi-rules-2025.1，生效 2025-01-01）。僅供測站尺度公開資料與短期模型參考，不提供街道級低污染導航、醫療診斷、個人真實吸入劑量或保證降低暴露宣稱。
           </p>
         </div>
       </footer>
+
+      <MobileBottomNav activeTab={activeTab} onTabChange={handleTabChange} />
     </div>
   );
 }

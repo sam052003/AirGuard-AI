@@ -303,12 +303,60 @@ function makeActivity(stationId: string, mode: DataMode, expVal: number | null):
   };
 }
 
-describe("Live-first Default, Fail-Closed Degradation & Async Race Condition Guards", () => {
+function makeAgentResponse(stationId: string, populationGroup: string): ApiResult<AgentQueryResponse> {
+  return {
+    httpStatus: 200,
+    offline: false,
+    aborted: false,
+    errorMessage: null,
+    data: {
+      status: "ok",
+      planner_mode: "rule_only",
+      interpreted_request: { station_id: stationId, population_group: populationGroup },
+      official_aqi: {
+        station_id: stationId,
+        station_name: stationId === "32" ? "西屯" : "大里",
+        official_aqi: 58,
+        aqi_level: "moderate",
+        aqi_category: "普通",
+        observed_pm25_ug_m3: 18.0,
+        published_at_utc: "2026-12-22T02:00:00+00:00",
+        retrieved_at_utc: "2026-12-22T03:00:00+00:00",
+        freshness_status: "current",
+        is_cached: false,
+        source_id: "AQX_P_432",
+      },
+      official_guidance: null,
+      forecasts: [],
+      considered_windows: [],
+      exposure_estimate: null,
+      recommendation: `測站 ${stationId}（${populationGroup}）官方即時評估完成。`,
+      clarification_prompts: [],
+      sources: [
+        {
+          source_id: "AQX_P_432",
+          source_url: "https://data.moenv.gov.tw",
+          retrieved_at_utc: "2026-12-22T03:00:00+00:00",
+        },
+      ],
+      limitations: ["真實 W3 模型尚未部署。"],
+      tool_trace: [
+        { step: 1, tool_name: "get_official_aqi", status: "ok", elapsed_ms: 8.2, source_version: "AQX_P_432" },
+      ],
+      verification: { passed: true, checks_run: ["official_aqi_freshness"], violations: [] },
+      generated_at: "2026-12-22T03:00:00+00:00",
+      trace_id: `agent-${stationId}-${populationGroup}`,
+    },
+  };
+}
+
+describe("Agent-first Navigation, Live-first Default, Fail-Closed Degradation & Async Race Condition Guards", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.history.replaceState(null, "", "/");
   });
 
-  it("defaults to Live Mode on first render, renders official MOENV data, and degrades missing ML safely", async () => {
+  it("lands on AI 決策 tab in Live Mode by default, renders official context, degrades missing ML safely across tabs, and executes sensitive task shortcut without race abort", async () => {
     mockFetchHealth.mockImplementation(async (mode: DataMode) =>
       makeHealth(mode, { moenvReady: true, modelReady: false, hourlyStoreConfigured: false }),
     );
@@ -321,25 +369,52 @@ describe("Live-first Default, Fail-Closed Degradation & Async Race Condition Gua
     mockPostActivityEstimate.mockImplementation(async (payload: { station_id: string; mode: DataMode }) =>
       makeActivity(payload.station_id, payload.mode, null),
     );
+    mockPostAgentQuery.mockImplementation(
+      async (payload: { station_id: string; population_group: string }) =>
+        makeAgentResponse(payload.station_id, payload.population_group),
+    );
 
     render(<DashboardClient />);
 
+    // 1. 預設落地在「AI 決策」分頁 ＋ Live Mode，首屏即可看到任務快捷與情境側欄
     await waitFor(() => {
+      expect(screen.getByTestId("tabpanel-agent")).toBeInTheDocument();
       expect(screen.getByTestId("live-mode-banner")).toBeInTheDocument();
-      expect(screen.getByTestId("official-aqi-value")).toHaveTextContent("58");
-      expect(screen.getByTestId("forecast-unavailable-state")).toBeInTheDocument();
-      expect(screen.getByTestId("exposure-index-value")).toHaveTextContent("無法計算");
-      expect(screen.getByTestId("exposure-coverage")).toHaveTextContent("0%");
+      expect(screen.getByTestId("sidebar-aqi-value")).toHaveTextContent("58");
+      expect(screen.getByTestId("sidebar-forecast-unavailable")).toHaveTextContent(
+        "官方監測正常、真實 ML 預測仍未部署",
+      );
     });
 
     expect(mockFetchHealth).toHaveBeenCalledWith("live", expect.any(AbortSignal));
     expect(screen.getByTestId("live-ml-not-deployed-notice")).toHaveTextContent(
       "官方監測正常、真實 ML 預測仍未部署",
     );
-    expect(screen.getByTestId("forecast-unavailable-state")).toHaveTextContent(
-      "官方監測正常、真實 ML 預測仍未部署",
-    );
     expect(screen.queryByTestId("synthetic-demo-banner")).not.toBeInTheDocument();
+
+    // 2. 點擊「敏感族群要注意什麼？」自動切換族群為 sensitive 並安全完成 Agent 查詢（不被 effect 中止）
+    fireEvent.click(screen.getByTestId("task-card-sensitive"));
+    await waitFor(() => {
+      expect(screen.getByTestId("agent-pop-sensitive")).toHaveAttribute("aria-pressed", "true");
+      expect(screen.getByTestId("agent-response-card")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("agent-recommendation-summary")).toHaveTextContent("測站 32（sensitive）");
+    expect(screen.getByTestId("agent-live-ml-honesty-note")).toHaveTextContent(
+      "目前僅能根據官方即時觀測評估，無法可靠推薦未來最佳時段",
+    );
+
+    // 3. 切換至「分析依據」分頁，驗證完整官方 AQI、預測降級與暴露覆蓋率 0%
+    fireEvent.click(screen.getByTestId("nav-tab-evidence"));
+    await waitFor(() => {
+      expect(screen.getByTestId("tabpanel-evidence")).toBeInTheDocument();
+      expect(screen.getByTestId("official-aqi-value")).toHaveTextContent("58");
+      expect(screen.getByTestId("forecast-unavailable-state")).toHaveTextContent(
+        "官方監測正常、真實 ML 預測仍未部署",
+      );
+      expect(screen.getByTestId("exposure-index-value")).toHaveTextContent("無法計算");
+      expect(screen.getByTestId("exposure-coverage")).toHaveTextContent("0%");
+    });
+    expect(window.location.hash).toBe("#evidence");
   });
 
   it("never auto-falls back to Synthetic Demo when Live MOENV API returns 503 unavailable", async () => {
@@ -402,6 +477,12 @@ describe("Live-first Default, Fail-Closed Degradation & Async Race Condition Gua
 
     await waitFor(() => {
       expect(screen.getByTestId("live-mode-banner")).toBeInTheDocument();
+      expect(screen.getByTestId("sidebar-aqi-unavailable")).toBeInTheDocument();
+      expect(screen.getByTestId("sidebar-forecast-unavailable")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("nav-tab-evidence"));
+    await waitFor(() => {
       expect(screen.getByTestId("aqi-unavailable-state")).toBeInTheDocument();
       expect(screen.getByTestId("forecast-unavailable-state")).toBeInTheDocument();
     });
@@ -473,7 +554,9 @@ describe("Live-first Default, Fail-Closed Degradation & Async Race Condition Gua
 
     await waitFor(() => {
       expect(screen.getByTestId("live-upstream-degraded-notice")).toBeInTheDocument();
-      expect(screen.getByTestId("forecast-unavailable-state")).toBeInTheDocument();
+      expect(screen.getByTestId("sidebar-forecast-unavailable")).toHaveTextContent(
+        "模型已載入，但資料過期或歷史觀測不足，目前預測不可用（stale_observations）",
+      );
     });
 
     // 1) 絕不宣稱 AQX_P_07/432/13 全部正常，並明確列出失敗之資料集
@@ -484,7 +567,11 @@ describe("Live-first Default, Fail-Closed Degradation & Async Race Condition Gua
     expect(screen.getByTestId("live-upstream-degraded-notice")).toHaveTextContent("AQX_P_13 歷史 PM2.5");
     expect(screen.getByTestId("live-mode-banner")).not.toHaveTextContent("官方監測正常");
 
-    // 2) model_bundle_ready=true + stale_observations：絕不可誤報「真實 ML 預測仍未部署」
+    // 2) 切至「分析依據」確認 ForecastCards 同樣精確呈現 stale_observations，絕不誤報未部署
+    fireEvent.click(screen.getByTestId("nav-tab-evidence"));
+    await waitFor(() => {
+      expect(screen.getByTestId("forecast-unavailable-state")).toBeInTheDocument();
+    });
     const fcAlert = screen.getByTestId("forecast-unavailable-state");
     expect(fcAlert).toHaveTextContent("模型已載入，但資料過期或歷史觀測不足，目前預測不可用（stale_observations）");
     expect(fcAlert).not.toHaveTextContent("真實 ML 預測仍未部署");
@@ -513,10 +600,10 @@ describe("Live-first Default, Fail-Closed Degradation & Async Race Condition Gua
 
     render(<DashboardClient />);
 
-    // 1. 初始預設在 Live 模式，確認 AQI=99
+    // 1. 初始預設在 Live 模式，確認側欄 AQI=99
     await waitFor(() => {
       expect(screen.getByTestId("live-mode-banner")).toBeInTheDocument();
-      expect(screen.getByTestId("official-aqi-value")).toHaveTextContent("99");
+      expect(screen.getByTestId("sidebar-aqi-value")).toHaveTextContent("99");
     });
 
     // 2. 使用者切換至離線合成示範（請求尚未回傳），隨即切回正式模式（Live）
@@ -527,8 +614,8 @@ describe("Live-first Default, Fail-Closed Degradation & Async Race Condition Gua
     // 3. 新請求（Live）先完成，畫面顯示 Live Mode 與 AQI=99、預測=41.2
     await waitFor(() => {
       expect(screen.getByTestId("live-mode-banner")).toBeInTheDocument();
-      expect(screen.getByTestId("official-aqi-value")).toHaveTextContent("99");
-      expect(screen.getByTestId("forecast-card-1h")).toHaveTextContent("41.2");
+      expect(screen.getByTestId("sidebar-aqi-value")).toHaveTextContent("99");
+      expect(screen.getByTestId("sidebar-forecast-1h")).toHaveTextContent("41.2");
     });
 
     // 4. 舊請求（Synthetic Demo）較晚才解析，攜帶 AQI=64 與預測=18.5 -> 絕不可覆蓋 Live UI
@@ -539,11 +626,16 @@ describe("Live-first Default, Fail-Closed Degradation & Async Race Condition Gua
     });
 
     expect(screen.getByTestId("live-mode-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("sidebar-aqi-value")).toHaveTextContent("99");
+    expect(screen.getByTestId("sidebar-forecast-1h")).toHaveTextContent("41.2");
+
+    // 切至「分析依據」同樣保持 Live 資料，無合成污染
+    fireEvent.click(screen.getByTestId("nav-tab-evidence"));
     expect(screen.getByTestId("official-aqi-value")).toHaveTextContent("99");
     expect(screen.getByTestId("forecast-card-1h")).toHaveTextContent("41.2");
   });
 
-  it("never shows previous station data when station 32 responds after station 30 in Live Mode", async () => {
+  it("never shows previous station data when station 32 responds after station 30 across Map and Agent tabs", async () => {
     const slowStation32Aqi = createDeferred<ApiResult<AqiResponse>>();
     const slowStation32Fc = createDeferred<ApiResult<ForecastResponse>>();
 
@@ -564,16 +656,19 @@ describe("Live-first Default, Fail-Closed Degradation & Async Race Condition Gua
 
     render(<DashboardClient />);
 
-    // 等測站列表出現後立即切換至大里（30）
+    // 切至「空品地圖」選取大里（30），再點擊「以此測站詢問 AI 決策」回到首頁
+    fireEvent.click(screen.getByTestId("nav-tab-map"));
     await waitFor(() => {
       expect(screen.getByTestId("station-btn-30")).toBeInTheDocument();
     });
     fireEvent.click(screen.getByTestId("station-btn-30"));
+    fireEvent.click(screen.getByTestId("map-ask-agent-btn"));
 
     // 測站 30 先回傳 AQI=88
     await waitFor(() => {
-      expect(screen.getByTestId("official-aqi-value")).toHaveTextContent("88");
-      expect(screen.getByTestId("forecast-card-1h")).toHaveTextContent("31.0");
+      expect(screen.getByTestId("tabpanel-agent")).toBeInTheDocument();
+      expect(screen.getByTestId("sidebar-aqi-value")).toHaveTextContent("88");
+      expect(screen.getByTestId("sidebar-forecast-1h")).toHaveTextContent("31.0");
     });
 
     // 舊的測站 32 遲到回傳 AQI=64 -> 必須被丟棄
@@ -583,8 +678,8 @@ describe("Live-first Default, Fail-Closed Degradation & Async Race Condition Gua
       await Promise.resolve();
     });
 
-    expect(screen.getByTestId("official-aqi-value")).toHaveTextContent("88");
-    expect(screen.getByTestId("forecast-card-1h")).toHaveTextContent("31.0");
+    expect(screen.getByTestId("sidebar-aqi-value")).toHaveTextContent("88");
+    expect(screen.getByTestId("sidebar-forecast-1h")).toHaveTextContent("31.0");
   });
 
   it("discards in-flight Activity and Agent responses after switching station or mode", async () => {
