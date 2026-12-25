@@ -75,7 +75,7 @@ export function ModeBanner({
             <h1 className="text-lg font-bold tracking-tight text-slate-900 sm:text-xl">
               AirGuard AI
             </h1>
-            <span className="hidden rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 lg:inline-flex">
+            <span className="hidden rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 xl:inline-flex">
               臺中六站 · 受控決策 Agent
             </span>
             {health && (
@@ -124,12 +124,12 @@ export function ModeBanner({
 
             {isSynthetic && (
               <label className="flex items-center gap-1.5 text-xs text-slate-700">
-                <span className="sr-only sm:not-sr-only sm:font-medium sm:whitespace-nowrap">展示情境</span>
+                <span className="sr-only">展示情境</span>
                 <select
                   aria-label="合成展示情境"
                   value={scenario}
                   onChange={(e) => onScenarioChange(e.target.value as DemoScenario)}
-                  className="max-w-[180px] rounded-lg border border-amber-300 bg-amber-50/70 px-2 py-1 text-xs font-medium text-slate-800 focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-200 sm:max-w-none"
+                  className="max-w-[165px] rounded-lg border border-amber-300 bg-amber-50/70 px-2 py-1 text-xs font-medium text-slate-800 focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-200"
                 >
                   {DEMO_SCENARIO_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>

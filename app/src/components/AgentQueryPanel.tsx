@@ -420,8 +420,35 @@ export function AgentQueryPanel({
         })}
       </div>
 
-      {/* 3. 回覆區塊（Loading / Error / Empty / 決策優先四層回答卡） */}
-      <div className="mt-4">
+      {/* 3. 自然語言輸入區：置於任務卡下方、回覆區上方（桌機首屏與回答同時可見；手機固定浮於底部分頁列上方不遮擋） */}
+      <form
+        onSubmit={handleSubmit}
+        data-testid="agent-query-form"
+        className="sticky bottom-[64px] z-20 mt-3 rounded-2xl border border-indigo-200 bg-white/95 p-2 shadow-md backdrop-blur md:static md:z-auto md:border-slate-200 md:bg-slate-50/70 md:p-2 md:shadow-none"
+      >
+        <div className="flex items-center gap-2">
+          <input
+            type="text"
+            value={queryText}
+            onChange={(e) => setQueryText(e.target.value)}
+            aria-label="輸入空氣品質與戶外活動查詢問題"
+            placeholder="輸入問題，例：2 小時後慢跑 40 分鐘適合嗎？"
+            className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
+          />
+          <button
+            type="submit"
+            disabled={submitting}
+            data-testid="agent-submit-btn"
+            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-1 disabled:opacity-50"
+          >
+            <Send className="h-4 w-4" aria-hidden="true" />
+            <span>{submitting ? "分析中…" : "送出查詢"}</span>
+          </button>
+        </div>
+      </form>
+
+      {/* 4. 回覆區塊（Loading / Error / Empty / 決策優先四層回答卡） */}
+      <div className="mt-3.5">
         {errorMsg && (
           <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
             {errorMsg}
@@ -709,33 +736,6 @@ export function AgentQueryPanel({
           </div>
         )}
       </div>
-
-      {/* 4. 自然語言輸入區：桌機置於工作區底部、手機固定浮於底部分頁列上方（不遮擋主內容且隨鍵盤移動） */}
-      <form
-        onSubmit={handleSubmit}
-        data-testid="agent-query-form"
-        className="sticky bottom-[64px] z-20 mt-4 rounded-2xl border border-indigo-200 bg-white/95 p-2 shadow-md backdrop-blur md:static md:z-auto md:border-slate-200 md:bg-slate-50/70 md:p-2.5 md:shadow-none"
-      >
-        <div className="flex items-center gap-2">
-          <input
-            type="text"
-            value={queryText}
-            onChange={(e) => setQueryText(e.target.value)}
-            aria-label="輸入空氣品質與戶外活動查詢問題"
-            placeholder="輸入問題，例：2 小時後慢跑 40 分鐘適合嗎？"
-            className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
-          />
-          <button
-            type="submit"
-            disabled={submitting}
-            data-testid="agent-submit-btn"
-            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-1 disabled:opacity-50"
-          >
-            <Send className="h-4 w-4" aria-hidden="true" />
-            <span>{submitting ? "分析中…" : "送出查詢"}</span>
-          </button>
-        </div>
-      </form>
     </section>
   );
 }
