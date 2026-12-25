@@ -20,6 +20,7 @@ from .planners import (
 )
 from .tools import (
     ALLOWLISTED_TOOLS,
+    MIN_ACTIVITY_DURATION_HOURS,
     BoundedTimeoutExecutor,
     ToolRegistry,
     ToolWorkerPoolExhaustedError,
@@ -41,6 +42,7 @@ __all__ = [
     "LLMToolPlanner",
     "LLMUnavailableError",
     "LiveW1W3ToolProvider",
+    "MIN_ACTIVITY_DURATION_HOURS",
     "MockLLMToolClient",
     "OFFICIAL_AQI_BANDS",
     "OFFICIAL_AQI_SOURCE_URL",

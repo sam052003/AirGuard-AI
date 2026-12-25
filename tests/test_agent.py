@@ -15,6 +15,7 @@ from unittest.mock import patch
 from airguard.agent import (
     ALLOWLISTED_TOOLS,
     EFFECTIVE_DATE,
+    MIN_ACTIVITY_DURATION_HOURS,
     OFFICIAL_AQI_SOURCE_URL,
     RULE_VERSION,
     AirGuardAgent,
@@ -2063,6 +2064,221 @@ class AgentW4Tests(unittest.TestCase):
         self.assertIsNotNone(r_exp_unavail["exposure_estimate"])
         self.assertEqual(r_exp_unavail["exposure_estimate"]["status"], "unavailable")
         self.assertIsNone(r_exp_unavail["exposure_estimate"]["exposure_index_ug_h_m3"])
+
+    def test_pr56_r1_p1_mixed_station_all_foreign_and_valid_single_station_fail_closed(self):
+        """PR #56 R1 P1：Mixed-station、All-foreign-station 與 Valid-single-station 測站證據一致性 fail-closed 回歸測試。"""
+        fc_32_1h = {
+            "station_id": "32",
+            "horizon_hours": 1,
+            "status": "ok",
+            "pm25_ug_m3": 16.0,
+            "model_version": "w3-synth-v1",
+            "origin_at": "2026-12-01T06:00:00+00:00",
+            "target_at": "2026-12-01T07:00:00+00:00",
+            "error_reference": {"mae_ug_m3": 2.0},
+        }
+        fc_32_3h = {
+            "station_id": "32",
+            "horizon_hours": 3,
+            "status": "ok",
+            "pm25_ug_m3": 28.0,
+            "model_version": "w3-synth-v1",
+            "origin_at": "2026-12-01T06:00:00+00:00",
+            "target_at": "2026-12-01T09:00:00+00:00",
+            "error_reference": {"mae_ug_m3": 3.0},
+        }
+        fc_28_foreign_ok = {
+            "station_id": "28",
+            "horizon_hours": 3,
+            "status": "ok",
+            "pm25_ug_m3": 45.0,
+            "model_version": "w3-synth-v1",
+            "origin_at": "2026-12-01T06:00:00+00:00",
+            "target_at": "2026-12-01T09:00:00+00:00",
+            "error_reference": {"mae_ug_m3": 3.0},
+        }
+        fc_28_foreign_partial = {
+            "station_id": "28",
+            "horizon_hours": 6,
+            "status": "partial",
+            "pm25_ug_m3": 50.0,
+            "model_version": "w3-synth-v1",
+        }
+
+        # 1) Mixed-station（同時含合法本站 32 與異站 28）：整批 fail-closed 拒絕，絕不靜默忽略異站繼續估算
+        for mixed_batch in ([fc_32_1h, fc_28_foreign_ok], [fc_32_1h, fc_28_foreign_partial]):
+            with self.subTest(mixed_statuses=[x["status"] for x in mixed_batch]):
+                res_mixed = estimate_future_activity_exposure(
+                    station_id="32",
+                    duration_hours=1.0,
+                    forecasts=mixed_batch,
+                    selected_horizon_hours=1,
+                )
+                self.assertEqual(res_mixed["status"], "unavailable")
+                self.assertEqual(res_mixed["reason"], "contradictory_station_forecast_evidence")
+                self.assertIsNone(res_mixed["exposure_index_ug_h_m3"])
+                self.assertEqual(res_mixed["coverage_ratio"], 0.0)
+                self.assertEqual(res_mixed["verified_future_coverage_ratio"], 0.0)
+                self.assertEqual(res_mixed["segments"], [])
+                self.assertFalse(res_mixed["is_personal_inhaled_dose"])
+
+        # compare_windows_conservative 對混合測站同樣 fail-closed
+        cmp_mixed = compare_windows_conservative(
+            forecasts=[fc_32_1h, fc_28_foreign_ok],
+            candidate_horizons=[1, 3],
+            duration_hours=1.0,
+        )
+        self.assertEqual(cmp_mixed["status"], "unavailable")
+        self.assertEqual(cmp_mixed["reason"], "contradictory_station_forecast_evidence")
+        self.assertFalse(cmp_mixed["ranking_reliable"])
+        self.assertEqual(cmp_mixed["windows"], [])
+
+        # 2) All-foreign-station（全為異站 28）：fail-closed 拒絕
+        res_foreign = estimate_future_activity_exposure(
+            station_id="32",
+            duration_hours=1.0,
+            forecasts=[fc_28_foreign_ok],
+            selected_horizon_hours=3,
+        )
+        self.assertEqual(res_foreign["status"], "unavailable")
+        self.assertEqual(res_foreign["reason"], "contradictory_station_forecast_evidence")
+        self.assertIsNone(res_foreign["exposure_index_ug_h_m3"])
+        self.assertEqual(res_foreign["coverage_ratio"], 0.0)
+
+        # 3) Valid-single-station（純本站 32）：正常回傳 ok 與正確估算
+        res_valid = estimate_future_activity_exposure(
+            station_id="32",
+            duration_hours=1.0,
+            forecasts=[fc_32_1h, fc_32_3h],
+            selected_horizon_hours=1,
+        )
+        self.assertEqual(res_valid["status"], "ok")
+        self.assertIsNone(res_valid["reason"])
+        self.assertAlmostEqual(res_valid["exposure_index_ug_h_m3"], 16.0, places=4)
+        self.assertEqual(res_valid["coverage_ratio"], 1.0)
+        self.assertFalse(res_valid["is_personal_inhaled_dose"])
+
+        # 4) W4 ToolRegistry 端到端防線：Provider 回傳混合測站預測（含 non-ok 異站項目）時於 commit 階段即 fail-closed 拒絕
+        base_hist_32 = {
+            "status": "ok",
+            "source_id": "AQX_P_13",
+            "station_id": "32",
+            "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+            "observations": [
+                {"station_id": "32", "observed_at_utc": f"2026-12-01T{h:02d}:00:00+00:00", "value_ug_m3": 15.0, "quality_flag": "ok"}
+                for h in range(0, 6)
+            ],
+        }
+        for mixed_fcs in ([fc_32_1h, fc_28_foreign_ok], [fc_32_1h, fc_28_foreign_partial]):
+            p_mixed = SyntheticToolProvider(
+                stations=[{"station_id": "32", "station_name": "西屯", "county": "臺中市"}],
+                history_by_station={"32": base_hist_32},
+                forecast_by_station={"32": {"status": "ok", "station_id": "32", "forecasts": mixed_fcs}},
+                retrieved_at_utc="2026-12-01T06:00:00+00:00",
+            )
+            reg_mixed = ToolRegistry(
+                p_mixed,
+                request_as_of_utc="2026-12-01T06:00:00+00:00",
+                request_population_group="general",
+            )
+            self.assertEqual(reg_mixed.execute("get_pm25_history", {"station_id": "32"})["status"], "ok")
+            fc_out = reg_mixed.execute("forecast_pm25", {"station_id": "32", "horizons": [1, 3, 6]})
+            self.assertEqual(fc_out["status"], "unavailable")
+            self.assertEqual(fc_out["reason"], "station_id_mismatch")
+            # 後續 exposure 亦不得產出任何數值
+            exp_out = reg_mixed.execute("estimate_exposure_index", {"station_id": "32", "duration_hours": 1.0})
+            self.assertEqual(exp_out["status"], "unavailable")
+            self.assertIsNone(exp_out["exposure_index_ug_h_m3"])
+
+    def test_pr56_r1_p2_duration_precision_and_boundary_consistency(self):
+        """PR #56 R1 P2：極短正數 duration_hours、精度一致性、segments 總時長與 coverage_ratio 邊界測試。"""
+        fc_32 = [
+            {
+                "station_id": "32",
+                "horizon_hours": 1,
+                "status": "ok",
+                "pm25_ug_m3": 20.0,
+                "model_version": "w3-synth-v1",
+                "origin_at": "2026-12-01T06:00:00+00:00",
+                "target_at": "2026-12-01T07:00:00+00:00",
+                "error_reference": {"mae_ug_m3": 2.0},
+            }
+        ]
+
+        # 1) 小於最小可接受時長 MIN_ACTIVITY_DURATION_HOURS (1e-4) -> 明確拒絕（絕不在計算過程變成 0 長度）
+        for too_small in (0.0, -0.5, 1e-9, 1e-5, 0.00004, MIN_ACTIVITY_DURATION_HOURS - 1e-6):
+            with self.subTest(too_small=too_small):
+                with self.assertRaises(ValueError):
+                    estimate_future_activity_exposure(
+                        station_id="32",
+                        duration_hours=too_small,
+                        forecasts=fc_32,
+                        selected_horizon_hours=1,
+                    )
+                with self.assertRaises(ValueError):
+                    compare_windows_conservative(
+                        forecasts=fc_32,
+                        candidate_horizons=[1],
+                        duration_hours=too_small,
+                    )
+
+        # 2) 最小邊界 MIN_ACTIVITY_DURATION_HOURS (0.0001h) 與 40 分鐘（40/60）-> 正常計算且不變零
+        for valid_short in (MIN_ACTIVITY_DURATION_HOURS, 0.00015, 40.0 / 60.0, 1.0):
+            with self.subTest(valid_short=valid_short):
+                res = estimate_future_activity_exposure(
+                    station_id="32",
+                    duration_hours=valid_short,
+                    forecasts=fc_32,
+                    selected_horizon_hours=1,
+                )
+                self.assertEqual(res["status"], "ok")
+                self.assertEqual(res["coverage_ratio"], 1.0)
+                self.assertEqual(res["missing_duration_h"], 0.0)
+                self.assertEqual(len(res["segments"]), 1)
+                self.assertGreater(res["segments"][0]["duration_h"], 0.0)
+                self.assertAlmostEqual(
+                    sum(s["duration_h"] for s in res["segments"]),
+                    valid_short,
+                    places=9,
+                )
+                self.assertAlmostEqual(res["total_duration_h"], valid_short, places=6)
+                self.assertAlmostEqual(res["covered_duration_h"], valid_short, places=6)
+
+        # 3) 略大於 1.0h 之邊界值（1.00004、1.0000004、1.123456、1.5）：不得因四位小數截取變成 0 長度或宣稱 coverage_ratio=1.0
+        for over_1h in (1.00004, 1.0000004, 1.123456, 1.5, 2.0):
+            with self.subTest(over_1h=over_1h):
+                res = estimate_future_activity_exposure(
+                    station_id="32",
+                    duration_hours=over_1h,
+                    forecasts=fc_32,
+                    selected_horizon_hours=1,
+                )
+                self.assertEqual(res["status"], "partial")
+                self.assertEqual(res["reason"], "partial_concentration_coverage")
+                self.assertEqual(len(res["segments"]), 2)
+                self.assertGreater(res["segments"][0]["duration_h"], 0.0)
+                self.assertGreater(res["segments"][1]["duration_h"], 0.0)
+                self.assertAlmostEqual(
+                    sum(s["duration_h"] for s in res["segments"]),
+                    over_1h,
+                    places=9,
+                )
+                self.assertAlmostEqual(
+                    res["covered_duration_h"] + res["missing_duration_h"],
+                    res["total_duration_h"],
+                    places=6,
+                )
+                self.assertGreater(res["missing_duration_h"], 0.0)
+                self.assertLess(res["coverage_ratio"], 1.0)
+                self.assertEqual(res["verified_future_coverage_ratio"], res["coverage_ratio"])
+                self.assertAlmostEqual(res["exposure_index_ug_h_m3"], 20.0, places=4)
+
+        # 4) ToolRegistry 呼叫 estimate_exposure_index 傳入極短正數 1e-5 -> invalid_arguments
+        p_dummy = SyntheticToolProvider(stations=[{"station_id": "32", "station_name": "西屯", "county": "臺中市"}])
+        reg = ToolRegistry(p_dummy, request_as_of_utc="2026-12-01T06:00:00+00:00", request_population_group="general")
+        r_small = reg.execute("estimate_exposure_index", {"station_id": "32", "duration_hours": 1e-5})
+        self.assertEqual(r_small["status"], "unavailable")
+        self.assertEqual(r_small["reason"], "invalid_arguments")
 
 
 if __name__ == "__main__":

@@ -924,6 +924,137 @@ class FastAPIW5Tests(unittest.TestCase):
         self.assertNotIn("/internal/bug.py", raw_bug)
         self.assertNotIn("Traceback", raw_bug)
 
+    def test_pr56_r1_activity_estimate_mixed_station_fail_closed_and_duration_precision(self):
+        """PR #56 R1 P1/P2：W5 /api/v1/activity/estimate 驗證混合測站預測 fail-closed 與極短／邊界時長精度契約。"""
+        anchor = datetime(2026, 12, 1, 6, 0, tzinfo=UTC)
+        # 1) P1：Live Provider 回傳混合測站（本站 32 + 異站 28）預測 -> W5 API 必須 fail-closed 不可輸出未來暴露數值
+        mixed_provider = SyntheticToolProvider(
+            stations=[{"station_id": "32", "station_name": "西屯", "county": "臺中市"}],
+            aqi_by_station={
+                "32": {
+                    "station_id": "32",
+                    "station_name": "西屯",
+                    "official_aqi": 52,
+                    "observed_pm25_ug_m3": 16.0,
+                    "published_at_utc": "2026-12-01T05:00:00+00:00",
+                    "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                }
+            },
+            history_by_station={
+                "32": {
+                    "status": "ok",
+                    "station_id": "32",
+                    "retrieved_at_utc": "2026-12-01T06:00:00+00:00",
+                    "observations": [
+                        {"station_id": "32", "observed_at_utc": f"2026-12-01T{h:02d}:00:00+00:00", "value_ug_m3": 15.0, "quality_flag": "ok"}
+                        for h in range(0, 6)
+                    ],
+                }
+            },
+            forecast_by_station={
+                "32": {
+                    "status": "ok",
+                    "station_id": "32",
+                    "forecasts": [
+                        {
+                            "station_id": "32",
+                            "horizon_hours": 1,
+                            "status": "ok",
+                            "pm25_ug_m3": 16.0,
+                            "model_version": "w3-synth-v1",
+                            "origin_at": "2026-12-01T06:00:00+00:00",
+                            "target_at": "2026-12-01T07:00:00+00:00",
+                            "error_reference": {"mae_ug_m3": 2.0},
+                        },
+                        {
+                            "station_id": "28",
+                            "horizon_hours": 3,
+                            "status": "ok",
+                            "pm25_ug_m3": 44.0,
+                            "model_version": "w3-synth-v1",
+                            "origin_at": "2026-12-01T06:00:00+00:00",
+                            "target_at": "2026-12-01T09:00:00+00:00",
+                            "error_reference": {"mae_ug_m3": 3.0},
+                        },
+                    ],
+                }
+            },
+            retrieved_at_utc="2026-12-01T06:00:00+00:00",
+        )
+        mixed_svc = AirGuardAPIService(
+            default_mode="live",
+            live_provider=mixed_provider,
+            now_fn=lambda: anchor,
+            env_file=Path("nonexistent_test.env"),
+        )
+        mixed_client = TestClient(create_app(service=mixed_svc))
+        r_mixed = mixed_client.post(
+            "/api/v1/activity/estimate",
+            json={
+                "station_id": "32",
+                "population_group": "general",
+                "candidate_horizons": [1, 3],
+                "duration_hours": 1.0,
+                "mode": "live",
+            },
+        )
+        self.assertEqual(r_mixed.status_code, 503)
+        b_mixed = r_mixed.json()
+        self.assertEqual(b_mixed["status"], "unavailable")
+        self.assertEqual(b_mixed["exposure_estimate"]["status"], "unavailable")
+        self.assertIsNone(b_mixed["exposure_estimate"]["exposure_index_ug_h_m3"])
+        self.assertEqual(b_mixed["exposure_estimate"]["coverage_ratio"], 0.0)
+
+        # 2) P2：極短正數 1e-5 必回 HTTP 422（不進計算變 0 長度）；最小邊界 0.0001 與 1.00004 必正常回應且 segments／coverage 一致
+        r_tiny = self.client.post(
+            "/api/v1/activity/estimate",
+            json={
+                "station_id": "32",
+                "population_group": "general",
+                "candidate_horizons": [1, 3],
+                "duration_hours": 1e-5,
+                "mode": "synthetic_demo",
+            },
+        )
+        self.assertEqual(r_tiny.status_code, 422)
+
+        r_min = self.client.post(
+            "/api/v1/activity/estimate",
+            json={
+                "station_id": "32",
+                "population_group": "general",
+                "candidate_horizons": [1, 3],
+                "duration_hours": 0.0001,
+                "mode": "synthetic_demo",
+            },
+        )
+        self.assertEqual(r_min.status_code, 200)
+        b_min = r_min.json()
+        self.assertEqual(b_min["exposure_estimate"]["status"], "ok")
+        self.assertEqual(b_min["exposure_estimate"]["coverage_ratio"], 1.0)
+        self.assertAlmostEqual(b_min["exposure_estimate"]["total_duration_h"], 0.0001, places=6)
+
+        r_edge = self.client.post(
+            "/api/v1/activity/estimate",
+            json={
+                "station_id": "32",
+                "population_group": "general",
+                "candidate_horizons": [1, 3],
+                "duration_hours": 1.00004,
+                "mode": "synthetic_demo",
+            },
+        )
+        self.assertEqual(r_edge.status_code, 200)
+        b_edge = r_edge.json()
+        self.assertEqual(b_edge["status"], "partial")
+        self.assertEqual(b_edge["exposure_estimate"]["status"], "partial")
+        self.assertLess(b_edge["exposure_estimate"]["coverage_ratio"], 1.0)
+        self.assertGreater(b_edge["exposure_estimate"]["missing_duration_h"], 0.0)
+        segs = b_edge["exposure_estimate"]["segments"]
+        self.assertEqual(len(segs), 2)
+        self.assertGreater(segs[1]["duration_h"], 0.0)
+        self.assertAlmostEqual(sum(s["duration_h"] for s in segs), 1.00004, places=9)
+
 
 if __name__ == "__main__":
     unittest.main()

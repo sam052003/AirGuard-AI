@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from ..agent.tools import MIN_ACTIVITY_DURATION_HOURS
+
 DataMode = Literal["live", "synthetic_demo"]
 DemoScenario = Literal[
     "normal",
@@ -41,7 +43,7 @@ class ActivityEstimateRequest(BaseModel):
     activity_type: str | None = Field(default="jogging", max_length=64)
     population_group: PopulationGroup = "general"
     candidate_horizons: list[int] = Field(default_factory=lambda: [1, 3, 6], min_length=1, max_length=6)
-    duration_hours: float = Field(default=1.0, gt=0.0, le=6.0)
+    duration_hours: float = Field(default=1.0, ge=MIN_ACTIVITY_DURATION_HOURS, le=6.0)
     source_preference: SourcePreference = "auto"
     mode: DataMode | None = None
     scenario: DemoScenario | None = None
@@ -49,8 +51,8 @@ class ActivityEstimateRequest(BaseModel):
     @field_validator("duration_hours")
     @classmethod
     def _validate_finite_duration(cls, value: float) -> float:
-        if not math.isfinite(value) or value <= 0.0:
-            raise ValueError("duration_hours 必須為有限正數")
+        if not math.isfinite(value) or value < MIN_ACTIVITY_DURATION_HOURS:
+            raise ValueError(f"duration_hours 必須為至少 {MIN_ACTIVITY_DURATION_HOURS:g} 小時的有限正數")
         return value
 
 

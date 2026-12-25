@@ -83,7 +83,7 @@
           "maxItems": 6,
           "items": { "type": "integer" }
         },
-        "duration_hours": { "type": "number", "exclusiveMinimum": 0, "maximum": 6 },
+        "duration_hours": { "type": "number", "minimum": 0.0001, "maximum": 6 },
         "source_preference": { "enum": ["auto", "forecast", "official_observed_pm25", "history"] },
         "mode": { "$ref": "#/$defs/DataMode" },
         "scenario": { "type": ["string", "null"] }
