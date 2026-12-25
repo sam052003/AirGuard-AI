@@ -175,6 +175,121 @@ class TestW6c2bPostgresStoreSecurityAndFailClosed(unittest.TestCase):
             self.assertEqual(cm_drv.exception.reason, "hourly_store_driver_missing")
             self.assertNotIn(secret_pw, str(cm_drv.exception))
 
+    def test_neon_pooler_avoids_startup_statement_timeout_and_uses_tx_local_set_config(self) -> None:
+        """回歸測試：Neon PgBouncer (-pooler) 拒絕 startup options=-c statement_timeout；必須改於交易內 set_config(..., true) 並設定 prepare_threshold=None。"""
+        pooled_dsn = (
+            "postgresql://airguard_api_reader:PoolSecret_987654@"
+            "ep-icy-credit-blhqoaeb-pooler.c-17.us-east-1.aws.neon.tech/neondb?sslmode=require"
+        )
+        direct_dsn = (
+            "postgresql://airguard_collector:DirectSecret_987654@"
+            "ep-icy-credit-blhqoaeb.c-17.us-east-1.aws.neon.tech/neondb?sslmode=require"
+        )
+
+        class _PgBouncerStrictCursor:
+            def __init__(self, log: list[tuple[str, Any]]) -> None:
+                self._log = log
+
+            def __enter__(self) -> _PgBouncerStrictCursor:
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                return None
+
+            def execute(self, sql_text: str, params: Any = None) -> None:
+                self._log.append((sql_text, params))
+
+            def fetchall(self) -> list[dict[str, Any]]:
+                return []
+
+        class _PgBouncerStrictTx:
+            def __init__(self, log: list[str]) -> None:
+                self._log = log
+
+            def __enter__(self) -> _PgBouncerStrictTx:
+                self._log.append("BEGIN")
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                self._log.append("END")
+
+        class _PgBouncerStrictConn:
+            def __init__(self, sql_log: list[tuple[str, Any]], tx_log: list[str]) -> None:
+                self._sql_log = sql_log
+                self._tx_log = tx_log
+                self.closed = False
+
+            def transaction(self) -> _PgBouncerStrictTx:
+                return _PgBouncerStrictTx(self._tx_log)
+
+            def cursor(self) -> _PgBouncerStrictCursor:
+                return _PgBouncerStrictCursor(self._sql_log)
+
+            def close(self) -> None:
+                self.closed = True
+
+        # 1) Neon Pooler：嚴禁帶入 startup `options`，必設 `prepare_threshold=None`，並於交易內執行 set_config('statement_timeout', '4200ms', true)
+        pooler_kwargs_seen: list[dict[str, Any]] = []
+        pooler_sql: list[tuple[str, Any]] = []
+        pooler_tx: list[str] = []
+
+        def _pgbouncer_connect(dsn_arg: str, **kwargs: Any) -> Any:
+            if "options" in kwargs and "statement_timeout" in str(kwargs.get("options")):
+                raise OSError("FATAL: unsupported startup parameter: statement_timeout")
+            pooler_kwargs_seen.append(dict(kwargs))
+            return _PgBouncerStrictConn(pooler_sql, pooler_tx)
+
+        store_pooler = PostgresHourlyObservationStore(
+            pooled_dsn,
+            statement_timeout_ms=4200,
+            lazy_init=True,
+            auto_migrate=False,
+            connect_fn=_pgbouncer_connect,
+        )
+        now = datetime(2026, 12, 25, 17, 0, 0, tzinfo=UTC)
+        rows = store_pooler.query_observations(
+            "32",
+            start_at_utc=now - timedelta(hours=24),
+            end_at_utc=now,
+            as_of_utc=now,
+        )
+        self.assertEqual(rows, [])
+        self.assertEqual(len(pooler_kwargs_seen), 1)
+        self.assertNotIn("options", pooler_kwargs_seen[0])
+        self.assertIsNone(pooler_kwargs_seen[0].get("prepare_threshold"))
+        self.assertIn("prepare_threshold", pooler_kwargs_seen[0])
+        self.assertEqual(pooler_tx, ["BEGIN", "END"])
+        self.assertGreaterEqual(len(pooler_sql), 2)
+        self.assertIn("set_config('statement_timeout', %s, true)", pooler_sql[0][0])
+        self.assertEqual(pooler_sql[0][1], ("4200ms",))
+
+        # 2) Neon Direct：同樣不帶 startup options，不強制覆寫 prepare_threshold
+        direct_kwargs_seen: list[dict[str, Any]] = []
+        direct_sql: list[tuple[str, Any]] = []
+        direct_tx: list[str] = []
+
+        def _direct_connect(dsn_arg: str, **kwargs: Any) -> Any:
+            direct_kwargs_seen.append(dict(kwargs))
+            return _PgBouncerStrictConn(direct_sql, direct_tx)
+
+        store_direct = PostgresHourlyObservationStore(
+            direct_dsn,
+            statement_timeout_ms=5000,
+            lazy_init=True,
+            auto_migrate=False,
+            connect_fn=_direct_connect,
+        )
+        store_direct.query_observations(
+            "32",
+            start_at_utc=now - timedelta(hours=24),
+            end_at_utc=now,
+            as_of_utc=now,
+        )
+        self.assertEqual(len(direct_kwargs_seen), 1)
+        self.assertNotIn("options", direct_kwargs_seen[0])
+        self.assertNotIn("prepare_threshold", direct_kwargs_seen[0])
+        self.assertEqual(direct_sql[0][1], ("5000ms",))
+
     def test_env_factory_unset_and_bad_dsn_fastapi_503_zero_secret_leak(self) -> None:
         # 1) 未設定環境變數時不影響 Lite / Synthetic Demo
         store_none, meta_none = create_hourly_store_from_env(env={})
