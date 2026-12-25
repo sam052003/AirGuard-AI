@@ -1,24 +1,29 @@
 # ==============================================================================
-# AirGuard AI W6-RealML-G3 Phase 2｜手動單次 AQX_P_432 逐時 PM2.5 收集工作流
+# AirGuard AI W6-RealML-G3 Phase 2｜每小時 :20 UTC 官方 AQX_P_432 逐時 PM2.5 收集工作流
 # ==============================================================================
 # 安全邊界：
-# - 本工作流僅限人工手動觸發（workflow_dispatch ONLY），嚴禁設定或啟用 schedule / cron。
+# - 僅在專案負責人審查並合併本 PR 至 main 後，GitHub Actions 始會啟用每小時 :20 UTC 排程（約 720 次/月，$0 免費額度）。
+# - 同時保留人工手動觸發（workflow_dispatch），禁止 push / pull_request / pull_request_target / workflow_run。
 # - 使用最小權限 airguard_collector 角色（AIRGUARD_POSTGRES_AUTO_MIGRATE=false、強制 Neon Direct TLS）。
 # - 每次執行強制帶入 UTC 整點對齊之有界留存清理（168h 觀測保留完整 169 槽 / 30d 稽核留存）。
 # - 所有日誌、Job Summary 與 Artifacts 嚴禁輸出 API Key、資料庫密碼、DSN 或完整主機名稱。
+# - 暖機期間（6 站尚未滿 24h>=6 筆）排程執行將誠實回報 blocked_warmup（exit 2），絕不假冒 Live ML Ready；
+#   待 6/6 站達標後自動轉為綠色（ready_with_missing_long_lags -> 滿 7 天 ready_full_lags）。
 # ==============================================================================
 
-name: W6-RealML-G3 Manual AQX_P_432 Collector (No Schedule)
+name: W6-RealML-G3 Hourly AQX_P_432 Collector (:20 UTC)
 
 on:
+  schedule:
+    - cron: "20 * * * *"
   workflow_dispatch:
     inputs:
       dry_run_note:
-        description: "人工執行備註（僅作執行紀錄，不進行任何排程啟用）"
+        description: "人工執行備註（僅作執行紀錄）"
         required: false
-        default: "g3_phase2_first_live_collect"
+        default: "g3_phase2_manual_collect"
       allow_cold_start_warmup:
-        description: "初期暖機模式（僅於 6/6 站皆成功寫入且最新<=2h 但尚缺 24h>=6 筆時允許以 exit 0 完成；仍明示 blocked_warmup 與 ml_history_ready=false）"
+        description: "初期暖機模式（僅於手動觸發且 6/6 站皆成功寫入且最新<=2h 但尚缺 24h>=6 筆時允許以 exit 0 完成；仍明示 blocked_warmup 與 ml_history_ready=false）"
         type: boolean
         required: false
         default: false
@@ -27,12 +32,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: airguard-w6-realml-g3-manual-collector
+  group: airguard-w6-realml-g3-hourly-collector
   cancel-in-progress: false
 
 jobs:
   collect-hourly-pm25:
-    name: collect-hourly-pm25 (manual single-shot, no schedule)
+    name: collect-hourly-pm25 (hourly :20 UTC + manual dispatch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -83,11 +88,13 @@ jobs:
               "connection_mode": ep.get("connection_mode"),
               "tls_required": ep.get("tls_required"),
               "is_neon_pooler": ep.get("is_neon_pooler"),
-              "scheduler_enabled": False,
+              "trigger_event": os.environ.get("GITHUB_EVENT_NAME", "unknown"),
+              "schedule_cron": "20 * * * *",
           }, indent=2))
           PY
 
       - name: Collect official AQX_P_432 hourly PM2.5 for Taichung 6 stations with bounded retention
+        id: collect
         env:
           MOENV_API_KEY: ${{ secrets.MOENV_API_KEY }}
           # 必須使用最小權限 airguard_collector 角色（無 DDL 權限、Neon Direct TLS、強制 sslmode=require）
@@ -121,6 +128,7 @@ jobs:
             ${WARMUP_FLAG}
 
       - name: Verify W3 42-feature causal assembly readiness directly from PostgreSQL (no forward-fill, no zero-fill)
+        if: steps.collect.outcome == 'success'
         env:
           AIRGUARD_COLLECTOR_DATABASE_URL: ${{ secrets.AIRGUARD_COLLECTOR_DATABASE_URL }}
           AIRGUARD_POSTGRES_AUTO_MIGRATE: "false"
@@ -158,11 +166,12 @@ jobs:
           rd = load_json("collector-artifacts/hourly-readiness-verdict.json") or {}
           f42 = load_json("collector-artifacts/hourly-42-feature-verdict.json") or {}
           up = col.get("upsert") or {}
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "unknown")
 
           lines = [
-              "## W6-RealML-G3 Manual AQX_P_432 Collector Summary",
+              "## W6-RealML-G3 Hourly AQX_P_432 Collector Summary",
               "",
-              f"- **scheduler_enabled**: `false` (manual `workflow_dispatch` only)",
+              f"- **trigger_event**: `{event_name}` (`cron: \"20 * * * *\"` + manual `workflow_dispatch`)",
               f"- **retrieved_at_utc**: `{col.get('retrieved_at_utc')}`",
               f"- **accepted_for_upsert**: `{col.get('accepted_for_upsert')}` / 6",
               f"- **upsert**: inserted=`{up.get('inserted')}`, deduplicated=`{up.get('deduplicated')}`, conflicts=`{up.get('conflicting_redeliveries')}`, rejected=`{up.get('rejected')}`",
@@ -180,7 +189,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: w6-realml-g3-manual-collector-summary
+          name: w6-realml-g3-hourly-collector-summary
           if-no-files-found: ignore
           path: |
             collector-artifacts/hourly-collector-summary.json

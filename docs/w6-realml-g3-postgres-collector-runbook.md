@@ -1,13 +1,16 @@
 # AirGuard AI｜W6-RealML-G3 Neon Free PostgreSQL 與每小時 AQX_P_432 Collector 部署操作書
 
 **對應 Issue**：`#50`（W6-RealML-G3｜Neon Free PostgreSQL 六站逐時資料收集與 Live ML Readiness；Parent `#40` 維持 OPEN／HOLD）  
-**最後更新**：2026-12-22  
-**目前階段**：**`G3_IMPLEMENTATION_PREPARED`（Phase 1 可審查程式、42 維因果特徵就緒驗證器、停用工作流範本與操作書已完成；Phase 2 實際建立 Neon 雲端資料庫與啟用每小時排程仍處於 `HOLD`，須經專案負責人書面授權後執行）**
+**最後更新**：2026-12-25  
+**目前階段**：**`G3_PHASE2_FIRST_LIVE_COLLECT_PASSED_WARMUP`（Neon Free `frosty-brook-48819243` / `br-wispy-mud-blqmvv4e` / `neondb` 已完成首次手動真實 `AQX_P_432` 六站寫入 [Run `51778009920`](https://github.com/sam052003/AirGuard-AI/actions/runs/51778009920)，`ingestion_status=passed`、`ml_readiness_status=blocked_warmup`；每小時 `:20 UTC` 排程僅於 Owner 審查並合併獨立排程 PR 至 `main` 後始生效）**
 
 > **嚴格誠實與安全界線**：
-> - **G1（真實 18 模型 Linux Py3.12 ABI Parity）**：`passed`（Private Run `51063903844`）。
-> - **G2（隔離 Vercel ML Canary 18/18 載入與非生產推論）**：`accepted`（`prj_pEg3Da7EuTTFwWIhxHFXbNM014Ll`、`dpl_C5JwY72G3Gp9FtkkJkr3998Ekc1J` READY；Issue `#48` 驗收紀錄；最終最佳化後未壓縮體積仍可獨立查核）。
-> - **G3（雲端 PostgreSQL ＋ 每小時 `AQX_P_432` Collector）**：**`cloud_postgres=not_configured`**、**`hourly_collector_schedule=disabled`**。**單靠 PostgreSQL 連通絕不代表 Live ML Ready**，須同時驗證臺中六站 `28,29,30,31,32,88` 達標新鮮度 `<=2.0h`、24h 有效筆數 `>=6` 且通過真實 42 維因果特徵組裝（`--mode verify-42-features`）。
+> - **G1（真實 18 模型 Linux Py3.12 ABI Parity）**：`passed`（Private Run `51063903844`；短期 Release `w3-g1-parity-20261222` 清理期限 `2026-12-29`）。
+> - **G2（隔離 Vercel ML Canary 18/18 載入與非生產推論）**：`accepted`（`prj_pEg3Da7EuTTFwWIhxHFXbNM014Ll`、`dpl_C5JwY72G3Gp9FtkkJkr3998Ekc1J` READY；Issue `#48` 驗收紀錄）。
+> - **G3（雲端 PostgreSQL ＋ 每小時 `AQX_P_432` Collector）**：
+>   - `cloud_postgres=configured_neon_free_first_live_collect_passed`（Neon `frosty-brook-48819243` / `br-wispy-mud-blqmvv4e` / `neondb`；Run `51778009920`，UTC `2026-12-25 11:29:28–11:30:23`：`6/6` 站 `28,29,30,31,32,88` 插入成功、`freshness_lag_hours=0.501h`、`ingestion_status=passed`、`ml_readiness_status=blocked_warmup`、`verify-42-features=blocked_warmup`、`forward_fill_used=false`、`missing_filled_with_zero=false`）。
+>   - `hourly_collector_schedule=pending_owner_merge_for_20_utc`（排程於合併至 `main` 前不會觸發；合併後累積 6–8 小時始達 `ml_history_ready=true` 與 `all_stations_42_features_ready=true`）。
+>   - **單靠 PostgreSQL 連通與首次收集絕不代表 Live ML Ready**，須同時驗證臺中六站 `28,29,30,31,32,88` 達標新鮮度 `<=2.0h`、24h 有效筆數 `>=6` 且通過真實 42 維因果特徵組裝（`--mode verify-42-features`）。
 > - **G4（7-Case Live ML Smoke ＋ Production 切流）**：`not_run`（`ml_live_verified=not_run`、`external_llm_verified=not_run`、`w3_test_split=sealed_not_evaluated`）。
 > - 本文件僅列出 Secret **變數名稱**，**嚴禁**在公開 Git、PR、Issue、CI Logs 或 Artifacts 中寫入真實 DSN、密碼、API Key、Token 或私有 `.joblib`／原始預測向量。
 
