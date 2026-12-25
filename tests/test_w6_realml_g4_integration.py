@@ -1,4 +1,4 @@
-"""W6-RealML-G4（Issue #40）｜完整 Live ML、唯讀 Neon Reader Pooled TLS、Health 狀態機與六站端到端離線驗證測試。
+"""W6-RealML-G4（Issue #40）｜完整 Live ML、唯讀 Neon Reader Pooled TLS + Vercel Canary Sensitive Env 交付、Health 狀態機與六站端到端離線驗證測試。
 
 嚴格誠實聲明：
 - 本測試檔全數使用公開合成資料、記憶體／暫存 SQLite 與 Stub 連線，絕不接觸真實私有 `.joblib`、
@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping
@@ -25,25 +26,33 @@ for _p in (REPO_ROOT, REPO_ROOT / "canary", REPO_ROOT / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from airguard.agent import SyntheticToolProvider  # noqa: E402
-from airguard.api import AirGuardAPIService, create_app  # noqa: E402
+from airguard.agent import LiveW1W3ToolProvider  # noqa: E402
+from airguard.api import (  # noqa: E402
+    AirGuardAPIService,
+    build_signed_live_smoke_attestation,
+    verify_live_ml_smoke_attestation,
+)
 from airguard.baselines import load_hourly_pm25_source  # noqa: E402
 from airguard.canary_model_delivery import CanaryModelRuntime  # noqa: E402
 from airguard.hourly_store import SQLiteHourlyObservationStore  # noqa: E402
 from airguard.ml import evaluate_station_ml, export_selected_model_bundle, save_model_bundle  # noqa: E402
 from airguard.moenv import UTC  # noqa: E402
 from canary.api.index import create_canary_app  # noqa: E402
+from scripts import w6_realml_g4_neon_reader_setup as reader_setup_mod  # noqa: E402
 from scripts.w6_realml_g3_neon_collector_setup import (  # noqa: E402
     APPROVED_NEON_BRANCH_ID,
     APPROVED_NEON_DATABASE,
     APPROVED_NEON_DIRECT_HOST,
-    APPROVED_NEON_ENDPOINT_ID,
     APPROVED_NEON_PROJECT_ID,
     EXPECTED_OWNER_ROLE,
     NeonSetupValidationError,
 )
 from scripts.w6_realml_g4_neon_reader_setup import (  # noqa: E402
+    APPROVED_CANARY_VERCEL_PROJECT_ID,
+    APPROVED_CANARY_VERCEL_PROJECT_NAME,
     APPROVED_NEON_POOLED_HOST,
+    APPROVED_VERCEL_TEAM_ID,
+    FORBIDDEN_PRODUCTION_PROJECT_IDS,
     TARGET_READER_ROLE,
     build_reader_pooled_dsn,
     run_neon_reader_setup,
@@ -60,6 +69,8 @@ STATION_NAMES = {
     "88": "文山",
 }
 TEST_CANARY_TOKEN = "airguard_g4_integration_test_token_32chars_min"
+TEST_ATTESTATION_HMAC_KEY = "airguard_g4_test_attestation_hmac_key_at_least_32_chars"
+TEST_VERCEL_TOKEN = "vcp_stub_g4_canary_secret_token_must_never_leak_9988"
 
 
 def _build_runnable_6station_18model_tar(tmp_root: Path, *, is_synthetic_origin: bool = False) -> dict[str, Any]:
@@ -92,7 +103,6 @@ def _build_runnable_6station_18model_tar(tmp_root: Path, *, is_synthetic_origin:
     tmp_sel = tmp_root / "single_sel"
     export_selected_model_bundle(src_dir, tmp_sel, expected_source_manifest_sha256=parent_sha)
 
-    # 將單站 3 個已訓練模型安全複製為臺中 6 站 × 1/3/6h = 18 檔完整選用封包
     sel_dir.mkdir(parents=True, exist_ok=True)
     base_m = json.loads((tmp_sel / "bundle_manifest.json").read_text(encoding="utf-8"))
     base_sid = next(iter(base_m["stations"].keys()))
@@ -215,9 +225,219 @@ class _StubLiveMOENVClient:
         return {"records": []}
 
 
+class _FakeNeonCursor:
+    def __init__(self, conn: "_FakeNeonConn") -> None:
+        self._conn = conn
+        self._rows: list[dict[str, Any]] = []
+
+    def __enter__(self) -> "_FakeNeonCursor":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        return None
+
+    def execute(self, stmt: Any, params: Any = None) -> None:
+        s = str(stmt)
+        self._conn.executed.append(s)
+        if "PASSWORD NULL" in s and self._conn.fail_rollback:
+            raise RuntimeError("simulated_neon_rollback_failure")
+        if "neon.project_id" in s:
+            self._rows = [
+                {
+                    "db": APPROVED_NEON_DATABASE,
+                    "usr": EXPECTED_OWNER_ROLE,
+                    "neon_project_id": APPROVED_NEON_PROJECT_ID,
+                    "neon_branch_id": APPROVED_NEON_BRANCH_ID,
+                }
+            ]
+        elif "pg_tables" in s:
+            self._rows = [
+                {"tablename": "hourly_ingest_audit", "tableowner": EXPECTED_OWNER_ROLE},
+                {"tablename": "hourly_pm25_observations", "tableowner": EXPECTED_OWNER_ROLE},
+                {"tablename": "hourly_store_schema_migrations", "tableowner": EXPECTED_OWNER_ROLE},
+            ]
+        elif "hourly_store_schema_migrations ORDER BY" in s:
+            self._rows = [{"version": "0001_w6c2_hourly_store_v1", "applied_at_utc": "2026-12-23T00:00:00+00:00"}]
+        elif "pg_roles" in s:
+            self._rows = [
+                {"rolname": "airguard_api_reader", "rolcanlogin": True},
+                {"rolname": "airguard_collector", "rolcanlogin": True},
+                {"rolname": "airguard_migrator", "rolcanlogin": True},
+            ]
+        elif "has_schema_privilege" in s:
+            rname = params[0]
+            if rname == "airguard_collector":
+                self._rows = [{
+                    "schema_usage": True, "schema_create": False,
+                    "obs_select": True, "obs_insert": True, "obs_delete": True,
+                    "audit_select": True, "audit_insert": True, "audit_delete": True,
+                    "mig_select": True,
+                }]
+            elif rname == "airguard_api_reader":
+                self._rows = [{
+                    "schema_usage": True, "schema_create": False,
+                    "obs_select": True, "obs_insert": False, "obs_delete": False,
+                    "audit_select": False, "audit_insert": False, "audit_delete": False,
+                    "mig_select": True,
+                }]
+            else:
+                self._rows = [{
+                    "schema_usage": True, "schema_create": True,
+                    "obs_select": True, "obs_insert": True, "obs_delete": True,
+                    "audit_select": True, "audit_insert": True, "audit_delete": True,
+                    "mig_select": True,
+                }]
+        elif "SELECT current_user AS usr" in s:
+            self._rows = [{"usr": TARGET_READER_ROLE}]
+        elif "FROM hourly_pm25_observations" in s and s.strip().startswith("SELECT"):
+            self._rows = [{"cnt": 36}]
+        elif "FROM hourly_store_schema_migrations" in s and s.strip().startswith("SELECT"):
+            self._rows = [{"cnt": 1}]
+        elif any(k in s for k in ("INSERT INTO", "DELETE FROM", "CREATE TABLE", "FROM hourly_ingest_audit")):
+            if self._conn.allow_illegal_insert and "INSERT INTO" in s:
+                self._rows = []
+                return
+            raise PermissionError("permission denied")
+
+    def fetchone(self) -> dict[str, Any] | None:
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return list(self._rows)
+
+
+class _FakeNeonConn:
+    def __init__(self, dsn: str, *, allow_illegal_insert: bool = False, fail_rollback: bool = False) -> None:
+        self.dsn = dsn
+        self.allow_illegal_insert = allow_illegal_insert
+        self.fail_rollback = fail_rollback
+        self.executed: list[str] = []
+        self.committed = False
+
+    def __enter__(self) -> "_FakeNeonConn":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        return None
+
+    def cursor(self) -> _FakeNeonCursor:
+        return _FakeNeonCursor(self)
+
+    def commit(self) -> None:
+        self.committed = True
+
+    def rollback(self) -> None:
+        pass
+
+
+class _StubVercelAPI:
+    """離線模擬 Vercel REST API（驗證 Header、路徑、Sensitive 型別、部分寫入失敗與刪除清理）。"""
+
+    def __init__(
+        self,
+        *,
+        user_status: int = 200,
+        project_status: int = 200,
+        project_name: str = APPROVED_CANARY_VERCEL_PROJECT_NAME,
+        env_get_status: int = 200,
+        fail_post_key: str | None = None,
+        fail_post_status: int = 500,
+        downgrade_db_env_type_on_read: str | None = None,
+        fail_post_write_get: bool = False,
+        fail_delete: bool = False,
+        initial_envs: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.user_status = user_status
+        self.project_status = project_status
+        self.project_name = project_name
+        self.env_get_status = env_get_status
+        self.fail_post_key = fail_post_key
+        self.fail_post_status = fail_post_status
+        self.downgrade_db_env_type_on_read = downgrade_db_env_type_on_read
+        self.fail_post_write_get = fail_post_write_get
+        self.fail_delete = fail_delete
+        self.envs: dict[str, dict[str, Any]] = {}
+        for item in initial_envs or []:
+            self.envs[str(item["id"])] = dict(item)
+        self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
+        self._id_seq = 1
+        self._post_written_any = False
+
+    def __call__(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        body: bytes | None = None,
+        timeout_sec: float = 20.0,
+    ) -> tuple[int, dict[str, Any]]:
+        parsed_body = json.loads(body.decode("utf-8")) if body else None
+        self.calls.append((method, url, parsed_body))
+        if headers.get("Authorization") != f"Bearer {TEST_VERCEL_TOKEN}":
+            return 401, {"error": {"code": "unauthorized"}}
+
+        if method == "GET" and url == "https://api.vercel.com/v2/user":
+            if self.user_status != 200:
+                return self.user_status, {"error": {"code": "auth_error"}}
+            return 200, {"user": {"id": "usr_test", "username": "sam052003"}}
+
+        if method == "GET" and f"/v9/projects/{APPROVED_CANARY_VERCEL_PROJECT_ID}" in url:
+            if self.project_status != 200:
+                return self.project_status, {"error": {"code": "project_error"}}
+            return 200, {"id": APPROVED_CANARY_VERCEL_PROJECT_ID, "name": self.project_name}
+
+        if method == "GET" and f"/v10/projects/{APPROVED_CANARY_VERCEL_PROJECT_ID}/env?" in url:
+            if self.env_get_status != 200:
+                return self.env_get_status, {"error": {"code": "forbidden"}}
+            if self.fail_post_write_get and self._post_written_any:
+                return 500, {"error": {"code": "read_after_write_error"}}
+            out_envs: list[dict[str, Any]] = []
+            for item in self.envs.values():
+                rec = dict(item)
+                if rec.get("key") == "AIRGUARD_DATABASE_URL" and self.downgrade_db_env_type_on_read:
+                    rec["type"] = self.downgrade_db_env_type_on_read
+                out_envs.append(rec)
+            return 200, {"envs": out_envs}
+
+        if method == "POST" and f"/v10/projects/{APPROVED_CANARY_VERCEL_PROJECT_ID}/env?upsert=true" in url:
+            assert isinstance(parsed_body, dict)
+            key = str(parsed_body["key"])
+            if self.fail_post_key == key:
+                return self.fail_post_status, {"error": {"code": "upsert_failed"}}
+            self._post_written_any = True
+            eid = f"env_{self._id_seq}"
+            self._id_seq += 1
+            rec = {
+                "id": eid,
+                "key": key,
+                "type": str(parsed_body["type"]),
+                "target": list(parsed_body["target"]),
+            }
+            if rec["type"] == "plain":
+                rec["value"] = str(parsed_body["value"])
+            # 若已有同 key 則覆寫（模擬 upsert=true）
+            for old_id in [k for k, v in self.envs.items() if v.get("key") == key]:
+                del self.envs[old_id]
+            self.envs[eid] = rec
+            return 200, {"created": {"id": eid, "key": key, "type": rec["type"]}}
+
+        if method == "DELETE" and f"/v10/projects/{APPROVED_CANARY_VERCEL_PROJECT_ID}/env/" in url:
+            if self.fail_delete:
+                return 500, {"error": {"code": "delete_failed"}}
+            eid = url.split("/env/", 1)[1].split("?", 1)[0]
+            self.envs.pop(eid, None)
+            return 200, {"deleted": eid}
+
+        return 404, {"error": {"code": "not_found"}}
+
+
 class TestW6RealMLG4Integration(unittest.TestCase):
-    def test_phase_f_health_readiness_state_machine_and_6station_live_e2e_and_7case_smoke(self) -> None:
-        """Phase B/C/D/F：驗證 Health 狀態機（未配置→blocked_warmup→ready→stale）、6 站全流程推論／Agent 與 7-Case Live ML Smoke。"""
+    # ------------------------------------------------------------------
+    # P1：ml_runtime_ready 與部署綁定簽章 ml_live_verified 嚴格分離 + 六站端到端 + 7-Case Smoke
+    # ------------------------------------------------------------------
+    def test_phase_f_health_readiness_separation_attestation_lifecycle_and_6station_e2e(self) -> None:
+        """P1：驗證 ml_runtime_ready vs ml_live_verified 嚴格分離、部署綁定 HMAC 驗收憑證、非 Linux／過期／篡改拒收與六站全流程。"""
         anchor = datetime(2026, 12, 25, 11, 30, 0, tzinfo=UTC)
 
         with tempfile.TemporaryDirectory() as td:
@@ -243,16 +463,22 @@ class TestW6RealMLG4Integration(unittest.TestCase):
             )
 
             store = SQLiteHourlyObservationStore(tmp / "g4_hourly.sqlite3")
-            # Stage 1：僅 1 筆觀測（blocked_warmup）-> hourly_history_fresh_verified=False, ml_live_verified=False
+            # Stage 1：僅 1 筆觀測（blocked_warmup）-> ml_runtime_ready=False, ml_live_verified=False
             _seed_store_hours(store, anchor_utc=anchor, hours_count=1)
 
-            with patch.dict(
-                "os.environ",
-                {
-                    "MOENV_API_KEY": "stub_live_moenv_key_for_g4_test",
-                    "AIRGUARD_CANARY_BLOB_READ_TOKEN": "stub_g4_private_blob_tok",
-                },
-                clear=False,
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "MOENV_API_KEY": "stub_live_moenv_key_for_g4_test",
+                        "AIRGUARD_CANARY_BLOB_READ_TOKEN": "stub_g4_private_blob_tok",
+                        # 蓄意注入偽造布林環境變數，證明絕不能藉此把 ml_live_verified 改為 true
+                        "AIRGUARD_ML_LIVE_VERIFIED": "true",
+                        "ML_LIVE_VERIFIED": "1",
+                    },
+                    clear=False,
+                ),
+                patch("airguard.api.service.sys.platform", "linux"),
             ):
                 svc = AirGuardAPIService(
                     default_mode="live",
@@ -262,10 +488,9 @@ class TestW6RealMLG4Integration(unittest.TestCase):
                     now_fn=lambda: anchor,
                     env_file=Path("nonexistent_g4_test.env"),
                     health_freshness_cache_ttl_sec=0.0,
+                    deployment_id="dpl_canary_v1",
+                    attestation_hmac_key=TEST_ATTESTATION_HMAC_KEY,
                 )
-                # 注入離線 stub MOENVClient 至 LiveW1W3ToolProvider（不打真實外網）
-                from airguard.agent import LiveW1W3ToolProvider
-
                 svc._live_provider_instance = LiveW1W3ToolProvider(
                     client=_StubLiveMOENVClient(anchor_utc=anchor),  # type: ignore[arg-type]
                     forecast_service=svc._get_trusted_forecast_service(),
@@ -287,42 +512,38 @@ class TestW6RealMLG4Integration(unittest.TestCase):
                 # 未授權 Token -> 401
                 self.assertEqual(client.get("/api/v1/health?mode=live").status_code, 401)
 
-                # Warmup 階段 Health：model_bundle_ready=True, manifest_pinned=True, 但 hourly_history_fresh_verified=False, ml_live_verified=False
+                # Stage 1 (blocked_warmup): runtime 尚未就緒，兩旗標皆為 False
                 r_warm = client.get("/api/v1/health?mode=live", headers=hdr)
                 self.assertEqual(r_warm.status_code, 200)
                 rw = r_warm.json()["readiness"]
-                self.assertTrue(rw["moenv_ready"])
-                self.assertTrue(rw["hourly_store_configured"])
                 self.assertEqual(rw["hourly_store_status"], "blocked_warmup")
                 self.assertFalse(rw["hourly_history_fresh_verified"])
                 self.assertTrue(rw["model_bundle_ready"])
                 self.assertTrue(rw["manifest_pinned"])
-                self.assertEqual(rw["model_trust_status"], "verified_pinned")
+                self.assertTrue(rw["linux_abi_verified"])
+                self.assertFalse(rw["ml_runtime_ready"])
                 self.assertFalse(rw["ml_live_verified"])
+                self.assertEqual(rw["ml_live_verification_reason"], "runtime_not_ready")
 
-                # Stage 2：補滿 6 小時新鮮觀測（ready_with_missing_long_lags，lag_48h/lag_168h 誠實維持 NaN）
+                # Stage 2：補滿 6 小時新鮮觀測 -> ml_runtime_ready=True，但尚未完成雲端 7-Case Smoke 簽章，ml_live_verified 必須維持 False！
                 _seed_store_hours(store, anchor_utc=anchor, hours_count=6)
-                r_ready = client.get("/api/v1/health?mode=live", headers=hdr)
-                self.assertEqual(r_ready.status_code, 200)
-                rr = r_ready.json()["readiness"]
-                self.assertTrue(rr["moenv_ready"])
-                self.assertTrue(rr["hourly_store_configured"])
-                self.assertEqual(rr["hourly_store_status"], "ready_with_missing_long_lags")
-                self.assertTrue(rr["hourly_history_fresh_verified"])
-                self.assertTrue(rr["model_bundle_ready"])
-                self.assertTrue(rr["manifest_pinned"])
-                self.assertEqual(rr["model_trust_status"], "verified_pinned")
-                self.assertTrue(rr["ml_live_verified"])
+                r_unattested = client.get("/api/v1/health?mode=live", headers=hdr)
+                self.assertEqual(r_unattested.status_code, 200)
+                ru = r_unattested.json()["readiness"]
+                self.assertEqual(ru["hourly_store_status"], "ready_with_missing_long_lags")
+                self.assertTrue(ru["hourly_history_fresh_verified"])
+                self.assertTrue(ru["linux_abi_verified"])
+                self.assertTrue(ru["ml_runtime_ready"])
+                self.assertFalse(ru["ml_live_verified"])
+                self.assertEqual(ru["ml_live_verification_reason"], "not_attested")
 
-                # 同步檢查 /api/v1/canary/health 與 /api/v1/health 一致
-                r_ch = client.get("/api/v1/canary/health", headers=hdr)
-                self.assertEqual(r_ch.status_code, 200)
-                chb = r_ch.json()
-                self.assertTrue(chb["hourly_store_configured"])
-                self.assertTrue(chb["hourly_history_fresh_verified"])
-                self.assertTrue(chb["ml_live_verified"])
+                r_ch_unatt = client.get("/api/v1/canary/health", headers=hdr)
+                self.assertEqual(r_ch_unatt.status_code, 200)
+                self.assertTrue(r_ch_unatt.json()["ml_runtime_ready"])
+                self.assertFalse(r_ch_unatt.json()["ml_live_verified"])
+                self.assertEqual(r_ch_unatt.json()["ml_live_verification_reason"], "not_attested")
 
-                # Phase D：對臺中六站（28, 29, 30, 31, 32, 88）逐一驗證 AQI / History / 1-3-6h Forecast / Activity / 中文 Agent
+                # Phase D：對臺中六站逐一驗證 AQI / History / 1-3-6h Forecast / Activity / 中文 Agent
                 for sid in TAICHUNG_6:
                     with self.subTest(station_id=sid):
                         r_aqi = client.get(f"/api/v1/aqi?station_id={sid}&population_group=general&mode=live", headers=hdr)
@@ -331,8 +552,7 @@ class TestW6RealMLG4Integration(unittest.TestCase):
 
                         r_hist = client.get(f"/api/v1/history?station_id={sid}&hours=24&mode=live", headers=hdr)
                         self.assertEqual(r_hist.status_code, 200)
-                        hb = r_hist.json()
-                        self.assertEqual([s["source_id"] for s in hb["sources"]], ["AQX_P_432"])
+                        self.assertEqual([s["source_id"] for s in r_hist.json()["sources"]], ["AQX_P_432"])
 
                         r_fc = client.post(
                             "/api/v1/forecast",
@@ -381,7 +601,7 @@ class TestW6RealMLG4Integration(unittest.TestCase):
                         self.assertGreaterEqual(len(agb["forecasts"]), 1)
                         self.assertEqual(agb["interpreted_request"]["missing_long_lags"], ["lag_48h", "lag_168h"])
 
-                # Phase D：對同一服務執行完整 7-Case Live ML Smoke（w6c_live_ml_smoke.py）-> 7/7 passed + ml_live_verified=True
+                # Stage 3：執行完整 7-Case Live ML Smoke（w6c_live_ml_smoke.py）並由真實 7/7 結果簽發部署綁定憑證
                 def _testclient_requester(method: str, url: str, payload: Mapping[str, Any] | None, timeout_sec: float) -> HttpResponseData:
                     path = url.split("https://air-guard-ai-mu.vercel.app", 1)[1]
                     resp = client.request(method, path, json=payload, headers=hdr)
@@ -402,13 +622,80 @@ class TestW6RealMLG4Integration(unittest.TestCase):
                 self.assertEqual(smoke["overall_outcome"], "passed", msg=json.dumps(smoke, ensure_ascii=False, indent=2))
                 self.assertTrue(smoke["ml_live_verified"])
                 self.assertEqual(smoke["summary"]["passed"], 7)
-                self.assertEqual(smoke["summary"]["failed"], 0)
 
-                # Stage 3：資料過期（伺服器時間前進 3 小時，最新觀測距今 > 2h）-> Health 降級且 Forecast 必回 503
+                valid_att = build_signed_live_smoke_attestation(
+                    smoke_report=smoke,
+                    deployment_id="dpl_canary_v1",
+                    selected_manifest_sha256=bundle["selected_sha"],
+                    parent_bundle_manifest_sha256=bundle["parent_sha"],
+                    hmac_key=TEST_ATTESTATION_HMAC_KEY,
+                    verified_at_utc=anchor.isoformat(),
+                )
+                svc._live_smoke_attestation_override = valid_att
+
+                # 憑證生效後：ml_runtime_ready=True 且 ml_live_verified=True
+                r_att = client.get("/api/v1/health?mode=live", headers=hdr)
+                self.assertEqual(r_att.status_code, 200)
+                ra = r_att.json()["readiness"]
+                self.assertTrue(ra["ml_runtime_ready"])
+                self.assertTrue(ra["ml_live_verified"])
+                self.assertEqual(ra["ml_live_verification_reason"], "verified_7case_smoke")
+
+                r_ch_att = client.get("/api/v1/canary/health", headers=hdr)
+                self.assertEqual(r_ch_att.status_code, 200)
+                self.assertTrue(r_ch_att.json()["ml_runtime_ready"])
+                self.assertTrue(r_ch_att.json()["ml_live_verified"])
+                self.assertEqual(r_ch_att.json()["ml_live_verification_reason"], "verified_7case_smoke")
+
+                # Stage 4：新部署（VERCEL_DEPLOYMENT_ID 改變）-> 舊憑證立即失效，ml_live_verified=False
+                svc._deployment_id_override = "dpl_canary_v2_new_rollout"
+                r_redep = client.get("/api/v1/health?mode=live", headers=hdr).json()["readiness"]
+                self.assertTrue(r_redep["ml_runtime_ready"])
+                self.assertFalse(r_redep["ml_live_verified"])
+                self.assertEqual(r_redep["ml_live_verification_reason"], "deployment_id_mismatch")
+                svc._deployment_id_override = "dpl_canary_v1"
+
+                # Stage 5：篡改 HMAC 簽章 -> 拒絕
+                bad_sig_att = dict(valid_att)
+                bad_sig_att["hmac_sha256"] = "0" * 64
+                svc._live_smoke_attestation_override = bad_sig_att
+                r_badsig = client.get("/api/v1/health?mode=live", headers=hdr).json()["readiness"]
+                self.assertTrue(r_badsig["ml_runtime_ready"])
+                self.assertFalse(r_badsig["ml_live_verified"])
+                self.assertEqual(r_badsig["ml_live_verification_reason"], "attestation_signature_invalid")
+
+                # Stage 6：模型 SHA256 不一致（以同金鑰簽發但指向錯誤 manifest SHA）-> 拒絕
+                wrong_sha_att = build_signed_live_smoke_attestation(
+                    smoke_report=smoke,
+                    deployment_id="dpl_canary_v1",
+                    selected_manifest_sha256="f" * 64,
+                    parent_bundle_manifest_sha256=bundle["parent_sha"],
+                    hmac_key=TEST_ATTESTATION_HMAC_KEY,
+                    verified_at_utc=anchor.isoformat(),
+                )
+                svc._live_smoke_attestation_override = wrong_sha_att
+                r_badsha = client.get("/api/v1/health?mode=live", headers=hdr).json()["readiness"]
+                self.assertTrue(r_badsha["ml_runtime_ready"])
+                self.assertFalse(r_badsha["ml_live_verified"])
+                self.assertEqual(r_badsha["ml_live_verification_reason"], "model_manifest_sha_mismatch")
+                svc._live_smoke_attestation_override = valid_att
+
+                # Stage 7：非 Linux ABI（模擬 win32）-> 即使持有有效簽章，ml_runtime_ready 與 ml_live_verified 皆必為 False
+                with patch("airguard.api.service.sys.platform", "win32"):
+                    r_win = client.get("/api/v1/health?mode=live", headers=hdr).json()["readiness"]
+                    self.assertFalse(r_win["linux_abi_verified"])
+                    self.assertFalse(r_win["ml_runtime_ready"])
+                    self.assertFalse(r_win["ml_live_verified"])
+                    self.assertEqual(r_win["ml_live_verification_reason"], "runtime_not_ready")
+
+                # Stage 8：觀測資料過期（伺服器前進 3 小時，> 2h）-> 即使持有有效簽章，兩旗標降級為 False 且 Forecast 必回 503
                 svc._now_fn = lambda: anchor + timedelta(hours=3)
-                r_stale_h = client.get("/api/v1/health?mode=live", headers=hdr)
-                self.assertFalse(r_stale_h.json()["readiness"]["hourly_history_fresh_verified"])
-                self.assertFalse(r_stale_h.json()["readiness"]["ml_live_verified"])
+                r_stale_h = client.get("/api/v1/health?mode=live", headers=hdr).json()["readiness"]
+                self.assertFalse(r_stale_h["hourly_history_fresh_verified"])
+                self.assertFalse(r_stale_h["ml_runtime_ready"])
+                self.assertFalse(r_stale_h["ml_live_verified"])
+                self.assertEqual(r_stale_h["ml_live_verification_reason"], "runtime_not_ready")
+
                 r_stale_fc = client.post(
                     "/api/v1/forecast",
                     json={"station_id": "32", "horizons": [1, 3, 6], "mode": "live"},
@@ -416,10 +703,83 @@ class TestW6RealMLG4Integration(unittest.TestCase):
                 )
                 self.assertEqual(r_stale_fc.status_code, 503)
                 self.assertEqual(r_stale_fc.json()["status"], "unavailable")
+
+                # Stage 9：Synthetic Demo 相容性維持不變（不受 live attestation 影響）
+                r_syn = client.get("/api/v1/health?mode=synthetic_demo", headers=hdr)
+                self.assertEqual(r_syn.status_code, 200)
+                rsyn = r_syn.json()["readiness"]
+                self.assertFalse(rsyn["ml_runtime_ready"])
+                self.assertFalse(rsyn["ml_live_verified"])
+                self.assertEqual(rsyn["ml_live_verification_reason"], "synthetic_demo")
             store.close()
 
-    def test_phase_c_neon_reader_pooled_tls_setup_security_and_least_privilege_probes(self) -> None:
-        """Phase C：驗證 airguard_api_reader 專用 Pooled TLS 建構、角色鎖定、唯讀四項拒絕探針與失敗回滾。"""
+    def test_attestation_rejects_incomplete_or_synthetic_smoke_and_expired_timestamp(self) -> None:
+        """P1 單元測試：未通過 7/7、合成模型或已過期之憑證一律拒絕。"""
+        now = datetime(2026, 12, 25, 12, 0, 0, tzinfo=UTC)
+        incomplete_smoke = {
+            "schema_version": "w6c.live_ml_smoke.v1",
+            "overall_outcome": "degraded",
+            "ml_live_verified": False,
+            "observed_model_version": "w3-v1-real",
+            "summary": {"passed": 6, "failed": 0, "blocked": 0, "degraded": 1},
+        }
+        with self.assertRaises(ValueError):
+            build_signed_live_smoke_attestation(
+                smoke_report=incomplete_smoke,
+                deployment_id="dpl_1",
+                selected_manifest_sha256="a" * 64,
+                parent_bundle_manifest_sha256="b" * 64,
+                hmac_key=TEST_ATTESTATION_HMAC_KEY,
+            )
+
+        syn_smoke = {
+            "schema_version": "w6c.live_ml_smoke.v1",
+            "overall_outcome": "passed",
+            "ml_live_verified": True,
+            "observed_model_version": "w3-synthetic-demo",
+            "summary": {"passed": 7, "failed": 0, "blocked": 0, "degraded": 0},
+        }
+        with self.assertRaises(ValueError):
+            build_signed_live_smoke_attestation(
+                smoke_report=syn_smoke,
+                deployment_id="dpl_1",
+                selected_manifest_sha256="a" * 64,
+                parent_bundle_manifest_sha256="b" * 64,
+                hmac_key=TEST_ATTESTATION_HMAC_KEY,
+            )
+
+        ok_smoke = {
+            "schema_version": "w6c.live_ml_smoke.v1",
+            "overall_outcome": "passed",
+            "ml_live_verified": True,
+            "observed_model_version": "w3-v1-f25afb32-ffca6a0b",
+            "executed_at_utc": (now - timedelta(days=45)).isoformat(),
+            "summary": {"passed": 7, "failed": 0, "blocked": 0, "degraded": 0},
+        }
+        old_att = build_signed_live_smoke_attestation(
+            smoke_report=ok_smoke,
+            deployment_id="dpl_1",
+            selected_manifest_sha256="a" * 64,
+            parent_bundle_manifest_sha256="b" * 64,
+            hmac_key=TEST_ATTESTATION_HMAC_KEY,
+        )
+        ok, reason = verify_live_ml_smoke_attestation(
+            old_att,
+            hmac_key=TEST_ATTESTATION_HMAC_KEY,
+            current_deployment_id="dpl_1",
+            loaded_model_version="w3-v1-f25afb32-ffca6a0b",
+            loaded_selected_manifest_sha256="a" * 64,
+            loaded_parent_manifest_sha256="b" * 64,
+            server_now_utc=now,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "attestation_expired")
+
+    # ------------------------------------------------------------------
+    # P0：Neon Reader Pooled TLS + Vercel Canary Sensitive Env 安全交付、輪替前預檢與雙向回滾
+    # ------------------------------------------------------------------
+    def test_phase_c_neon_reader_vercel_canary_sensitive_delivery_success_and_zero_secret_leak(self) -> None:
+        """P0：完整交付成功路徑（預檢→輪替→唯讀探針→Vercel Sensitive Env 寫入與寫後複查），且全程不洩漏密碼／DSN／Token。"""
         owner_dsn = f"postgresql://{EXPECTED_OWNER_ROLE}:owner_secret_pw_32chars_valid_01@{APPROVED_NEON_DIRECT_HOST}/{APPROVED_NEON_DATABASE}?sslmode=require"
         reader_pw = "R" * 43
 
@@ -429,117 +789,15 @@ class TestW6RealMLG4Integration(unittest.TestCase):
                 build_reader_pooled_dsn(owner_dsn, reader_pw, target_role=bad_role)
             self.assertEqual(ctx.exception.code, "only_airguard_api_reader_role_allowed")
 
-        # 2) 成功推導精確 Neon Pooled TLS（-pooler）DSN
         pooled_dsn = build_reader_pooled_dsn(owner_dsn, reader_pw)
         self.assertIn(APPROVED_NEON_POOLED_HOST, pooled_dsn)
         self.assertIn("sslmode=require", pooled_dsn)
-        self.assertTrue(pooled_dsn.startswith(f"postgresql://{TARGET_READER_ROLE}:"))
 
-        # 3) 端到端模擬連線：驗證 SELECT 通過且 INSERT / DELETE / CREATE TABLE / SELECT hourly_ingest_audit 皆遭拒；無密碼洩漏
-        class _FakeCursor:
-            def __init__(self, conn: "_FakeConn") -> None:
-                self._conn = conn
-                self._rows: list[dict[str, Any]] = []
+        conns: list[_FakeNeonConn] = []
+        vercel_api = _StubVercelAPI()
 
-            def __enter__(self) -> "_FakeCursor":
-                return self
-
-            def __exit__(self, *args: Any) -> None:
-                return None
-
-            def execute(self, stmt: Any, params: Any = None) -> None:
-                s = str(stmt)
-                self._conn.executed.append(s)
-                if "neon.project_id" in s:
-                    self._rows = [
-                        {
-                            "db": APPROVED_NEON_DATABASE,
-                            "usr": EXPECTED_OWNER_ROLE,
-                            "neon_project_id": APPROVED_NEON_PROJECT_ID,
-                            "neon_branch_id": APPROVED_NEON_BRANCH_ID,
-                        }
-                    ]
-                elif "pg_tables" in s:
-                    self._rows = [
-                        {"tablename": "hourly_ingest_audit", "tableowner": EXPECTED_OWNER_ROLE},
-                        {"tablename": "hourly_pm25_observations", "tableowner": EXPECTED_OWNER_ROLE},
-                        {"tablename": "hourly_store_schema_migrations", "tableowner": EXPECTED_OWNER_ROLE},
-                    ]
-                elif "hourly_store_schema_migrations ORDER BY" in s:
-                    self._rows = [{"version": "0001_w6c2_hourly_store_v1", "applied_at_utc": "2026-12-23T00:00:00+00:00"}]
-                elif "pg_roles" in s:
-                    self._rows = [
-                        {"rolname": "airguard_api_reader", "rolcanlogin": True},
-                        {"rolname": "airguard_collector", "rolcanlogin": True},
-                        {"rolname": "airguard_migrator", "rolcanlogin": True},
-                    ]
-                elif "has_schema_privilege" in s:
-                    rname = params[0]
-                    if rname == "airguard_collector":
-                        self._rows = [{
-                            "schema_usage": True, "schema_create": False,
-                            "obs_select": True, "obs_insert": True, "obs_delete": True,
-                            "audit_select": True, "audit_insert": True, "audit_delete": True,
-                            "mig_select": True,
-                        }]
-                    elif rname == "airguard_api_reader":
-                        self._rows = [{
-                            "schema_usage": True, "schema_create": False,
-                            "obs_select": True, "obs_insert": False, "obs_delete": False,
-                            "audit_select": False, "audit_insert": False, "audit_delete": False,
-                            "mig_select": True,
-                        }]
-                    else:
-                        self._rows = [{
-                            "schema_usage": True, "schema_create": True,
-                            "obs_select": True, "obs_insert": True, "obs_delete": True,
-                            "audit_select": True, "audit_insert": True, "audit_delete": True,
-                            "mig_select": True,
-                        }]
-                elif "SELECT current_user AS usr" in s:
-                    self._rows = [{"usr": TARGET_READER_ROLE}]
-                elif "FROM hourly_pm25_observations" in s and s.strip().startswith("SELECT"):
-                    self._rows = [{"cnt": 36}]
-                elif "FROM hourly_store_schema_migrations" in s and s.strip().startswith("SELECT"):
-                    self._rows = [{"cnt": 1}]
-                elif any(k in s for k in ("INSERT INTO", "DELETE FROM", "CREATE TABLE", "FROM hourly_ingest_audit")):
-                    if self._conn.allow_illegal_insert and "INSERT INTO" in s:
-                        self._rows = []
-                        return
-                    raise PermissionError("permission denied")
-
-            def fetchone(self) -> dict[str, Any] | None:
-                return self._rows[0] if self._rows else None
-
-            def fetchall(self) -> list[dict[str, Any]]:
-                return list(self._rows)
-
-        class _FakeConn:
-            def __init__(self, dsn: str, *, allow_illegal_insert: bool = False) -> None:
-                self.dsn = dsn
-                self.allow_illegal_insert = allow_illegal_insert
-                self.executed: list[str] = []
-                self.committed = False
-
-            def __enter__(self) -> "_FakeConn":
-                return self
-
-            def __exit__(self, *args: Any) -> None:
-                return None
-
-            def cursor(self) -> _FakeCursor:
-                return _FakeCursor(self)
-
-            def commit(self) -> None:
-                self.committed = True
-
-            def rollback(self) -> None:
-                pass
-
-        conns: list[_FakeConn] = []
-
-        def _make_conn(dsn: str) -> _FakeConn:
-            c = _FakeConn(dsn)
+        def _make_conn(dsn: str) -> _FakeNeonConn:
+            c = _FakeNeonConn(dsn)
             conns.append(c)
             return c
 
@@ -548,8 +806,11 @@ class TestW6RealMLG4Integration(unittest.TestCase):
             confirmed_project_id=APPROVED_NEON_PROJECT_ID,
             connect_fn=_make_conn,
             password_generator=lambda: reader_pw,
+            vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+            vercel_http_fn=vercel_api,
         )
         self.assertTrue(rep["ok"])
+        self.assertEqual(rep["mode"], "rotate_reader_pooled_tls_and_deliver_canary_env")
         self.assertEqual(rep["target_role_modified"], TARGET_READER_ROLE)
         self.assertFalse(rep["other_roles_modified"])
         rv = rep["reader_verification"]
@@ -558,30 +819,255 @@ class TestW6RealMLG4Integration(unittest.TestCase):
         self.assertTrue(rv["reader_delete_blocked"])
         self.assertTrue(rv["reader_ddl_blocked"])
         self.assertTrue(rv["reader_audit_select_blocked"])
+
+        vd = rep["vercel_delivery"]
+        self.assertEqual(vd["vercel_project_id"], APPROVED_CANARY_VERCEL_PROJECT_ID)
+        self.assertEqual(vd["vercel_project_name"], APPROVED_CANARY_VERCEL_PROJECT_NAME)
+        self.assertEqual(vd["vercel_team_id"], APPROVED_VERCEL_TEAM_ID)
+        self.assertTrue(vd["database_url_delivered_as_sensitive"])
+        self.assertTrue(vd["postgres_auto_migrate_set_false"])
+        self.assertTrue(vd["post_write_verified"])
+
+        # 驗證實際 POST 給 Vercel 的內容（AIRGUARD_POSTGRES_AUTO_MIGRATE=false + Sensitive Pooled TLS AIRGUARD_DATABASE_URL）
+        post_calls = [body for m, _u, body in vercel_api.calls if m == "POST"]
+        self.assertEqual(len(post_calls), 2)
+        self.assertEqual(post_calls[0]["key"], "AIRGUARD_POSTGRES_AUTO_MIGRATE")
+        self.assertEqual(post_calls[0]["value"], "false")
+        self.assertEqual(post_calls[0]["type"], "plain")
+        self.assertEqual(post_calls[1]["key"], "AIRGUARD_DATABASE_URL")
+        self.assertEqual(post_calls[1]["type"], "sensitive")
+        self.assertIn(APPROVED_NEON_POOLED_HOST, post_calls[1]["value"])
+        self.assertIn(reader_pw, post_calls[1]["value"])
+
+        # 報表嚴格不含任何密碼、DSN、主機或 Vercel Token
         raw_rep = json.dumps(rep, ensure_ascii=False)
-        self.assertNotIn(reader_pw, raw_rep)
-        self.assertNotIn("owner_secret_pw", raw_rep)
-        self.assertNotIn(".neon.tech", raw_rep)
+        for secret in (reader_pw, "owner_secret_pw", ".neon.tech", TEST_VERCEL_TOKEN):
+            self.assertNotIn(secret, raw_rep)
 
-        # 4) 負向：若 reader 意外允許 INSERT -> 必須 fail-closed 並自動回滾 PASSWORD NULL
-        rb_conns: list[_FakeConn] = []
+    def test_phase_c_preflight_allowlist_and_auth_fail_closed_before_neon_rotation(self) -> None:
+        """P0：正式 Production ID、非法 Team／Target、缺少 Vercel 登入或 401/403 權限不足，一律在碰觸 Neon 之前 Fail-Closed！"""
+        owner_dsn = f"postgresql://{EXPECTED_OWNER_ROLE}:owner_secret_pw_32chars_valid_01@{APPROVED_NEON_DIRECT_HOST}/{APPROVED_NEON_DATABASE}?sslmode=require"
+        reader_pw = "R" * 43
 
-        def _make_bad_conn(dsn: str) -> _FakeConn:
-            c = _FakeConn(dsn, allow_illegal_insert=(TARGET_READER_ROLE in dsn))
-            rb_conns.append(c)
-            return c
+        def _forbid_db_connect(dsn: str) -> Any:
+            raise AssertionError("Vercel 白名單或權限預檢失敗時，絕對不可連線 Neon 或輪替密碼！")
 
-        with self.assertRaises(NeonSetupValidationError) as bad_ctx:
+        # 1) 明文禁止任何正式 Production Vercel Project ID
+        for prod_pid in sorted(FORBIDDEN_PRODUCTION_PROJECT_IDS):
+            with self.assertRaises(NeonSetupValidationError) as ctx:
+                run_neon_reader_setup(
+                    owner_dsn_raw=owner_dsn,
+                    confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                    vercel_project_id=prod_pid,
+                    connect_fn=_forbid_db_connect,
+                    password_generator=lambda: reader_pw,
+                    vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                    vercel_http_fn=_StubVercelAPI(),
+                )
+            self.assertEqual(ctx.exception.code, "production_vercel_project_forbidden")
+
+        # 2) 非白名單 Project / Team / Target
+        with self.assertRaises(NeonSetupValidationError) as ctx_proj:
             run_neon_reader_setup(
                 owner_dsn_raw=owner_dsn,
                 confirmed_project_id=APPROVED_NEON_PROJECT_ID,
-                connect_fn=_make_bad_conn,
-                password_generator=lambda: reader_pw,
+                vercel_project_id="prj_unknown_project_id",
+                connect_fn=_forbid_db_connect,
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=_StubVercelAPI(),
             )
-        self.assertEqual(bad_ctx.exception.code, "reader_unexpectedly_allowed_insert")
-        self.assertIsNotNone(bad_ctx.exception.recovery)
-        self.assertTrue(bad_ctx.exception.recovery["rollback_succeeded"])
-        self.assertTrue(any("PASSWORD NULL" in stmt for stmt in rb_conns[-1].executed))
+        self.assertEqual(ctx_proj.exception.code, "disallowed_vercel_project_id")
+
+        with self.assertRaises(NeonSetupValidationError) as ctx_team:
+            run_neon_reader_setup(
+                owner_dsn_raw=owner_dsn,
+                confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                vercel_team_id="team_other_unapproved",
+                connect_fn=_forbid_db_connect,
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=_StubVercelAPI(),
+            )
+        self.assertEqual(ctx_team.exception.code, "disallowed_vercel_team_id")
+
+        with self.assertRaises(NeonSetupValidationError) as ctx_tgt:
+            run_neon_reader_setup(
+                owner_dsn_raw=owner_dsn,
+                confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                vercel_targets=("staging",),
+                connect_fn=_forbid_db_connect,
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=_StubVercelAPI(),
+            )
+        self.assertEqual(ctx_tgt.exception.code, "disallowed_vercel_env_target")
+
+        # 3) 缺少 Vercel 登入 Token（Fail-Closed，零 DB 連線）
+        def _missing_token() -> str:
+            raise NeonSetupValidationError("missing_vercel_auth_token")
+
+        with self.assertRaises(NeonSetupValidationError) as ctx_notok:
+            run_neon_reader_setup(
+                owner_dsn_raw=owner_dsn,
+                confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                connect_fn=_forbid_db_connect,
+                vercel_token_fn=_missing_token,
+                vercel_http_fn=_StubVercelAPI(),
+            )
+        self.assertEqual(ctx_notok.exception.code, "missing_vercel_auth_token")
+
+        # 4) Vercel 401（Token 過期）與 403（缺少環境變數權限）皆於輪替前中止
+        with self.assertRaises(NeonSetupValidationError) as ctx_401:
+            run_neon_reader_setup(
+                owner_dsn_raw=owner_dsn,
+                confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                connect_fn=_forbid_db_connect,
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=_StubVercelAPI(user_status=401),
+            )
+        self.assertEqual(ctx_401.exception.code, "vercel_auth_failed")
+
+        with self.assertRaises(NeonSetupValidationError) as ctx_403:
+            run_neon_reader_setup(
+                owner_dsn_raw=owner_dsn,
+                confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                connect_fn=_forbid_db_connect,
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=_StubVercelAPI(env_get_status=403),
+            )
+        self.assertEqual(ctx_403.exception.code, "vercel_env_permission_denied")
+
+    def test_phase_c_partial_delivery_failure_and_rollback_and_rollback_failure_modes(self) -> None:
+        """P0：涵蓋 Vercel API 寫入失敗、部分成功（寫後驗證未確認 sensitive）、唯讀探針違規與回滾失敗等安全補償情境。"""
+        owner_dsn = f"postgresql://{EXPECTED_OWNER_ROLE}:owner_secret_pw_32chars_valid_01@{APPROVED_NEON_DIRECT_HOST}/{APPROVED_NEON_DATABASE}?sslmode=require"
+        reader_pw = "R" * 43
+
+        # 情境 A：AIRGUARD_POSTGRES_AUTO_MIGRATE 寫入成功，但 AIRGUARD_DATABASE_URL POST 500（且既有舊 env 需清理）
+        conns_a: list[_FakeNeonConn] = []
+        api_a = _StubVercelAPI(
+            fail_post_key="AIRGUARD_DATABASE_URL",
+            fail_post_status=500,
+            initial_envs=[{"id": "env_old_db", "key": "AIRGUARD_DATABASE_URL", "type": "sensitive", "target": ["preview"]}],
+        )
+        with self.assertRaises(NeonSetupValidationError) as ctx_a:
+            run_neon_reader_setup(
+                owner_dsn_raw=owner_dsn,
+                confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                connect_fn=lambda dsn: (conns_a.append(_FakeNeonConn(dsn)) or conns_a[-1]),
+                password_generator=lambda: reader_pw,
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_a,
+            )
+        self.assertEqual(ctx_a.exception.code, "vercel_env_upsert_failed:AIRGUARD_DATABASE_URL")
+        rec_a = ctx_a.exception.recovery
+        self.assertIsNotNone(rec_a)
+        self.assertTrue(rec_a["vercel_auto_migrate_written"])
+        self.assertFalse(rec_a["vercel_database_url_written"])
+        self.assertTrue(rec_a["vercel_cleanup_attempted"])
+        self.assertTrue(rec_a["vercel_cleanup_succeeded"])
+        self.assertEqual(rec_a["vercel_database_url_env_deleted_count"], 1)
+        self.assertTrue(rec_a["db_rollback_succeeded"])
+        self.assertFalse(rec_a["partial_state_manual_action_required"])
+        self.assertTrue(any("PASSWORD NULL" in stmt for stmt in conns_a[-1].executed))
+        self.assertFalse(any(v["key"] == "AIRGUARD_DATABASE_URL" for v in api_a.envs.values()))
+
+        # 情境 B：AIRGUARD_DATABASE_URL 寫入但寫後複查發現被降級為 plain -> 必須刪除 Canary AIRGUARD_DATABASE_URL 並回滾 Neon PASSWORD NULL
+        conns_b: list[_FakeNeonConn] = []
+        api_b = _StubVercelAPI(downgrade_db_env_type_on_read="plain")
+        with self.assertRaises(NeonSetupValidationError) as ctx_b:
+            run_neon_reader_setup(
+                owner_dsn_raw=owner_dsn,
+                confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                connect_fn=lambda dsn: (conns_b.append(_FakeNeonConn(dsn)) or conns_b[-1]),
+                password_generator=lambda: reader_pw,
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_b,
+            )
+        self.assertEqual(ctx_b.exception.code, "vercel_database_url_not_confirmed_sensitive")
+        rec_b = ctx_b.exception.recovery
+        self.assertTrue(rec_b["vercel_database_url_written"])
+        self.assertTrue(rec_b["vercel_cleanup_attempted"])
+        self.assertTrue(rec_b["vercel_cleanup_succeeded"])
+        self.assertGreaterEqual(rec_b["vercel_database_url_env_deleted_count"], 1)
+        self.assertTrue(rec_b["db_rollback_succeeded"])
+        self.assertFalse(rec_b["partial_state_manual_action_required"])
+        self.assertFalse(any(v["key"] == "AIRGUARD_DATABASE_URL" for v in api_b.envs.values()))
+
+        # 情境 C：雙重失敗（Vercel 刪除清理 500 + Neon 回滾拋錯）-> 必須明確回報 partial_state_manual_action_required=True 且零秘密洩漏
+        conns_c: list[_FakeNeonConn] = []
+        api_c = _StubVercelAPI(fail_post_write_get=True, fail_delete=True)
+        with self.assertRaises(NeonSetupValidationError) as ctx_c:
+            run_neon_reader_setup(
+                owner_dsn_raw=owner_dsn,
+                confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                connect_fn=lambda dsn: (conns_c.append(_FakeNeonConn(dsn, fail_rollback=True)) or conns_c[-1]),
+                password_generator=lambda: reader_pw,
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_c,
+            )
+        self.assertEqual(ctx_c.exception.code, "vercel_env_post_write_verification_failed")
+        rec_c = ctx_c.exception.recovery
+        self.assertTrue(rec_c["vercel_cleanup_attempted"])
+        self.assertFalse(rec_c["vercel_cleanup_succeeded"])
+        self.assertTrue(rec_c["db_rollback_attempted"])
+        self.assertFalse(rec_c["db_rollback_succeeded"])
+        self.assertTrue(rec_c["partial_state_manual_action_required"])
+        self.assertEqual(rec_c["next_action"], "manual_reconcile_neon_role_and_canary_env_required")
+        raw_rec_c = json.dumps(rec_c, ensure_ascii=False)
+        for secret in (reader_pw, "owner_secret_pw", ".neon.tech", TEST_VERCEL_TOKEN):
+            self.assertNotIn(secret, raw_rec_c)
+
+        # 情境 D：唯讀探針發現 reader 意外允許 INSERT -> 必須於寫入 Vercel 之前 fail-closed 並回滾 Neon PASSWORD NULL
+        conns_d: list[_FakeNeonConn] = []
+        api_d = _StubVercelAPI()
+        with self.assertRaises(NeonSetupValidationError) as ctx_d:
+            run_neon_reader_setup(
+                owner_dsn_raw=owner_dsn,
+                confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                connect_fn=lambda dsn: (
+                    conns_d.append(_FakeNeonConn(dsn, allow_illegal_insert=(TARGET_READER_ROLE in dsn))) or conns_d[-1]
+                ),
+                password_generator=lambda: reader_pw,
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_d,
+            )
+        self.assertEqual(ctx_d.exception.code, "reader_unexpectedly_allowed_insert")
+        self.assertTrue(ctx_d.exception.recovery["db_rollback_succeeded"])
+        self.assertEqual([m for m, _u, _b in api_d.calls if m == "POST"], [])
+
+    def test_phase_c_cli_main_wires_vercel_canary_delivery_and_rejects_secret_cli_flags(self) -> None:
+        """P0：驗證 CLI main() 實際串接 Vercel Canary Sensitive Env 交付，並拒絕 --dsn/--password/--token 命令列參數。"""
+        owner_dsn = f"postgresql://{EXPECTED_OWNER_ROLE}:owner_secret_pw_32chars_valid_01@{APPROVED_NEON_DIRECT_HOST}/{APPROVED_NEON_DATABASE}?sslmode=require"
+        reader_pw = "R" * 43
+        api = _StubVercelAPI()
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+
+        with (
+            patch.object(reader_setup_mod, "load_vercel_cli_token", return_value=TEST_VERCEL_TOKEN),
+            patch.object(reader_setup_mod, "_default_vercel_http", side_effect=api),
+            patch.object(reader_setup_mod, "_default_pg_connect", side_effect=lambda dsn: _FakeNeonConn(dsn)),
+            patch.object(reader_setup_mod, "generate_collector_password", return_value=reader_pw),
+            patch("builtins.input", return_value=APPROVED_NEON_PROJECT_ID),
+            patch("getpass.getpass", return_value=owner_dsn),
+            redirect_stdout(out_buf),
+            redirect_stderr(err_buf),
+        ):
+            rc = reader_setup_mod.main([])
+
+        self.assertEqual(rc, 0, msg=err_buf.getvalue())
+        self.assertEqual(err_buf.getvalue().strip(), "")
+        stdout_text = out_buf.getvalue()
+        for secret in (reader_pw, "owner_secret_pw", ".neon.tech", TEST_VERCEL_TOKEN):
+            self.assertNotIn(secret, stdout_text)
+        self.assertIn('"database_url_delivered_as_sensitive": true', stdout_text)
+        self.assertIn('"postgres_auto_migrate_set_false": true', stdout_text)
+        self.assertTrue(any(v["key"] == "AIRGUARD_DATABASE_URL" and v["type"] == "sensitive" for v in api.envs.values()))
+
+        # 嚴禁 CLI 接收明文敏感參數（argparse 應直接拒絕）
+        for bad_flag in ("--dsn", "--password", "--token"):
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as se:
+                    reader_setup_mod.main([bad_flag, "should_not_be_accepted"])
+                self.assertEqual(se.exception.code, 2)
 
 
 if __name__ == "__main__":

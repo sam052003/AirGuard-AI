@@ -29,12 +29,14 @@
 
 ---
 
-## 3. `GET /api/v1/health?mode=live` 實時真值契約（Phase F）
+## 3. `GET /api/v1/health?mode=live` 實時真值契約（Phase F，分離 `ml_runtime_ready` 與 `ml_live_verified`）
 
-`AirGuardAPIService.get_health(mode="live")` 不再硬編碼 `False`，改依真實執行期證據誠實計算：
+`AirGuardAPIService.get_health(mode="live")` 嚴格分離「執行期就緒（`ml_runtime_ready`）」與「雲端 7-Case 驗收通過（`ml_live_verified`）」：
 - `hourly_history_fresh_verified`：呼叫 `assess_six_station_42_feature_readiness()`（帶 60s 短 TTL 快取，錯誤 fail-closed），僅當臺中六站 `28,29,30,31,32,88` 全數滿足 `freshness <= 2.0h`、`valid_history_24h >= 6` 且 42 維因果組裝無錯（`ready_with_missing_long_lags` 或 `ready_full_lags`）時始為 `true`；暖機期誠實回報 `hourly_store_status="blocked_warmup"`、`hourly_history_fresh_verified=false`。
 - `model_bundle_ready`／`manifest_pinned`／`model_trust_status`：經 `CanaryModelRuntime`（或本機 `resolve_trusted_forecast_service`）通過雙重 Manifest SHA256、18 檔 SHA256 與 42 維特徵驗證後，分別為 `true`、`true`、`"verified_pinned"`。
-- `ml_live_verified`：僅當 `moenv_ready=true`、`model_bundle_ready=true`、`manifest_pinned=true`、`model_trust_status="verified_pinned"`、`hourly_store_configured=true` 且 `hourly_history_fresh_verified=true` 同時成立時始為 `true`。
+- `linux_abi_verified`：僅於 Linux 執行環境且經 `CanaryModelRuntime` 實測 `nvidia_cuda_mib == 0.0` 時始為 `true`。
+- `ml_runtime_ready`：僅當 `moenv_ready=true`、`model_bundle_ready=true`、`manifest_pinned=true`、`model_trust_status="verified_pinned"`、`linux_abi_verified=true`、`hourly_store_configured=true` 且 `hourly_history_fresh_verified=true` 同時成立時始為 `true`。
+- `ml_live_verified`：**不可由普通布林環境變數或 `/health` 自行宣告**；必須同時滿足 `ml_runtime_ready=true` 且具備以伺服器專屬 `AIRGUARD_ATTESTATION_HMAC_KEY` 驗簽通過之 `w6c.live_ml_smoke_attestation.v1` 驗收憑證，精確綁定當前 `VERCEL_DEPLOYMENT_ID`、`model_version`、`selected_manifest_sha256`、`parent_bundle_manifest_sha256` 與完整 7/7 passed `w6c_live_ml_smoke` 報告雜湊；任一條件失效（未驗收、資料過期、Linux ABI 不成立、模型 SHA 不符或重新部署變更 `VERCEL_DEPLOYMENT_ID`）立即降級為 `ml_live_verified=false` 並於 `ml_live_verification_reason` 揭露原因。
 
 ---
 

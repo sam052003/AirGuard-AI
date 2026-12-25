@@ -39,7 +39,11 @@ export interface HealthResponse {
     hourly_store_configured?: boolean;
     hourly_store_backend?: string;
     hourly_store_status?: string;
+    linux_abi_verified?: boolean;
+    hourly_history_fresh_verified?: boolean;
+    ml_runtime_ready?: boolean;
     ml_live_verified?: boolean;
+    ml_live_verification_reason?: string | null;
     llm_ready: boolean;
     planner_mode: "rule_only" | "llm_tool_calling";
     rule_version: string;

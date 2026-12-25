@@ -1,6 +1,8 @@
 """W5｜AirGuard FastAPI 核心服務層（重用 W1–W4 既有資料、模型、規則與 Agent，絕不自寫第二套衝突規則）。"""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import inspect
 import json
 import math
@@ -58,6 +60,172 @@ API_CONTRACT_VERSION = "0.3"
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[3]
 MAX_LIVE_AS_OF_SKEW_SECONDS = 300.0  # live 模式僅允許 ±5 分鐘內時鐘誤差，防止以舊時間冒充即時
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+LIVE_SMOKE_ATTESTATION_SCHEMA_VERSION = "w6c.live_ml_smoke_attestation.v1"
+MIN_ATTESTATION_HMAC_KEY_LEN = 32
+DEFAULT_MAX_ATTESTATION_AGE_DAYS = 30
+
+
+def _canonical_attestation_signing_bytes(payload: Mapping[str, Any]) -> bytes:
+    """為雲端 7-Case Live ML Smoke 驗收簽章產生確定性正規化位元組（排除 hmac_sha256 本身）。"""
+    signed_fields = {
+        k: v
+        for k, v in payload.items()
+        if k != "hmac_sha256"
+    }
+    return json.dumps(signed_fields, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def build_signed_live_smoke_attestation(
+    *,
+    smoke_report: Mapping[str, Any],
+    deployment_id: str,
+    selected_manifest_sha256: str,
+    parent_bundle_manifest_sha256: str,
+    hmac_key: str,
+    verified_at_utc: str | None = None,
+) -> dict[str, Any]:
+    """依已通過之 7-Case `w6c_live_ml_smoke` 報告建立綁定 Deployment ID 與模型 SHA256 之 HMAC-SHA256 驗收憑證。"""
+    dep = (deployment_id or "").strip()
+    if not dep:
+        raise ValueError("deployment_id 不可為空")
+    sel_sha = (selected_manifest_sha256 or "").strip().lower()
+    par_sha = (parent_bundle_manifest_sha256 or "").strip().lower()
+    if not SHA256_HEX_RE.fullmatch(sel_sha) or not SHA256_HEX_RE.fullmatch(par_sha):
+        raise ValueError("selected_manifest_sha256 與 parent_bundle_manifest_sha256 必須為 64 位十六進位")
+    key = (hmac_key or "").strip()
+    if len(key) < MIN_ATTESTATION_HMAC_KEY_LEN:
+        raise ValueError(f"hmac_key 長度至少需 {MIN_ATTESTATION_HMAC_KEY_LEN} 字元")
+
+    if str(smoke_report.get("schema_version") or "") != "w6c.live_ml_smoke.v1":
+        raise ValueError("smoke_report.schema_version 必須為 w6c.live_ml_smoke.v1")
+    summary = smoke_report.get("summary") if isinstance(smoke_report.get("summary"), Mapping) else {}
+    if (
+        str(smoke_report.get("overall_outcome") or "") != "passed"
+        or smoke_report.get("ml_live_verified") is not True
+        or int(summary.get("passed") or 0) < 7
+        or int(summary.get("failed") or 0) != 0
+        or int(summary.get("blocked") or 0) != 0
+        or int(summary.get("degraded") or 0) != 0
+    ):
+        raise ValueError("僅允許對完整通過（7/7 passed、0 failed/blocked/degraded）之 w6c_live_ml_smoke 報告簽發驗收憑證")
+
+    model_ver = str(smoke_report.get("observed_model_version") or smoke_report.get("expected_model_version") or "").strip()
+    if not model_ver or "synthetic" in model_ver.lower():
+        raise ValueError("驗收憑證之 model_version 不可為空或合成模型")
+
+    report_canonical = json.dumps(smoke_report, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    report_sha = hashlib.sha256(report_canonical).hexdigest()
+    ver_ts = _parse_explicit_aware_utc(
+        verified_at_utc or smoke_report.get("executed_at_utc") or datetime.now(UTC).isoformat(),
+        name="verified_at_utc",
+    ).isoformat()
+
+    payload: dict[str, Any] = {
+        "schema_version": LIVE_SMOKE_ATTESTATION_SCHEMA_VERSION,
+        "smoke_report_schema": "w6c.live_ml_smoke.v1",
+        "smoke_report_sha256": report_sha,
+        "deployment_id": dep,
+        "model_version": model_ver,
+        "selected_manifest_sha256": sel_sha,
+        "parent_bundle_manifest_sha256": par_sha,
+        "overall_outcome": "passed",
+        "smoke_passed_count": int(summary.get("passed") or 0),
+        "smoke_failed_count": 0,
+        "smoke_blocked_count": 0,
+        "smoke_degraded_count": 0,
+        "verified_at_utc": ver_ts,
+    }
+    sig = hmac.new(key.encode("utf-8"), _canonical_attestation_signing_bytes(payload), hashlib.sha256).hexdigest()
+    payload["hmac_sha256"] = sig
+    return payload
+
+
+def verify_live_ml_smoke_attestation(
+    attestation: Mapping[str, Any] | None,
+    *,
+    hmac_key: str | None,
+    current_deployment_id: str | None,
+    loaded_model_version: str | None,
+    loaded_selected_manifest_sha256: str | None,
+    loaded_parent_manifest_sha256: str | None,
+    server_now_utc: datetime,
+    max_age_days: int = DEFAULT_MAX_ATTESTATION_AGE_DAYS,
+) -> tuple[bool, str]:
+    """嚴格驗證綁定 Deployment ID、模型 SHA256 與雲端 7-Case Smoke 之 HMAC 驗收憑證。
+
+    絕不接受普通布林環境變數或未簽章／跨部署／錯模型 SHA 的憑證。
+    """
+    if not isinstance(attestation, Mapping) or not attestation:
+        return False, "not_attested"
+
+    key = (hmac_key or "").strip()
+    if len(key) < MIN_ATTESTATION_HMAC_KEY_LEN:
+        return False, "attestation_hmac_key_missing"
+
+    cur_dep = (current_deployment_id or "").strip()
+    if not cur_dep:
+        return False, "deployment_id_missing"
+
+    if str(attestation.get("schema_version") or "") != LIVE_SMOKE_ATTESTATION_SCHEMA_VERSION:
+        return False, "attestation_schema_invalid"
+    if str(attestation.get("smoke_report_schema") or "") != "w6c.live_ml_smoke.v1":
+        return False, "attestation_smoke_schema_invalid"
+
+    raw_sig = str(attestation.get("hmac_sha256") or "").strip().lower()
+    if not SHA256_HEX_RE.fullmatch(raw_sig):
+        return False, "attestation_signature_invalid"
+    expected_sig = hmac.new(
+        key.encode("utf-8"),
+        _canonical_attestation_signing_bytes(attestation),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(raw_sig, expected_sig):
+        return False, "attestation_signature_invalid"
+
+    if (
+        str(attestation.get("overall_outcome") or "") != "passed"
+        or int(attestation.get("smoke_passed_count") or 0) < 7
+        or int(attestation.get("smoke_failed_count") or 0) != 0
+        or int(attestation.get("smoke_blocked_count") or 0) != 0
+        or int(attestation.get("smoke_degraded_count") or 0) != 0
+        or not SHA256_HEX_RE.fullmatch(str(attestation.get("smoke_report_sha256") or "").strip().lower())
+    ):
+        return False, "attestation_smoke_incomplete"
+
+    if str(attestation.get("deployment_id") or "").strip() != cur_dep:
+        return False, "deployment_id_mismatch"
+
+    att_mv = str(attestation.get("model_version") or "").strip()
+    cur_mv = str(loaded_model_version or "").strip()
+    if not att_mv or not cur_mv or "synthetic" in att_mv.lower() or att_mv != cur_mv:
+        return False, "model_version_mismatch"
+
+    att_sel = str(attestation.get("selected_manifest_sha256") or "").strip().lower()
+    cur_sel = str(loaded_selected_manifest_sha256 or "").strip().lower()
+    att_par = str(attestation.get("parent_bundle_manifest_sha256") or "").strip().lower()
+    cur_par = str(loaded_parent_manifest_sha256 or "").strip().lower()
+    if (
+        not SHA256_HEX_RE.fullmatch(att_sel)
+        or not SHA256_HEX_RE.fullmatch(cur_sel)
+        or att_sel != cur_sel
+        or not SHA256_HEX_RE.fullmatch(att_par)
+        or not SHA256_HEX_RE.fullmatch(cur_par)
+        or att_par != cur_par
+    ):
+        return False, "model_manifest_sha_mismatch"
+
+    try:
+        ver_dt = _parse_explicit_aware_utc(attestation.get("verified_at_utc"), name="verified_at_utc")
+    except ValueError:
+        return False, "attestation_timestamp_invalid"
+
+    age_sec = (server_now_utc - ver_dt).total_seconds()
+    if age_sec < -MAX_LIVE_AS_OF_SKEW_SECONDS:
+        return False, "attestation_timestamp_future"
+    if age_sec > float(max(1, int(max_age_days))) * 86400.0:
+        return False, "attestation_expired"
+
+    return True, "verified_7case_smoke"
 
 
 def app_status_to_http_code(app_status: str) -> int:
@@ -122,6 +290,9 @@ class AirGuardAPIService:
         now_fn: Callable[[], datetime] | None = None,
         history_range_timeout_sec: float = 10.0,
         health_freshness_cache_ttl_sec: float = 60.0,
+        deployment_id: str | None = None,
+        live_smoke_attestation: Mapping[str, Any] | None = None,
+        attestation_hmac_key: str | None = None,
     ) -> None:
         if (
             isinstance(history_range_timeout_sec, bool)
@@ -137,6 +308,9 @@ class AirGuardAPIService:
         self._history_range_timeout_sec = float(history_range_timeout_sec)
         self._health_freshness_cache_ttl_sec = max(0.0, float(health_freshness_cache_ttl_sec))
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
+        self._deployment_id_override = deployment_id
+        self._live_smoke_attestation_override = dict(live_smoke_attestation) if live_smoke_attestation is not None else None
+        self._attestation_hmac_key_override = attestation_hmac_key
         self._bundle_lock = threading.Lock()
         self._bundle_checked = False
         self._ml_runtime_missing = False
@@ -145,6 +319,9 @@ class AirGuardAPIService:
         self._model_is_synthetic_test = False
         self._model_rejection_reason: str | None = None
         self._model_nvidia_cuda_mib: float | None = None
+        self._loaded_model_version: str | None = None
+        self._loaded_selected_manifest_sha256: str | None = None
+        self._loaded_parent_manifest_sha256: str | None = None
         self._expected_manifest_sha256 = expected_manifest_sha256
         self._expected_model_version = expected_model_version
         self._allow_synthetic_model_bundle = bool(allow_synthetic_model_bundle)
@@ -295,6 +472,9 @@ class AirGuardAPIService:
                 self._model_rejection_reason = str(rej) if rej else None
                 raw_cuda = st.get("nvidia_cuda_mib")
                 self._model_nvidia_cuda_mib = float(raw_cuda) if isinstance(raw_cuda, (int, float)) else None
+                self._loaded_model_version = str(st.get("model_version") or "").strip() or None
+                self._loaded_selected_manifest_sha256 = str(st.get("selected_manifest_sha256") or "").strip().lower() or None
+                self._loaded_parent_manifest_sha256 = str(st.get("parent_bundle_manifest_sha256") or "").strip().lower() or None
             return svc
 
         if self._bundle_checked:
@@ -316,6 +496,40 @@ class AirGuardAPIService:
             self._model_rejection_reason = meta["rejection_reason"]
             self._bundle_checked = True
             return self._forecast_service
+
+    def _load_live_smoke_attestation(self) -> tuple[Mapping[str, Any] | None, str | None, str | None]:
+        """載入部署綁定之 7-Case Live ML Smoke 簽章憑證、HMAC 金鑰與當前 Deployment ID。"""
+        dep_id = (
+            self._deployment_id_override
+            if self._deployment_id_override is not None
+            else os.environ.get("VERCEL_DEPLOYMENT_ID", "")
+        ).strip() or None
+        hmac_key = (
+            self._attestation_hmac_key_override
+            if self._attestation_hmac_key_override is not None
+            else os.environ.get("AIRGUARD_ATTESTATION_HMAC_KEY", "")
+        ).strip() or None
+
+        if self._live_smoke_attestation_override is not None:
+            return self._live_smoke_attestation_override, hmac_key, dep_id
+
+        raw_json = (os.environ.get("AIRGUARD_LIVE_SMOKE_ATTESTATION_JSON") or "").strip()
+        if not raw_json:
+            att_path = (os.environ.get("AIRGUARD_LIVE_SMOKE_ATTESTATION_PATH") or "").strip()
+            if att_path:
+                try:
+                    p = Path(att_path)
+                    if p.is_file():
+                        raw_json = p.read_text(encoding="utf-8").strip()
+                except OSError:
+                    return None, hmac_key, dep_id
+        if not raw_json:
+            return None, hmac_key, dep_id
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError:
+            return None, hmac_key, dep_id
+        return (parsed if isinstance(parsed, Mapping) else None), hmac_key, dep_id
 
     def _check_hourly_history_freshness(self) -> tuple[bool, str, str | None]:
         """唯讀檢核臺中六站逐時觀測新鮮度與 42 維因果特徵就緒度（帶短 TTL 快取，失敗一律 fail-closed）。
@@ -463,7 +677,9 @@ class AirGuardAPIService:
             hourly_history_fresh_verified = False
             hourly_store_status = str(self._hourly_store_meta.get("status") or "not_configured")
             linux_abi_verified = False
+            ml_runtime_ready = False
             ml_live_verified = False
+            ml_live_verification_reason = "synthetic_demo"
         else:
             hourly_history_fresh_verified, hourly_store_status, _feat_overall = self._check_hourly_history_freshness()
             linux_abi_verified = bool(
@@ -474,15 +690,31 @@ class AirGuardAPIService:
                 and sys.platform.startswith("linux")
                 and self._model_nvidia_cuda_mib == 0.0
             )
-            ml_live_verified = bool(
+            ml_runtime_ready = bool(
                 moenv_ready
                 and model_ready
                 and manifest_pinned
                 and model_trust_status == "verified_pinned"
                 and model_rejection_reason is None
+                and linux_abi_verified
                 and hourly_store_configured
                 and hourly_history_fresh_verified
             )
+            if not ml_runtime_ready:
+                ml_live_verified = False
+                ml_live_verification_reason = "runtime_not_ready"
+            else:
+                att_obj, att_key, cur_dep_id = self._load_live_smoke_attestation()
+                server_now = _parse_explicit_aware_utc(self._now_fn(), name="server_time_utc")
+                ml_live_verified, ml_live_verification_reason = verify_live_ml_smoke_attestation(
+                    att_obj,
+                    hmac_key=att_key,
+                    current_deployment_id=cur_dep_id,
+                    loaded_model_version=self._loaded_model_version,
+                    loaded_selected_manifest_sha256=self._loaded_selected_manifest_sha256,
+                    loaded_parent_manifest_sha256=self._loaded_parent_manifest_sha256,
+                    server_now_utc=server_now,
+                )
 
         overall = "ok" if (is_synthetic or moenv_ready) else "degraded"
         return 200, {
@@ -502,7 +734,9 @@ class AirGuardAPIService:
                 "hourly_store_configured": hourly_store_configured,
                 "hourly_store_backend": hourly_store_backend,
                 "hourly_store_status": hourly_store_status,
+                "ml_runtime_ready": ml_runtime_ready,
                 "ml_live_verified": ml_live_verified,
+                "ml_live_verification_reason": ml_live_verification_reason,
                 "llm_ready": llm_ready,
                 "planner_mode": planner_mode,
                 "rule_version": RULE_VERSION,
