@@ -7,6 +7,8 @@ import { ForecastCards } from "@/components/ForecastCards";
 import { Pm25TrendChart } from "@/components/Pm25TrendChart";
 import { ActivityEstimatorPanel } from "@/components/ActivityEstimatorPanel";
 import { AgentQueryPanel } from "@/components/AgentQueryPanel";
+import { DesktopTabList, MobileBottomNav } from "@/components/NavigationTabs";
+import { postAgentQuery } from "@/lib/api";
 import type {
   ActivityEstimateResponse,
   AgentQueryResponse,
@@ -640,7 +642,7 @@ describe("ActivityEstimatorPanel", () => {
 });
 
 describe("AgentQueryPanel", () => {
-  it("submits natural language query and displays Rule-only, verify_output, and redacted tool trace", async () => {
+  it("submits natural language query and displays decision-first summary, Rule-only, verify_output, stateless followups, and progressive-disclosure tool trace", async () => {
     render(
       <AgentQueryPanel
         stationId="32"
@@ -651,16 +653,123 @@ describe("AgentQueryPanel", () => {
       />,
     );
 
+    expect(screen.getByText("今天想讓 AirGuard 幫你做什麼？")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-empty-state")).toBeInTheDocument();
+
     fireEvent.click(screen.getByTestId("agent-submit-btn"));
 
     await waitFor(() => {
       expect(screen.getByTestId("agent-response-card")).toBeInTheDocument();
     });
 
+    expect(screen.getByTestId("agent-recommendation-summary")).toHaveTextContent("西屯站官方 AQI 為 76");
     expect(screen.getByText(/Rule-only（確定性規則編排）/)).toBeInTheDocument();
     expect(screen.getByText(/verify_output：通過/)).toBeInTheDocument();
+    expect(screen.getByTestId("agent-stateless-followups")).toHaveTextContent("非多輪對話記憶");
 
+    // Progressive disclosure：Tool Trace 預設收合，點擊後展開
+    expect(screen.queryByTestId("agent-tool-trace-table")).not.toBeInTheDocument();
     fireEvent.click(screen.getByText(/展開去敏 Tool Trace/));
+    expect(screen.getByTestId("agent-tool-trace-table")).toBeInTheDocument();
     expect(screen.getByText("get_official_aqi")).toBeInTheDocument();
+  });
+
+  it("executes real Agent queries when clicking task shortcut cards and shows honest Live ML unavailable callout", async () => {
+    const mockedPostAgent = vi.mocked(postAgentQuery);
+    mockedPostAgent.mockClear();
+
+    render(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="live"
+        scenario="normal"
+        modelBundleReady={false}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("task-card-window"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("agent-response-card")).toBeInTheDocument();
+    });
+
+    expect(mockedPostAgent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        query_text: "比較未來 1h 與 3h 哪個時段較值得考慮？",
+        station_id: "32",
+        population_group: "general",
+        mode: "live",
+      }),
+      expect.any(AbortSignal),
+    );
+    expect(screen.getByTestId("agent-live-ml-honesty-note")).toHaveTextContent(
+      "目前僅能根據官方即時觀測評估，無法可靠推薦未來最佳時段",
+    );
+
+    // 敏感族群任務卡應以 population_group="sensitive" 查詢
+    fireEvent.click(screen.getByTestId("task-card-sensitive"));
+    await waitFor(() => {
+      expect(mockedPostAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          query_text: "敏感族群現在外出需要注意什麼？",
+          population_group: "sensitive",
+          mode: "live",
+        }),
+        expect.any(AbortSignal),
+      );
+    });
+  });
+});
+
+describe("NavigationTabs keyboard accessibility & responsive ARIA IDs", () => {
+  it("supports ArrowRight, ArrowLeft, End, and Home keyboard navigation with desktop ARIA tab IDs", () => {
+    const onTabChange = vi.fn();
+    render(<DesktopTabList activeTab="agent" onTabChange={onTabChange} isDesktop={true} />);
+
+    const agentTab = screen.getByTestId("nav-tab-agent");
+    expect(agentTab).toHaveAttribute("id", "desktop-tab-agent");
+    expect(agentTab).toHaveAttribute("role", "tab");
+    expect(agentTab).toHaveAttribute("aria-selected", "true");
+    expect(agentTab).toHaveAttribute("aria-controls", "tabpanel-agent");
+
+    fireEvent.keyDown(agentTab, { key: "ArrowRight" });
+    expect(onTabChange).toHaveBeenLastCalledWith("map");
+
+    fireEvent.keyDown(agentTab, { key: "End" });
+    expect(onTabChange).toHaveBeenLastCalledWith("evidence");
+
+    fireEvent.keyDown(agentTab, { key: "ArrowLeft" });
+    expect(onTabChange).toHaveBeenLastCalledWith("evidence");
+
+    fireEvent.keyDown(screen.getByTestId("nav-tab-evidence"), { key: "Home" });
+    expect(onTabChange).toHaveBeenLastCalledWith("agent");
+  });
+
+  it("assigns explicit mobile tab IDs, keyboard navigation, and hides inactive viewport tablist from A11y tree", () => {
+    const onTabChange = vi.fn();
+    render(
+      <>
+        <DesktopTabList activeTab="agent" onTabChange={onTabChange} isDesktop={false} />
+        <MobileBottomNav activeTab="agent" onTabChange={onTabChange} isDesktop={false} />
+      </>,
+    );
+
+    expect(screen.getByTestId("desktop-tablist")).toHaveAttribute("hidden");
+    expect(screen.getByTestId("desktop-tablist")).toHaveAttribute("aria-hidden", "true");
+    expect(screen.getByTestId("nav-tab-agent")).toHaveAttribute("tabindex", "-1");
+
+    const mobileAgentTab = screen.getByTestId("mobile-nav-tab-agent");
+    expect(mobileAgentTab).toHaveAttribute("id", "mobile-tab-agent");
+    expect(mobileAgentTab).toHaveAttribute("role", "tab");
+    expect(mobileAgentTab).toHaveAttribute("aria-selected", "true");
+    expect(mobileAgentTab).toHaveAttribute("aria-controls", "tabpanel-agent");
+    expect(mobileAgentTab).toHaveAttribute("tabindex", "0");
+
+    fireEvent.keyDown(mobileAgentTab, { key: "ArrowRight" });
+    expect(onTabChange).toHaveBeenLastCalledWith("map");
+    fireEvent.keyDown(mobileAgentTab, { key: "End" });
+    expect(onTabChange).toHaveBeenLastCalledWith("evidence");
   });
 });

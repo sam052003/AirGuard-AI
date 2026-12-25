@@ -4,8 +4,8 @@ import { expect, test } from "@playwright/test";
 const CAPTURE_SCREENSHOTS = process.env.CAPTURE_SCREENSHOTS === "1";
 const SCREENSHOT_DIR = path.resolve(__dirname, "../../docs/screenshots/w5");
 
-test.describe("AirGuard AI Dashboard E2E (Live-first & Synthetic Demo)", () => {
-  test("Live-first default: loads MOENV official data, degrades missing W3 ML safely, toggles Demo <-> Live, and reloads back to Live", async ({
+test.describe("AirGuard AI Agent-first UX E2E (Live-first, 3-Tab Navigation & Synthetic Demo)", () => {
+  test("Live-first default on AI 決策 tab: first-screen task shortcuts, honest ML degradation, keyboard tab navigation, Demo <-> Live toggle, and reload back to Live", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -238,15 +238,100 @@ test.describe("AirGuard AI Dashboard E2E (Live-first & Synthetic Demo)", () => {
         return;
       }
 
+      if (url.pathname.endsWith("/agent/query")) {
+        const body = req.postDataJSON() || {};
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            status: "partial",
+            planner_mode: "rule_only",
+            interpreted_request: {
+              station_id: body.station_id || "32",
+              population_group: body.population_group || "general",
+            },
+            official_aqi: {
+              station_id: body.station_id || "32",
+              station_name: (body.station_id || "32") === "32" ? "西屯" : "大里",
+              official_aqi: 54,
+              aqi_level: "moderate",
+              aqi_category: "普通",
+              observed_pm25_ug_m3: 15.0,
+              published_at_utc: "2026-12-22T02:00:00+00:00",
+              retrieved_at_utc: "2026-12-22T03:00:00+00:00",
+              freshness_status: "current",
+              is_cached: false,
+              source_id: "AQX_P_432",
+            },
+            official_guidance: {
+              status: "ok",
+              rule_version: "moenv-aqi-rules-2025.1",
+              effective_date: "2025-01-01",
+              aqi_level: "moderate",
+              population_group: body.population_group || "general",
+              guidance_text: "正常戶外活動。",
+              source_url: "https://airtw.moenv.gov.tw/cht/Information/Standard/AirQualityIndicatorNew.aspx",
+            },
+            forecasts: [],
+            considered_windows: [],
+            exposure_estimate: null,
+            recommendation: "目前西屯站官方 AQI 為 54（普通），一般民眾可正常戶外活動；因真實 W3 模型尚未部署，無法可靠推薦未來最佳時段。",
+            clarification_prompts: [],
+            sources: [
+              {
+                source_id: "AQX_P_432",
+                source_url: "https://data.moenv.gov.tw/dataset/detail/AQX_P_432",
+                retrieved_at_utc: "2026-12-22T03:00:00+00:00",
+              },
+            ],
+            limitations: ["真實 W3 1/3/6h 模型尚未部署，僅依官方即時觀測評估。"],
+            tool_trace: [
+              { step: 1, tool_name: "get_official_aqi", status: "ok", elapsed_ms: 11.2, source_version: "AQX_P_432" },
+              { step: 2, tool_name: "forecast_pm25", status: "unavailable", error_code: "model_bundle_missing", elapsed_ms: 1.5, source_version: null },
+            ],
+            verification: { passed: true, checks_run: ["official_aqi_freshness"], violations: [] },
+            generated_at: "2026-12-22T03:00:00+00:00",
+            trace_id: "e2e-live-agent-1",
+          }),
+        });
+        return;
+      }
+
       await route.continue();
     });
 
-    // 1. 首次載入預設進入正式模式（Live），顯示官方監測與誠實「真實 ML 預測仍未部署」降級
+    // 1. 首次載入預設進入「AI 決策」分頁 ＋ Live Mode，首屏免捲動即見輸入框與四張任務卡
     await page.goto("/", { waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("tabpanel-agent")).toBeVisible();
     await expect(page.getByTestId("live-mode-banner")).toBeVisible();
     await expect(page.getByTestId("live-ml-not-deployed-notice")).toContainText(
       "官方監測正常、真實 ML 預測仍未部署",
     );
+    await expect(page.getByTestId("sidebar-aqi-value")).toHaveText("54");
+    await expect(page.getByTestId("sidebar-forecast-unavailable")).toContainText(
+      "官方監測正常、真實 ML 預測仍未部署",
+    );
+
+    // 驗證 1440×900 第一屏可視區域：核心任務卡與送出按鈕皆不需長頁捲動即可見
+    const submitBox = await page.getByTestId("agent-submit-btn").boundingBox();
+    expect(submitBox).not.toBeNull();
+    expect((submitBox?.y ?? 9999) + (submitBox?.height ?? 0)).toBeLessThanOrEqual(900);
+
+    // 2. 點擊任務卡「今天適合跑步嗎？」真的執行 Agent 查詢並呈現誠實 Live ML 限制
+    await page.getByTestId("task-card-jogging").click();
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    await expect(page.getByTestId("agent-recommendation-summary")).toContainText("西屯站官方 AQI 為 54");
+    await expect(page.getByTestId("agent-live-ml-honesty-note")).toContainText(
+      "目前僅能根據官方即時觀測評估，無法可靠推薦未來最佳時段",
+    );
+
+    // 3. 鍵盤操作切換三分頁（ArrowRight -> 空品地圖 -> 分析依據 -> Home 回 AI 決策）
+    const agentTab = page.getByTestId("nav-tab-agent");
+    await agentTab.focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(page.getByTestId("tabpanel-map")).toBeVisible();
+    await page.keyboard.press("ArrowRight");
+    await expect(page.getByTestId("tabpanel-evidence")).toBeVisible();
     await expect(page.getByTestId("official-aqi-value")).toHaveText("54");
     await expect(page.getByTestId("forecast-unavailable-state")).toContainText(
       "官方監測正常、真實 ML 預測仍未部署",
@@ -254,18 +339,18 @@ test.describe("AirGuard AI Dashboard E2E (Live-first & Synthetic Demo)", () => {
     await expect(page.getByTestId("exposure-index-value")).toContainText("無法計算");
     await expect(page.getByTestId("exposure-coverage")).toContainText("0%");
 
-    // 2. 手動切換至「離線合成示範」，驗證合成橫幅與 1/3/6h 示範預測正常顯示
+    // 4. 手動切換至「離線合成示範」，驗證合成橫幅與 1/3/6h 示範預測正常顯示
     await page.getByRole("button", { name: "離線合成示範" }).click();
     await expect(page.getByTestId("synthetic-demo-banner")).toContainText("合成示範資料，非即時監測");
     await expect(page.getByTestId("forecast-card-1h")).toBeVisible();
 
-    // 3. 手動切回「正式模式（Live）」，驗證不殘留合成預測卡片
+    // 5. 手動切回「正式模式（Live）」，驗證不殘留合成預測卡片
     await page.getByRole("button", { name: "正式模式（Live）" }).click();
     await expect(page.getByTestId("live-mode-banner")).toBeVisible();
     await expect(page.getByTestId("forecast-unavailable-state")).toBeVisible();
     await expect(page.getByTestId("forecast-card-1h")).toHaveCount(0);
 
-    // 4. 重新整理頁面仍預設進入正式模式（Live）
+    // 6. 重新整理頁面仍預設進入正式模式（Live）
     await page.reload({ waitUntil: "domcontentloaded" });
     await expect(page.getByTestId("live-mode-banner")).toBeVisible();
     await expect(page.getByTestId("synthetic-demo-banner")).toHaveCount(0);
@@ -276,7 +361,6 @@ test.describe("AirGuard AI Dashboard E2E (Live-first & Synthetic Demo)", () => {
   }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
 
-    // 確定性攔截 mode=live 模擬上游 503／無金鑰，確保本機（含 .env）與 CI 皆零外部請求且 100% 可重現
     await page.route("**/api/v1/**", async (route) => {
       const req = route.request();
       const url = new URL(req.url());
@@ -313,63 +397,6 @@ test.describe("AirGuard AI Dashboard E2E (Live-first & Synthetic Demo)", () => {
         return;
       }
 
-      if (url.pathname.endsWith("/stations")) {
-        await route.fulfill({
-          status: 503,
-          contentType: "application/json",
-          body: JSON.stringify({
-            status: "unavailable",
-            reason: "moenv_api_key_missing",
-            data_mode: "live",
-            is_synthetic: false,
-            stations: [],
-            sources: [],
-            limitations: ["MOENV API 無法連線或未設定金鑰，絕不自動回退合成資料。"],
-            trace_id: "e2e-live-503-stations",
-          }),
-        });
-        return;
-      }
-
-      if (url.pathname.endsWith("/aqi")) {
-        await route.fulfill({
-          status: 503,
-          contentType: "application/json",
-          body: JSON.stringify({
-            status: "unavailable",
-            data_mode: "live",
-            is_synthetic: false,
-            official_aqi: null,
-            official_guidance: null,
-            sources: [],
-            limitations: ["MOENV AQX_P_432 不可用（503），絕不回退合成示範。"],
-            trace_id: "e2e-live-503-aqi",
-          }),
-        });
-        return;
-      }
-
-      if (url.pathname.endsWith("/history")) {
-        await route.fulfill({
-          status: 503,
-          contentType: "application/json",
-          body: JSON.stringify({
-            status: "unavailable",
-            data_mode: "live",
-            is_synthetic: false,
-            station_id: "32",
-            averaging_window: "hourly",
-            unit: "μg/m³",
-            observations: [],
-            quality: { slots: 0, ok: 0, missing: 0, invalid: 0, valid_ratio: null },
-            sources: [],
-            limitations: ["MOENV AQX_P_13 不可用（503）。"],
-            trace_id: "e2e-live-503-hist",
-          }),
-        });
-        return;
-      }
-
       await route.fulfill({
         status: 503,
         contentType: "application/json",
@@ -379,6 +406,11 @@ test.describe("AirGuard AI Dashboard E2E (Live-first & Synthetic Demo)", () => {
           data_mode: "live",
           is_synthetic: false,
           station_id: "32",
+          stations: [],
+          official_aqi: null,
+          official_guidance: null,
+          observations: [],
+          quality: { slots: 0, ok: 0, missing: 0, invalid: 0, valid_ratio: null },
           origin_at_utc: "2026-12-22T03:00:00+00:00",
           forecasts: [],
           sources: [],
@@ -390,15 +422,20 @@ test.describe("AirGuard AI Dashboard E2E (Live-first & Synthetic Demo)", () => {
 
     await page.goto("/", { waitUntil: "domcontentloaded" });
 
-    // 必須維持 Live Mode 並安全降級，絕不自動切入合成資料
+    // 首頁 AI 決策側欄立即呈現降級，絕不自動切回合成資料
     await expect(page.getByTestId("live-mode-banner")).toBeVisible();
     await expect(page.getByTestId("live-mode-banner")).toContainText("未設定金鑰（將降級）");
+    await expect(page.getByTestId("sidebar-aqi-unavailable")).toBeVisible();
+    await expect(page.getByTestId("sidebar-forecast-unavailable")).toBeVisible();
+    await expect(page.getByTestId("synthetic-demo-banner")).toHaveCount(0);
+
+    // 切至分析依據分頁確認完整卡片同樣呈現 unavailable
+    await page.getByTestId("nav-tab-evidence").click();
     await expect(page.getByTestId("aqi-unavailable-state")).toBeVisible();
     await expect(page.getByTestId("forecast-unavailable-state")).toBeVisible();
-    await expect(page.getByTestId("synthetic-demo-banner")).toHaveCount(0);
   });
 
-  test("Desktop Synthetic Demo happy path: manual toggle, station selection, AQI vs W3 1/3/6h forecast, activity exposure, and Agent query", async ({
+  test("Desktop Synthetic Demo happy path: Agent task shortcuts, Map-to-Agent station switching, AQI vs W3 1/3/6h forecast, activity exposure, and progressive Tool Trace", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -407,10 +444,38 @@ test.describe("AirGuard AI Dashboard E2E (Live-first & Synthetic Demo)", () => {
 
     // 1. 明確標示離線合成示範，非即時監測
     await expect(page.getByTestId("synthetic-demo-banner")).toContainText("合成示範資料，非即時監測");
+    await expect(page.getByTestId("sidebar-aqi-value")).toBeVisible();
+    await expect(page.getByTestId("sidebar-forecast-1h")).toBeVisible();
 
-    // 2. 等待臺中測站與預設西屯（32）載入
+    // 2. 在 AI 決策首頁直接執行任務卡，展開去敏 Tool Trace
+    await page.getByTestId("task-card-jogging").click();
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    await expect(page.getByTestId("agent-status-badge")).toContainText("ok");
+    await expect(page.getByTestId("agent-response-card")).toContainText("Rule-only");
+    await expect(page.getByTestId("agent-response-card")).toContainText("verify_output：通過");
+    await expect(page.getByTestId("agent-stateless-followups")).toContainText("非多輪對話記憶");
+
+    await page.getByTestId("agent-evidence-toggle").click();
+    await expect(page.getByTestId("agent-tool-trace-table")).toBeVisible();
+    await expect(page.getByText("get_official_aqi")).toBeVisible();
+
+    // 3. 切至「空品地圖」切換測站至大里（30）並切回西屯（32）
+    await page.getByTestId("nav-tab-map").click();
+    await expect(page.getByTestId("tabpanel-map")).toBeVisible();
     await expect(page.getByTestId("station-btn-32")).toHaveAttribute("aria-pressed", "true");
+
+    await page.getByTestId("station-btn-30").click();
+    await expect(page.getByTestId("station-btn-30")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("map-selected-station-bar")).toContainText("大里");
+
+    await page.getByTestId("station-btn-32").click();
+    await expect(page.getByTestId("station-btn-32")).toHaveAttribute("aria-pressed", "true");
+
+    // 4. 切至「分析依據」驗證 AQI、1/3/6h 預測卡、24h 圖表與 2h 離散 50% 暴露覆蓋率
+    await page.getByTestId("map-open-evidence-btn").click();
+    await expect(page.getByTestId("tabpanel-evidence")).toBeVisible();
     await expect(page.getByTestId("official-aqi-value")).toBeVisible();
+    await expect(page.getByTestId("official-guidance-text")).toBeVisible();
     await expect(page.getByTestId("forecast-card-1h")).toBeVisible();
     await expect(page.getByTestId("forecast-card-3h")).toBeVisible();
     await expect(page.getByTestId("forecast-card-6h")).toBeVisible();
@@ -419,39 +484,17 @@ test.describe("AirGuard AI Dashboard E2E (Live-first & Synthetic Demo)", () => {
       "虛線僅作視覺連接，不代表模型對未採樣之 2h／4h／5h 時刻的真實濃度預測",
     );
 
-    // 3. 切換測站至大里（30）再切回西屯（32）
-    await page.getByTestId("station-btn-30").click();
-    await expect(page.getByTestId("station-btn-30")).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTestId("official-aqi-value")).toBeVisible();
-
-    await page.getByTestId("station-btn-32").click();
-    await expect(page.getByTestId("station-btn-32")).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTestId("official-guidance-text")).toBeVisible();
-
-    // 4. 驗證活動時長 2h（預設候選 +1h/+3h，符合 6h 上限）呈現離散部分覆蓋（50%，中間未補 0）
     await page.getByLabel("活動時長").selectOption("2");
     await page.getByTestId("activity-submit-btn").click();
     await expect(page.getByTestId("exposure-coverage")).toContainText("50%");
     await expect(page.getByText("缺值（未補 0）")).toBeVisible();
 
-    // 切回 1h 以利正常截圖展示完整 100% 覆蓋與保守比較
     await page.getByLabel("活動時長").selectOption("1");
     await page.getByTestId("activity-submit-btn").click();
     await expect(page.getByTestId("exposure-coverage")).toContainText("100%");
 
-    // 5. 送出 W4 Agent 自然語言查詢（Rule-only + Output Verifier）
-    await page.getByTestId("agent-submit-btn").click();
-    await expect(page.getByTestId("agent-response-card")).toBeVisible();
-    await expect(page.getByTestId("agent-status-badge")).toContainText("ok");
-    await expect(page.getByTestId("agent-response-card")).toContainText("Rule-only");
-    await expect(page.getByTestId("agent-response-card")).toContainText("verify_output：通過");
-
-    // 展開去敏 Tool Trace
-    await page.getByRole("button", { name: /展開去敏 Tool Trace/ }).click();
-    await expect(page.getByText("get_official_aqi")).toBeVisible();
-
     if (CAPTURE_SCREENSHOTS) {
-      await page.waitForTimeout(1200);
+      await page.waitForTimeout(800);
       await page.screenshot({
         path: path.join(SCREENSHOT_DIR, "desktop-normal.png"),
         fullPage: true,
@@ -469,6 +512,9 @@ test.describe("AirGuard AI Dashboard E2E (Live-first & Synthetic Demo)", () => {
 
     const scenarioSelect = page.getByLabel("合成展示情境");
 
+    // 切至分析依據驗證 3 項失敗情境
+    await page.getByTestId("nav-tab-evidence").click();
+
     // Failure Path 1: MOENV API 失效（503）
     await scenarioSelect.selectOption("api_unavailable");
     await expect(page.getByTestId("aqi-unavailable-state")).toBeVisible();
@@ -485,73 +531,62 @@ test.describe("AirGuard AI Dashboard E2E (Live-first & Synthetic Demo)", () => {
     await expect(page.getByTestId("aqi-stale-warning")).toBeVisible();
     await expect(page.getByTestId("aqi-freshness-badge")).toContainText("過期");
 
-    if (CAPTURE_SCREENSHOTS) {
-      await page.waitForTimeout(1000);
-      await page.screenshot({
-        path: path.join(SCREENSHOT_DIR, "desktop-stale-failure.png"),
-        fullPage: true,
-      });
-    }
-
-    // Failure Path 4: >6h 超出預測時距（out_of_horizon）
+    // Failure Path 4: 回 AI 決策測試 >6h 超出預測時距（out_of_horizon）
     await scenarioSelect.selectOption("normal");
-    await expect(page.getByTestId("official-guidance-text")).toBeVisible();
+    await page.getByTestId("nav-tab-agent").click();
     await page.getByLabel("輸入空氣品質與戶外活動查詢問題").fill("請問明天早上 8 點適合去慢跑嗎？");
     await page.getByTestId("agent-submit-btn").click();
     await expect(page.getByTestId("agent-status-badge")).toContainText("out_of_horizon");
   });
 
-  test("Mobile viewport (390x844): responsive layout with no horizontal overflow in both Live-first and Synthetic Demo", async ({
+  test("Mobile viewport (390x844): bottom tab nav, above-the-fold Agent tasks, zero horizontal overflow across all tabs", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/", { waitUntil: "domcontentloaded" });
 
-    // 先確認手機預設 Live Mode 無水平爆版
+    // 1. Live Mode 首屏：底部分頁列、四張任務卡與輸入框皆可見，且無水平爆版
     await expect(page.getByTestId("live-mode-banner")).toBeVisible();
+    await expect(page.getByTestId("mobile-bottom-nav")).toBeVisible();
+    await expect(page.getByTestId("task-card-jogging")).toBeVisible();
+    await expect(page.getByTestId("agent-submit-btn")).toBeVisible();
+
     const liveOverflow = await page.evaluate(() => {
       return document.documentElement.scrollWidth > document.documentElement.clientWidth + 2;
     });
     expect(liveOverflow).toBe(false);
 
-    // 手動切換至合成示範，確認圖表與預測卡片無水平爆版
+    // 2. 切換合成示範並遍歷三個分頁，均維持無水平爆版
     await page.getByRole("button", { name: "離線合成示範" }).click();
     await expect(page.getByTestId("synthetic-demo-banner")).toBeVisible();
-    await expect(page.getByTestId("official-aqi-value")).toBeVisible();
-    await expect(page.getByTestId("forecast-card-1h")).toBeVisible();
+    await expect(page.getByTestId("sidebar-aqi-value")).toBeVisible();
 
-    const demoOverflow = await page.evaluate(() => {
+    await page.getByTestId("mobile-nav-tab-map").click();
+    await expect(page.getByTestId("tabpanel-map")).toBeVisible();
+    const mapOverflow = await page.evaluate(() => {
       return document.documentElement.scrollWidth > document.documentElement.clientWidth + 2;
     });
-    expect(demoOverflow).toBe(false);
+    expect(mapOverflow).toBe(false);
 
-    if (CAPTURE_SCREENSHOTS) {
-      await page.waitForTimeout(1000);
-      await page.screenshot({
-        path: path.join(SCREENSHOT_DIR, "mobile-normal.png"),
-        fullPage: true,
-      });
-    }
+    await page.getByTestId("mobile-nav-tab-evidence").click();
+    await expect(page.getByTestId("tabpanel-evidence")).toBeVisible();
+    await expect(page.getByTestId("official-aqi-value")).toBeVisible();
+    await expect(page.getByTestId("forecast-card-1h")).toBeVisible();
+    const evidenceOverflow = await page.evaluate(() => {
+      return document.documentElement.scrollWidth > document.documentElement.clientWidth + 2;
+    });
+    expect(evidenceOverflow).toBe(false);
 
     // 手機版失敗降級（MOENV API 失效）
     await page.getByLabel("合成展示情境").selectOption("api_unavailable");
     await expect(page.getByTestId("aqi-unavailable-state")).toBeVisible();
-
-    if (CAPTURE_SCREENSHOTS) {
-      await page.waitForTimeout(800);
-      await page.screenshot({
-        path: path.join(SCREENSHOT_DIR, "mobile-api-unavailable.png"),
-        fullPage: true,
-      });
-    }
   });
 
-  test("Desktop race-condition guard: delayed synthetic/old-station response never overwrites live/new-station UI", async ({
+  test("Desktop race-condition guard: delayed old-station response never overwrites new-station UI", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
 
-    // 刻意讓測站 32 的 AQI 回覆延遲 700ms，而測站 30 立即回應，驗證快速換站不出現舊站資料覆蓋
     let delayStation32 = false;
     await page.route("**/api/v1/aqi*", async (route) => {
       const url = route.request().url();
@@ -563,27 +598,144 @@ test.describe("AirGuard AI Dashboard E2E (Live-first & Synthetic Demo)", () => {
 
     await page.goto("/", { waitUntil: "domcontentloaded" });
     await page.getByRole("button", { name: "離線合成示範" }).click();
-    await expect(page.getByTestId("station-btn-32")).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTestId("official-aqi-value")).toBeVisible();
-    const station32AqiText = (await page.getByTestId("official-aqi-value").textContent())?.trim();
+    await expect(page.getByTestId("quick-station-btn-32")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("sidebar-aqi-value")).toBeVisible();
+    const station32AqiText = (await page.getByTestId("sidebar-aqi-value").textContent())?.trim();
 
     // 切換至大里（30）確認其 AQI 值
-    await page.getByTestId("station-btn-30").click();
-    await expect(page.getByTestId("station-btn-30")).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTestId("official-aqi-value")).toBeVisible();
-    const station30AqiText = (await page.getByTestId("official-aqi-value").textContent())?.trim();
+    await page.getByTestId("quick-station-btn-30").click();
+    await expect(page.getByTestId("quick-station-btn-30")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("sidebar-aqi-value")).toBeVisible();
+    const station30AqiText = (await page.getByTestId("sidebar-aqi-value").textContent())?.trim();
     expect(station30AqiText).not.toEqual(station32AqiText);
 
     // 啟用延遲：先點西屯（32，會延遲 700ms），立即點回大里（30，立刻回應）
     delayStation32 = true;
-    await page.getByTestId("station-btn-32").click();
-    await page.getByTestId("station-btn-30").click();
+    await page.getByTestId("quick-station-btn-32").click();
+    await page.getByTestId("quick-station-btn-30").click();
 
-    await expect(page.getByTestId("station-btn-30")).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTestId("official-aqi-value")).toHaveText(station30AqiText!);
+    await expect(page.getByTestId("quick-station-btn-30")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("sidebar-aqi-value")).toHaveText(station30AqiText!);
 
     // 等待超過 700ms 讓延遲的西屯請求到達，確認畫面仍維持大里（30）不被舊請求覆蓋
     await page.waitForTimeout(1000);
-    await expect(page.getByTestId("official-aqi-value")).toHaveText(station30AqiText!);
+    await expect(page.getByTestId("sidebar-aqi-value")).toHaveText(station30AqiText!);
+  });
+
+  test("PR #55 R1: preserves Agent answer & in-flight query across tabs on desktop and mobile, invalidates on context change, and enforces responsive ARIA tab IDs", async ({
+    page,
+  }) => {
+    // --- Part A: Desktop 1440x900 ---
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    let agentPostCount = 0;
+    let delayNextAgentMs = 0;
+    await page.route("**/api/v1/agent/query", async (route) => {
+      agentPostCount += 1;
+      if (delayNextAgentMs > 0) {
+        const ms = delayNextAgentMs;
+        delayNextAgentMs = 0;
+        await new Promise((r) => setTimeout(r, ms));
+      }
+      await route.continue();
+    });
+
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: "離線合成示範" }).click();
+    await expect(page.getByTestId("sidebar-aqi-value")).toBeVisible();
+
+    // P2: Desktop ARIA tabpanel aria-labelledby 指向可見的 desktop-tab-agent
+    await expect(page.getByTestId("tabpanel-agent")).toHaveAttribute("aria-labelledby", "desktop-tab-agent");
+    await expect(page.getByTestId("nav-tab-agent")).toHaveAttribute("id", "desktop-tab-agent");
+    await expect(page.getByTestId("mobile-bottom-nav")).toBeHidden();
+
+    // 1. 完成查詢 -> 切至空品地圖 -> 返回 AI 決策 -> 保留回答與輸入文字且不重送 POST
+    const input = page.getByLabel("輸入空氣品質與戶外活動查詢問題");
+    await input.fill("請問西屯 1 小時後散步適合嗎？");
+    await page.getByTestId("agent-submit-btn").click();
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    const firstTraceText = (await page.getByTestId("agent-response-card").textContent()) || "";
+    expect(agentPostCount).toBe(1);
+
+    await page.getByTestId("nav-tab-map").click();
+    await expect(page.getByTestId("tabpanel-map")).toBeVisible();
+    await expect(page.getByTestId("tabpanel-map")).toHaveAttribute("aria-labelledby", "desktop-tab-map");
+    await expect(page.getByTestId("tabpanel-agent")).toBeHidden();
+    await expect(page.getByTestId("tabpanel-agent")).toHaveAttribute("aria-hidden", "true");
+    await expect(page.getByTestId("agent-submit-btn")).toBeHidden();
+
+    await page.getByTestId("nav-tab-agent").click();
+    await expect(page.getByTestId("tabpanel-agent")).toBeVisible();
+    await expect(input).toHaveValue("請問西屯 1 小時後散步適合嗎？");
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    expect(agentPostCount).toBe(1);
+
+    // 2. 查看分析依據再返回 -> 同樣保留上下文與回答，不重送 POST
+    await page.getByTestId("agent-open-evidence-btn").click();
+    await expect(page.getByTestId("tabpanel-evidence")).toBeVisible();
+    await expect(page.getByTestId("tabpanel-evidence")).toHaveAttribute("aria-labelledby", "desktop-tab-evidence");
+    await page.getByTestId("nav-tab-agent").click();
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    expect((await page.getByTestId("agent-response-card").textContent()) || "").toEqual(firstTraceText);
+    expect(agentPostCount).toBe(1);
+
+    // 3. 進行中查詢切換分頁（測站與模式未變）-> 查詢不應無故遺失
+    delayNextAgentMs = 500;
+    await page.getByTestId("task-card-window").click();
+    await page.getByTestId("nav-tab-map").click();
+    await expect(page.getByTestId("tabpanel-map")).toBeVisible();
+    await page.waitForTimeout(750);
+    await page.getByTestId("nav-tab-agent").click();
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    expect(agentPostCount).toBe(2);
+
+    // 4. 在其他分頁切換測站（32 -> 30）-> 返回 AI 決策時舊站回答必須清除
+    await page.getByTestId("nav-tab-map").click();
+    await page.getByTestId("station-btn-30").click();
+    await page.getByTestId("map-ask-agent-btn").click();
+    await expect(page.getByTestId("tabpanel-agent")).toBeVisible();
+    await expect(page.getByTestId("agent-response-card")).toHaveCount(0);
+
+    // --- Part B: Mobile 390x844 ---
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: "離線合成示範" }).click();
+    await expect(page.getByTestId("sidebar-aqi-value")).toBeVisible();
+
+    // P2: Mobile ARIA tabpanel aria-labelledby 指向可見的 mobile-tab-agent，桌機 tablist 隱藏
+    await expect(page.getByTestId("tabpanel-agent")).toHaveAttribute("aria-labelledby", "mobile-tab-agent");
+    await expect(page.getByTestId("mobile-nav-tab-agent")).toHaveAttribute("id", "mobile-tab-agent");
+    await expect(page.getByTestId("desktop-tablist")).toBeHidden();
+
+    // 手機底部分頁列鍵盤導覽
+    await page.getByTestId("mobile-nav-tab-agent").focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(page.getByTestId("tabpanel-map")).toBeVisible();
+    await expect(page.getByTestId("tabpanel-map")).toHaveAttribute("aria-labelledby", "mobile-tab-map");
+    await page.keyboard.press("Home");
+    await expect(page.getByTestId("tabpanel-agent")).toBeVisible();
+
+    // 手機送出查詢 -> 切換至空品地圖再返回 -> 保留回答、不重送 POST、無水平溢位
+    const countBeforeMobile = agentPostCount;
+    await page.getByTestId("task-card-jogging").click();
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    expect(agentPostCount).toBe(countBeforeMobile + 1);
+
+    await page.getByTestId("mobile-nav-tab-map").click();
+    await expect(page.getByTestId("tabpanel-map")).toBeVisible();
+    await page.getByTestId("mobile-nav-tab-agent").click();
+    await expect(page.getByTestId("agent-response-card")).toBeVisible();
+    expect(agentPostCount).toBe(countBeforeMobile + 1);
+
+    const mobileOverflow = await page.evaluate(() => {
+      return document.documentElement.scrollWidth > document.documentElement.clientWidth + 2;
+    });
+    expect(mobileOverflow).toBe(false);
+
+    // 手機在空品地圖換站（32 -> 30）-> 返回 AI 決策時舊回答清除
+    await page.getByTestId("mobile-nav-tab-map").click();
+    await page.getByTestId("station-btn-30").click();
+    await page.getByTestId("mobile-nav-tab-agent").click();
+    await expect(page.getByTestId("agent-response-card")).toHaveCount(0);
   });
 });

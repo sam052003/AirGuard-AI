@@ -37,7 +37,7 @@ interface ForecastCardsProps {
   liveMonitoringOk?: boolean;
 }
 
-function getUnavailableHeading(params: {
+export function getForecastUnavailableHeading(params: {
   isLive: boolean;
   moenvReady?: boolean;
   modelBundleReady?: boolean;
@@ -84,7 +84,7 @@ export function ForecastCards({
   const isUnavailable = !forecastResponse || forecastResponse.status === "unavailable" || forecasts.length === 0;
   const isLive = mode === "live" || forecastResponse?.data_mode === "live";
   const reason = forecastResponse?.reason || "";
-  const unavailableHeading = getUnavailableHeading({
+  const unavailableHeading = getForecastUnavailableHeading({
     isLive,
     moenvReady,
     modelBundleReady,
