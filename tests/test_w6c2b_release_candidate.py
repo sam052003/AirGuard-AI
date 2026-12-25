@@ -694,7 +694,7 @@ class TestW6c2bHourlyCollectorAndNoScheduler(unittest.TestCase):
 
         for wf in (REPO_ROOT / ".github" / "workflows").glob("*.yml"):
             text = wf.read_text(encoding="utf-8")
-            if wf.name == "w6-realml-g3-hourly-collector.yml":
+            if wf.name == "w6-realml-g3-hourly-collector-cron.yml":
                 cron_lines = [
                     line.strip()
                     for line in text.splitlines()
@@ -702,8 +702,8 @@ class TestW6c2bHourlyCollectorAndNoScheduler(unittest.TestCase):
                 ]
                 self.assertEqual(
                     cron_lines,
-                    ['- cron: "23 * * * *"'],
-                    msg="G3 逐時收集工作流僅允許單一每小時 :23 UTC 離峰排程（不得加倍 Cron）",
+                    ['- cron: "27 * * * *"'],
+                    msg="G3 逐時收集工作流僅允許單一每小時 :27 UTC 離峰排程（不得加倍 Cron）",
                 )
                 continue
             for line in text.splitlines():

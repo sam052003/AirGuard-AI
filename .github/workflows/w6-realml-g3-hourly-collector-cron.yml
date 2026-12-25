@@ -1,9 +1,10 @@
 # ==============================================================================
-# AirGuard AI W6-RealML-G3 Phase 2｜每小時 :23 UTC 離峰官方 AQX_P_432 逐時 PM2.5 收集工作流
+# AirGuard AI W6-RealML-G3 Phase 2｜每小時 :27 UTC 離峰官方 AQX_P_432 逐時 PM2.5 收集工作流
 # ==============================================================================
 # 安全邊界與配額紀律：
-# - 維持嚴格每小時 1 次（cron: "23 * * * *"，約 720 次/月，絕不加倍 Cron；$0 免費額度）。
-#   改採非整十離峰分鐘 :23 UTC 可於合併至 main 時強制 GitHub Actions 重新註冊排程並避開 :00/:20 高峰佇列遺漏。
+# - 維持嚴格每小時 1 次（cron: "27 * * * *"，約 720 次/月，絕不加倍 Cron；$0 免費額度）。
+#   原檔 w6-realml-g3-hourly-collector.yml（ID 464857999）因最初無 schedule 建立，歷經 7 小時與 disable->enable
+#   仍未獲 GitHub 後端排程器掛載；改以新檔名 w6-realml-g3-hourly-collector-cron.yml 強制核發全新 Workflow ID 並自首版帶 schedule。
 # - 同時保留人工手動觸發（workflow_dispatch），禁止 push / pull_request / pull_request_target / workflow_run。
 # - 使用最小權限 airguard_collector 角色（AIRGUARD_POSTGRES_AUTO_MIGRATE=false、強制 Neon Direct TLS）。
 # - 每次執行強制帶入 UTC 整點對齊之有界留存清理（168h 觀測保留完整 169 槽 / 30d 稽核留存）。
@@ -12,11 +13,11 @@
 #   待 6/6 站達標後自動轉為綠色（ready_with_missing_long_lags -> 滿 7 天 ready_full_lags）。
 # ==============================================================================
 
-name: W6-RealML-G3 Hourly AQX_P_432 Collector (:23 UTC)
+name: W6-RealML-G3 Hourly AQX_P_432 Collector (:27 UTC)
 
 on:
   schedule:
-    - cron: "23 * * * *"
+    - cron: "27 * * * *"
   workflow_dispatch:
     inputs:
       dry_run_note:
@@ -43,7 +44,7 @@ concurrency:
 
 jobs:
   collect-hourly-pm25:
-    name: collect-hourly-pm25 (hourly :23 UTC + manual dispatch)
+    name: collect-hourly-pm25 (hourly :27 UTC + manual dispatch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -95,7 +96,7 @@ jobs:
               "tls_required": ep.get("tls_required"),
               "is_neon_pooler": ep.get("is_neon_pooler"),
               "trigger_event": os.environ.get("GITHUB_EVENT_NAME", "unknown"),
-              "schedule_cron": "23 * * * *",
+              "schedule_cron": "27 * * * *",
           }, indent=2))
           PY
 
@@ -196,7 +197,7 @@ jobs:
           lines = [
               "## W6-RealML-G3 Hourly AQX_P_432 Collector Summary",
               "",
-              f"- **trigger_event**: `{event_name}` (`cron: \"23 * * * *\"` + manual `workflow_dispatch`)",
+              f"- **trigger_event**: `{event_name}` (`cron: \"27 * * * *\"` + manual `workflow_dispatch`)",
               f"- **retrieved_at_utc**: `{col.get('retrieved_at_utc')}`",
               f"- **accepted_for_upsert**: `{col.get('accepted_for_upsert')}` / 6",
               f"- **upsert**: inserted=`{up.get('inserted')}`, deduplicated=`{up.get('deduplicated')}`, conflicts=`{up.get('conflicting_redeliveries')}`, rejected=`{up.get('rejected')}`",

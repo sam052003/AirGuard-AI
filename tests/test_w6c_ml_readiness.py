@@ -1360,6 +1360,96 @@ class W6cModelReadinessTests(unittest.TestCase):
                     self.assertEqual(rep["overall_outcome"], "failed", msg=label)
                     self.assertFalse(rep["ml_live_verified"], msg=label)
 
+    def test_w6c_smoke_agent_conservative_mae_tie_passes_while_real_degradations_stay_degraded(self):
+        """G4 真實雲端回歸：Agent 因 +1h/+3h 差異落於 Validation MAE 內而保守回報 ranking_reliable=False / status=partial 時應通過；但過期 AQI、缺 lag_0h、部分暴露覆蓋或超時仍必為 degraded。"""
+        with patch.dict("os.environ", {"MOENV_API_KEY": "OFFLINE_TEST_KEY", "AIRGUARD_LLM_API_KEY": ""}, clear=False):
+            api = self._build_fresh_live_app_for_smoke()
+            base_req = self._build_requester_for_app(api, self.w6c_smoke)
+
+            def _make_agent_mut_req(mut_fn):
+                def _req(method: str, url: str, payload: Mapping[str, Any] | None, timeout: float):
+                    resp = base_req(method, url, payload, timeout)
+                    if "/api/v1/agent/query" in url and resp.status_code == 200:
+                        body = json.loads(resp.body_text)
+                        mut_fn(body)
+                        resp.body_text = json.dumps(body, ensure_ascii=False)
+                    return resp
+                return _req
+
+            # 1) 正例：純粹因 interpreted_request.ranking_reliable=False 設 status="partial"（新鮮 AQI、>=2 預測、完整暴露、verification.passed=True、無降級限制）
+            def _mut_valid_tie(b: dict[str, Any]) -> None:
+                b["status"] = "partial"
+                interp = b.setdefault("interpreted_request", {})
+                interp["ranking_reliable"] = False
+                interp["freshness_warnings"] = []
+                interp["delayed_missing_lag_0h"] = False
+                b["limitations"] = [
+                    "候選時段缺乏完整證據或差異落於模型誤差範圍內（ranking_reliable=false），不強制排序。"
+                ]
+
+            rep_tie = self.w6c_smoke.run_w6c_live_ml_smoke(
+                base_url="https://air-guard-ai-mu.vercel.app",
+                station_id=SYNTH_STATION_ID,
+                expected_model_version=self.bundle_meta["model_version"],
+                allow_synthetic_model_version=True,
+                requester=_make_agent_mut_req(_mut_valid_tie),
+                now_utc=FIXED_NOW_UTC,
+            )
+            self.assertEqual(rep_tie["overall_outcome"], "passed", msg=json.dumps(rep_tie, ensure_ascii=False))
+            self.assertTrue(rep_tie["ml_live_verified"])
+            ag_case = next(c for c in rep_tie["cases"] if c["case_id"] == "W6C_LIVE_AGENT_QUERY")
+            self.assertEqual(ag_case["outcome"], "passed")
+            self.assertTrue(ag_case["excerpt"]["conservative_tie_within_mae"])
+
+            # 2) 負例：以下四種真實降級情境即使 ranking_reliable=False 仍必判 degraded 且 ml_live_verified=False
+            degrade_mutations: list[tuple[str, Any]] = [
+                (
+                    "stale_aqi",
+                    lambda b: (
+                        _mut_valid_tie(b),
+                        b["official_aqi"].__setitem__("freshness_status", "stale"),
+                    ),
+                ),
+                (
+                    "delayed_missing_lag_0h",
+                    lambda b: (
+                        _mut_valid_tie(b),
+                        b.setdefault("interpreted_request", {}).__setitem__("delayed_missing_lag_0h", True),
+                    ),
+                ),
+                (
+                    "partial_exposure_coverage",
+                    lambda b: (
+                        _mut_valid_tie(b),
+                        b.__setitem__(
+                            "exposure_estimate",
+                            {"status": "partial", "coverage_ratio": 0.5, "exposure_index_ug_h_m3": 10.0},
+                        ),
+                    ),
+                ),
+                (
+                    "request_timeout_limitation",
+                    lambda b: (
+                        _mut_valid_tie(b),
+                        b["limitations"].append("整體請求已達時間上限（request_timeout）"),
+                    ),
+                ),
+            ]
+            for label, mut_fn in degrade_mutations:
+                with self.subTest(agent_degrade=label):
+                    rep_deg = self.w6c_smoke.run_w6c_live_ml_smoke(
+                        base_url="https://air-guard-ai-mu.vercel.app",
+                        station_id=SYNTH_STATION_ID,
+                        expected_model_version=self.bundle_meta["model_version"],
+                        allow_synthetic_model_version=True,
+                        requester=_make_agent_mut_req(mut_fn),
+                        now_utc=FIXED_NOW_UTC,
+                    )
+                    self.assertEqual(rep_deg["overall_outcome"], "degraded", msg=label)
+                    self.assertFalse(rep_deg["ml_live_verified"], msg=label)
+                    ag_c = next(c for c in rep_deg["cases"] if c["case_id"] == "W6C_LIVE_AGENT_QUERY")
+                    self.assertEqual(ag_c["outcome"], "degraded", msg=label)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,8 @@
 # AirGuard AI｜W6-RealML-G4 Full Live ML 整合與上線操作書
 
 **對應 Issue**：`#40`（W6c2b2b-Release｜Production Release HOLD）、`#45`（G1）、`#48`（G2）、`#50`（G3）  
-**最後更新**：2026-12-25  
-**目前階段**：**`G4_INTEGRATION_READY_PENDING_G3_WARMUP_AND_OWNER_CLOUD_AUTH`**
+**最後更新**：2026-12-26（`main` `88f82a1` ＋ 隔離 Canary `dpl_CqszM1kTvEqdzM68B9wMjzRFJCRg` 7/7 實測）  
+**目前階段**：**`G4_CANARY_7OF7_AND_HMAC_PASSED_PENDING_SCHEDULE_AND_OWNER_CUTOVER`**
 
 ---
 
@@ -10,13 +10,13 @@
 
 | Gate / Phase | 狀態 | 實測證據與剩餘門檻 |
 |---|---|---|
-| **G1｜真實 18 模型 Linux Py3.12 Parity** | **`passed`**（短期資產待清理） | Private Run `51063903844`（`18/18`、`max_abs_diff_ug_m3=0.0`、`nvidia_cuda_mib=0.0`、`cold_load_ms=462.56`）。本機已核對 `models/w3_taichung6_selected18/` 18 檔 SHA256 與三組 Manifest SHA 全數通過（`verify_canary_bundle_before_load=PASS`）。**短期 Release `w3-g1-parity-20261222` 清理期限 `2026-12-29`**；在永久私有模型儲存就緒前，不得刪除唯一線上副本（本機保有完整 54＋18 檔原始備份）。 |
-| **G2｜隔離 Vercel ML Canary（18/18）** | **`accepted`** | `airguard-w3-ml-canary`（`prj_pEg3Da7EuTTFwWIhxHFXbNM014Ll`、`dpl_C5JwY72G3Gp9FtkkJkr3998Ekc1J` READY，最佳化前 `244.11 MB` / Lambda `47.10 MiB`、`18/18` 推論 PASS）。 |
-| **Phase A（G3）｜Neon 逐時資料與 42 維特徵** | **`in_progress_warmup`** | PR #57（`afaeed19bdb9f8f49fbd20b7e6178cdb55cae411`）已合併啟用每小時 `:20 UTC` 排程；首次真實收集 Run `51778009920`（`2026-12-25 11:29 UTC`）`6/6` 站插入成功、`freshness_lag_hours=0.501h`、`blocked_warmup`（`1/6` 筆）。預計再經 **5 次 `:20 UTC` 排程（約 5 小時）** 累積滿 `valid_history_24h >= 6` 並達成 `ready_with_missing_long_lags`（滿 7 天達 `ready_full_lags`）。 |
-| **Phase B｜G4 永久私有模型交付** | **`passed_on_isolated_canary`** | 已於 Hobby `$0` Private Blob Store `store_6rjozj7KUJf091XU`（`airguard-w3-g4-private-models`、`access=private`、`iad1`）上傳 `w3_taichung6_selected18.tar.gz`（`13,175,415 bytes`、`sha256=3cc9fd30bf6e23a3bf5164a133e9cd7c7c2cc065ae009185937764086f567f16`），實測未授權 GET 回 `403`、授權 GET 回 `200` 且 SHA256 精確相符。隔離 Canary 部署 `dpl_23EyuWvi8L2JVWo4Ed9nPgRNYviN`（`0f83ce3`）已實測 `delivery_source=vercel_private_blob`、`blob_token_mode=vercel_rw_token_get_only_fallback`、`cold_download_ms=135.48ms`、`18/18` 真實推論 `HTTP 200`、`peak_rss_mib=229.08`、`nvidia_cuda_mib=0.0`。 |
-| **Phase C｜Neon `airguard_api_reader` Pooled TLS 整合** | **`code_ready_pending_owner_reader_setup`** | `canary/` 已新增 `psycopg[binary]==3.3.6` 並接入 `create_hourly_store_from_env(default_auto_migrate=False)`；新增 [scripts/w6_realml_g4_neon_reader_setup.py](../scripts/w6_realml_g4_neon_reader_setup.py) 專責首次安全建立隔離 Canary `airguard_api_reader` Pooled TLS（`-pooler`）Sensitive Env（唯讀四項探針全拒、既有 `AIRGUARD_DATABASE_URL` 預檢 Fail-Closed、非破壞性歸屬清理）。 |
-| **Phase D｜6 站端到端＋7-Case Live ML Smoke** | **`offline_verified_cloud_pending`** | 離線完整 6 站端到端測試＋7-Case `w6c_live_ml_smoke.py` 全數通過；雲端隔離 Canary 實測待 Phase A 暖機達 6 筆＋Phase B/C 憑證配置後執行。 |
-| **Phase E / F｜Production 切流與最終驗收** | **`HOLD`（待 Owner 核准）** | 既有 Lite Production（`air-guard-ai`、`air-guard-ai-pm7m`）目前零異動；須於隔離 Canary 通過 7-Case Live ML Smoke 後，由 Owner 獨立授權切流。 |
+| **G1｜真實 18 模型 Linux Py3.12 Parity** | **`passed`**（短期資產待清理） | Private Run `51063903844`（`18/18`、`max_abs_diff_ug_m3=0.0`、`nvidia_cuda_mib=0.0`、`cold_load_ms=462.56`）。**短期 Release `w3-g1-parity-20261222` 清理期限 `2026-12-29`**；本機保有完整 54＋18 檔原始備份。 |
+| **G2｜隔離 Vercel ML Canary（18/18）** | **`accepted`** | `airguard-w3-ml-canary`（`prj_pEg3Da7EuTTFwWIhxHFXbNM014Ll`），最新隔離部署 `dpl_CqszM1kTvEqdzM68B9wMjzRFJCRg` READY（`18/18` 推論 PASS、`peak_rss=228.88 MiB`、`nvidia_cuda_mib=0.0`）。 |
+| **Phase A（G3）｜Neon 逐時資料與 42 維特徵** | **資料 `passed`（`6/6 ready_full_lags`）；`event=schedule` `pending_verification`** | Run `51826609116`（官方 `AQX_P_488` 回補 `786` 筆，零衝突）＋ Run `51834537598`（`19:00Z` `AQX_P_432`，`allow_cold_start_warmup=false` 綠燈）使臺中六站 `28,29,30,31,32,88` 全數達 `valid_history_24h=6`、`freshness_lag_hours=0.207h`、`fused_slots_returned=136`、`lags_present=[0,1,3,48,168]`、`long_lags_missing=[]`、`ml_history_ready=true`。原 Workflow ID `464857999` 歷經 7 小時與 `disable -> enable` 仍 `event=schedule=0`，已改以新檔名 `.github/workflows/w6-realml-g3-hourly-collector-cron.yml`（`cron: "27 * * * *"`）待合併後獨立驗證真實自動排程觸發。 |
+| **Phase B｜G4 永久私有模型交付** | **`passed_on_isolated_canary`** | 已於 Hobby `$0` Private Blob Store `store_6rjozj7KUJf091XU`（`airguard-w3-g4-private-models`、`access=private`、`iad1`）上傳 `w3_taichung6_selected18.tar.gz`（`13,175,415 bytes`、`sha256=3cc9fd30bf6e23a3bf5164a133e9cd7c7c2cc065ae009185937764086f567f16`），實測未授權 GET 回 `403`、授權 GET 回 `200` 且 SHA256 精確相符。隔離 Canary 部署 `dpl_CqszM1kTvEqdzM68B9wMjzRFJCRg`（`88f82a1`）實測 `delivery_source=vercel_private_blob`、`cold_download_ms=128.08ms`、`18/18` 真實推論 `HTTP 200`、`peak_rss_mib=228.16–229.36`、`nvidia_cuda_mib=0.0`。 |
+| **Phase C｜Neon `airguard_api_reader` Pooled TLS 整合** | **`passed_on_isolated_canary`** | 已透過 [scripts/w6_realml_g4_neon_reader_setup.py](../scripts/w6_realml_g4_neon_reader_setup.py) 與 [scripts/w6_realml_g4_moenv_canary_setup.py](../scripts/w6_realml_g4_moenv_canary_setup.py) 安全交付 Sensitive Env；並經 PR #63 修正 Neon PgBouncer 交易內 `set_config('statement_timeout', %s, true)` 與 `prepare_threshold=None`。隔離 Canary 實測 `hourly_store_configured=true`、`hourly_store_status="ready_full_lags"`、`hourly_history_fresh_verified=true`、`moenv_ready=true`、`ml_runtime_ready=true`。 |
+| **Phase D｜6 站端到端＋7-Case Live ML Smoke＋HMAC Attestation** | **`passed_on_isolated_canary`** | 2026-12-25T19:33Z 對隔離 Canary `dpl_CqszM1kTvEqdzM68B9wMjzRFJCRg`（`https://airguard-w3-ml-canary-77xkg1r10-cwa-weather-project.vercel.app`）執行真實雲端 `scripts/w6c_live_ml_smoke.py` 達成 **7/7 PASS（`overall_outcome="passed"`, `ml_live_verified=true`）**；臺中六站 `28/29/30/31/32/88` `+1h/+3h/+6h` 預測、1h 活動估算（`coverage=1.0`）、W4 Rule-only Agent（`verification.passed=true`）與 Synthetic/Live 隔離全過；部署綁定 HMAC 憑證（`w6c.live_ml_smoke_attestation.v1`、`smoke_report_sha256=afc10e8c7d9d17f0ee1263661ca44b1438c7baa833a3c3fdca935dbc3c32684b`）正向驗簽 `verified_7case_smoke`，三項負向測試（錯 Deployment ID、篡改簽章、錯 Manifest SHA）皆精確拒收。 |
+| **Phase E / F｜Production 切流與最終驗收** | **`HOLD`（待 `event=schedule` 實測通過＋Owner 核准）** | 既有 Lite Production（`air-guard-ai`、`air-guard-ai-pm7m`）全程零異動；待 PR #65 合併並觀察到至少 1 筆真實 `event=schedule` 執行後，方具 Production Release Candidate Ready 條件，並由 Owner 獨立決定是否切流。 |
 
 ---
 

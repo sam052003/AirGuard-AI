@@ -976,9 +976,44 @@ def run_w6c_live_ml_smoke(
                     if len(ag_forecasts) < 2:
                         d_ag.append(f"Agent 正例預期至少 2 筆預測，實測 {len(ag_forecasts)}")
 
+                # 依 PR #56 保守安全契約：當 +1h/+3h 預測差異落於 Validation MAE 內時，
+                # orchestrator 於 interpreted_request.ranking_reliable 標記 False 並將 Agent status 設為 "partial"；
+                # 此屬正確保守平手而非上游過期／缺資料降級。僅在全部嚴格條件同時成立時才視為正例通過，
+                # 任何過期 AQI、缺 lag_0h、freshness_warnings 非空、部分暴露覆蓋或超時仍嚴格歸類為 degraded。
+                ag_exp = b_ag.get("exposure_estimate") if isinstance(b_ag.get("exposure_estimate"), Mapping) else None
+                ag_guid = b_ag.get("official_guidance") if isinstance(b_ag.get("official_guidance"), Mapping) else None
+                ag_interp = b_ag.get("interpreted_request") if isinstance(b_ag.get("interpreted_request"), Mapping) else {}
+                ag_fresh_warns = ag_interp.get("freshness_warnings")
+                ag_ranking_reliable = ag_interp.get("ranking_reliable")
+                _degrade_markers = ("request_timeout", "不可用", "低於推論最低門檻", "超出", "過期", "stale", "攔截", "缺少當小時 lag_0h")
+                is_valid_conservative_tie = (
+                    r_ag.status_code == 200
+                    and ag_status == "partial"
+                    and ver.get("passed") is True
+                    and ag_aqi is not None
+                    and ag_aqi.get("freshness_status") == "current"
+                    and ag_aqi.get("published_at_utc") is not None
+                    and (ag_guid is None or ag_guid.get("status") == "ok")
+                    and len(ag_forecasts) >= 2
+                    and ag_interp.get("delayed_missing_lag_0h") is not True
+                    and (not ag_fresh_warns)
+                    and (
+                        ag_exp is None
+                        or (
+                            ag_exp.get("status") == "ok"
+                            and ag_exp.get("coverage_ratio") == 1.0
+                            and ag_exp.get("exposure_index_ug_h_m3") is not None
+                        )
+                    )
+                    and ag_ranking_reliable is False
+                    and not any(any(m in str(lim) for m in _degrade_markers) for lim in ag_lims)
+                )
+
                 if d_ag:
                     ag_outcome = "failed"
-                elif r_ag.status_code == 200 and ag_status == "ok" and len(ag_forecasts) >= 2:
+                elif r_ag.status_code == 200 and (
+                    (ag_status == "ok" and len(ag_forecasts) >= 2) or is_valid_conservative_tie
+                ):
                     ag_outcome = "passed"
                     live_agent_passed = True
                 elif r_ag.status_code in {200, 503} and ag_status in {"partial", "unavailable"}:
@@ -1005,6 +1040,8 @@ def run_w6c_live_ml_smoke(
                             "verification_passed": ver.get("passed"),
                             "forecasts_count": len(b_ag.get("forecasts") or []),
                             "tools_called": len(b_ag.get("tool_trace") or []),
+                            "ranking_reliable": ag_ranking_reliable,
+                            "conservative_tie_within_mae": bool(is_valid_conservative_tie),
                         },
                         diagnostics=d_ag,
                     )

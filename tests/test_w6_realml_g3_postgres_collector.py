@@ -447,10 +447,10 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
             if not s.startswith("#"):
                 self.assertNotRegex(s, r"^schedule\s*:")
 
-        # 正式 .github/workflows/ 下，除經授權之 w6-realml-g3-hourly-collector.yml（固定 :20 UTC）外，不可有任何 schedule:
+        # 正式 .github/workflows/ 下，除經授權之 w6-realml-g3-hourly-collector-cron.yml（固定 :27 UTC）外，不可有任何 schedule:
         wf_dir = REPO_ROOT / ".github" / "workflows"
         for wf_file in wf_dir.glob("*.yml"):
-            if wf_file.name == "w6-realml-g3-hourly-collector.yml":
+            if wf_file.name == "w6-realml-g3-hourly-collector-cron.yml":
                 continue
             for line in wf_file.read_text(encoding="utf-8").splitlines():
                 s = line.strip()
@@ -626,13 +626,14 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
         self.assertEqual(safe_line, "ERROR: HourlyStoreUnavailableError:hourly_store_unavailable")
         self.assertNotIn("raw_untrusted", safe_line)
 
-    def test_hourly_g3_collector_workflow_security_and_exact_23_utc_cron_contract(self) -> None:
-        """G3 Phase 2：正式 `.github/workflows/w6-realml-g3-hourly-collector.yml` 僅允許精確單一離峰 `23 * * * *` 排程＋手動觸發、零輸入注入與強制 Direct TLS。"""
-        wf_path = REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector.yml"
+    def test_hourly_g3_collector_workflow_security_and_exact_27_utc_cron_contract(self) -> None:
+        """G3 Phase 2：正式 `.github/workflows/w6-realml-g3-hourly-collector-cron.yml` 僅允許精確單一離峰 `27 * * * *` 排程＋手動觸發、零輸入注入與強制 Direct TLS。"""
+        wf_path = REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector-cron.yml"
         self.assertTrue(wf_path.is_file(), "缺少 G3 逐時收集工作流")
+        self.assertFalse((REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector.yml").exists(), "舊檔應已更名以避免雙排程")
         wf_text = wf_path.read_text(encoding="utf-8")
 
-        # 1) 觸發器嚴格限制：僅允許 workflow_dispatch 與單一每小時 :23 UTC 離峰 schedule（禁止加倍 Cron 與 push/pull_request/workflow_run）
+        # 1) 觸發器嚴格限制：僅允許 workflow_dispatch 與單一每小時 :27 UTC 離峰 schedule（禁止加倍 Cron 與 push/pull_request/workflow_run）
         self.assertIn("workflow_dispatch:", wf_text)
         self.assertIn("schedule:", wf_text)
         cron_lines = [
@@ -640,7 +641,7 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
             for line in wf_text.splitlines()
             if line.strip().startswith("- cron:")
         ]
-        self.assertEqual(cron_lines, ['- cron: "23 * * * *"'])
+        self.assertEqual(cron_lines, ['- cron: "27 * * * *"'])
         for line in wf_text.splitlines():
             s = line.strip()
             if not s.startswith("#"):
@@ -922,7 +923,7 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
             store.close()
 
         # Workflow 安全契約：backfill_p488_live 預設 false、僅限 workflow_dispatch、不改變單一 cron
-        wf_text = (REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector.yml").read_text(encoding="utf-8")
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector-cron.yml").read_text(encoding="utf-8")
         self.assertIn("backfill_p488_live:", wf_text)
         self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.backfill_p488_live == true", wf_text)
         self.assertIn("--mode backfill-p488", wf_text)
