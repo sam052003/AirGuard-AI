@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import io
 import json
 import sys
+import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -19,29 +21,27 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.w6_realml_g3_neon_collector_setup import (  # noqa: E402
-    DEFAULT_EXPECTED_BRANCH_ID,
-    DEFAULT_EXPECTED_DATABASE,
-    DEFAULT_EXPECTED_PROJECT_ID,
-    DEFAULT_GITHUB_REPO,
+    APPROVED_GITHUB_REPO,
+    APPROVED_NEON_BRANCH_ID,
+    APPROVED_NEON_DATABASE,
+    APPROVED_NEON_ENDPOINT_ID,
+    APPROVED_NEON_PROJECT_ID,
     EXPECTED_OWNER_ROLE,
     EXPECTED_ROLES,
     EXPECTED_TABLES,
     NeonSetupValidationError,
     TARGET_COLLECTOR_ROLE,
     TARGET_GITHUB_SECRET_NAME,
-    _hsalsa20,
-    _poly1305_mac_pure,
-    _x25519_public_from_private_pure,
-    _x25519_scalar_mult_pure,
-    _xsalsa20_poly1305_decrypt,
-    _xsalsa20_poly1305_encrypt,
     assert_report_contains_no_secrets,
     audit_neon_schema_and_roles,
     build_collector_direct_dsn,
-    crypto_box_seal,
-    crypto_box_seal_open,
+    decode_and_validate_github_public_key,
+    encrypt_secret_with_pynacl,
+    fetch_github_secret_public_key,
     generate_collector_password,
     main as setup_cli_main,
+    require_pynacl_sealed_box,
+    rollback_collector_password_to_null,
     rotate_collector_password_only,
     run_neon_collector_setup,
     upsert_encrypted_github_secret,
@@ -49,10 +49,46 @@ from scripts.w6_realml_g3_neon_collector_setup import (  # noqa: E402
     verify_collector_connection_and_ddl_blocked,
 )
 
+HAS_REAL_PYNACL = (
+    importlib.util.find_spec("nacl") is not None
+    and importlib.util.find_spec("nacl.public") is not None
+)
+
 FAKE_OWNER_PW = "TestOwnerPassOnly_NotReal_99887766"
-FAKE_DIRECT_HOST = "ep-unit-test-123456.us-east-1.aws.neon.tech"
-FAKE_POOLER_HOST = "ep-unit-test-123456-pooler.us-east-1.aws.neon.tech"
+FAKE_DIRECT_HOST = f"{APPROVED_NEON_ENDPOINT_ID}.us-east-1.aws.neon.tech"
+FAKE_POOLER_HOST = f"{APPROVED_NEON_ENDPOINT_ID}-pooler.us-east-1.aws.neon.tech"
+FAKE_WRONG_EP_HOST = "ep-other-compute-999999.us-east-1.aws.neon.tech"
+FAKE_ALIAS_HOST = "custom-alias.neon.tech"
 FAKE_OWNER_DIRECT_DSN = f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=require"
+FAKE_32B_PK_B64 = base64.b64encode(bytes(range(32))).decode("ascii")
+
+
+def _make_stub_nacl_modules(*, fail_encrypt: bool = False) -> dict[str, Any]:
+    """建立僅供無 PyNaCl 離線 CI 驗證 SealedBox 呼叫契約之 stub 模組（絕不當成正式加密實作）。"""
+    nacl_mod = types.ModuleType("nacl")
+    nacl_pub = types.ModuleType("nacl.public")
+
+    class _StubPublicKey:
+        def __init__(self, key_bytes: bytes) -> None:
+            if not isinstance(key_bytes, (bytes, bytearray)) or len(key_bytes) != 32:
+                raise ValueError("public key must be 32 bytes")
+            self.key_bytes = bytes(key_bytes)
+
+    class _StubSealedBox:
+        def __init__(self, pk: _StubPublicKey) -> None:
+            self.pk = pk
+
+        def encrypt(self, plaintext: bytes) -> bytes:
+            if fail_encrypt:
+                raise RuntimeError("simulated_libsodium_encrypt_failure_with_raw_plaintext")
+            # Deterministic 48-byte header + XORed payload (only for stub call-contract tests)
+            mask = self.pk.key_bytes[0] ^ 0x5A
+            return b"S" * 32 + b"T" * 16 + bytes(b ^ mask for b in plaintext)
+
+    nacl_pub.PublicKey = _StubPublicKey  # type: ignore[attr-defined]
+    nacl_pub.SealedBox = _StubSealedBox  # type: ignore[attr-defined]
+    nacl_mod.public = nacl_pub  # type: ignore[attr-defined]
+    return {"nacl": nacl_mod, "nacl.public": nacl_pub}
 
 
 class _FakeCursor:
@@ -69,7 +105,6 @@ class _FakeCursor:
 
     def execute(self, stmt: Any, params: Any = None) -> None:
         text = stmt.as_string(None) if hasattr(stmt, "as_string") and not isinstance(stmt, str) else str(stmt)
-        # Support psycopg.sql.Composed without a live connection
         if hasattr(stmt, "_wrapped"):
             text = repr(stmt)
         self._conn.executed.append((text, params))
@@ -135,10 +170,10 @@ class _FakeConn:
     def __init__(
         self,
         *,
-        db_name: str = DEFAULT_EXPECTED_DATABASE,
+        db_name: str = APPROVED_NEON_DATABASE,
         session_user: str = EXPECTED_OWNER_ROLE,
-        neon_project_id: str | None = DEFAULT_EXPECTED_PROJECT_ID,
-        neon_branch_id: str | None = DEFAULT_EXPECTED_BRANCH_ID,
+        neon_project_id: str | None = APPROVED_NEON_PROJECT_ID,
+        neon_branch_id: str | None = APPROVED_NEON_BRANCH_ID,
         tables: dict[str, str] | None = None,
         migrations: list[dict[str, str]] | None = None,
         roles: tuple[str, ...] = EXPECTED_ROLES,
@@ -204,117 +239,180 @@ class _FakeConn:
         return None
 
 
-class TestW6RealMLG3NeonCollectorSetupCrypto(unittest.TestCase):
-    def test_official_rfc7748_rfc8439_nacl_vectors_and_sealed_box_roundtrip(self) -> None:
-        # 1) RFC 7748 Section 6.1 X25519 Alice/Bob test vector
-        alice_sk = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
-        alice_pk = bytes.fromhex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
-        bob_pk = bytes.fromhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
-        expected_shared = bytes.fromhex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+class TestW6RealMLG3NeonSetupPyNaClCrypto(unittest.TestCase):
+    def test_missing_pynacl_fails_closed_before_any_db_alter_role_or_github_call(self) -> None:
+        """P1 BLOCKER 1：缺少 PyNaCl 時必須 Fail-Closed，絕不退回自製密碼學，亦絕不先執行 ALTER ROLE 或 GitHub API。"""
+        db_calls = [0]
+        gh_calls = [0]
+        with mock.patch.dict(sys.modules, {"nacl": None, "nacl.public": None}):
+            with self.assertRaises(NeonSetupValidationError) as cm_req:
+                require_pynacl_sealed_box()
+            self.assertEqual(cm_req.exception.code, "missing_secure_crypto_dependency")
 
-        self.assertEqual(_x25519_public_from_private_pure(alice_sk), alice_pk)
-        self.assertEqual(_x25519_scalar_mult_pure(alice_sk, bob_pk), expected_shared)
+            with self.assertRaises(NeonSetupValidationError) as cm_run:
+                run_neon_collector_setup(
+                    owner_dsn_raw=FAKE_OWNER_DIRECT_DSN,
+                    confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                    connect_fn=lambda _d: (db_calls.__setitem__(0, db_calls[0] + 1), _FakeConn())[1],
+                    github_token_fn=lambda: "ghp_should_not_be_used_123456",
+                    github_http_fn=lambda *a, **kw: (gh_calls.__setitem__(0, gh_calls[0] + 1), (200, {}))[1],
+                )
+            self.assertEqual(cm_run.exception.code, "missing_secure_crypto_dependency")
+            self.assertEqual(db_calls[0], 0)
+            self.assertEqual(gh_calls[0], 0)
 
-        # 2) RFC 8439 Section 2.5.2 Poly1305 official test vector
-        poly_key = bytes.fromhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
-        poly_msg = b"Cryptographic Forum Research Group"
-        self.assertEqual(_poly1305_mac_pure(poly_key, poly_msg), bytes.fromhex("a8061dc1305136c6c22b8baf0c0127a9"))
+    def test_invalid_github_public_key_and_encryption_failure_rejected_safely(self) -> None:
+        """P1 BLOCKER 1：不合法 Base64／非 32-byte GitHub 公鑰與加密例外必 Fail-Closed 且不洩漏明文。"""
+        for bad_key in ("", "   ", "not!!valid!!base64", base64.b64encode(b"too_short_16byte").decode("ascii"), base64.b64encode(b"x" * 64).decode("ascii")):
+            with self.subTest(bad_key=bad_key[:16]):
+                with self.assertRaises(NeonSetupValidationError) as cm:
+                    decode_and_validate_github_public_key(bad_key)
+                self.assertEqual(cm.exception.code, "github_public_key_invalid")
 
-        # 3) Official NaCl crypto_box_beforenm + crypto_box_afternm test vector
-        beforenm = _hsalsa20(expected_shared, b"\x00" * 16)
-        self.assertEqual(beforenm, bytes.fromhex("1b27556473e985d462cd51197a9a46c76009549eac6474f206c4ee0844f68389"))
-        nonce24 = bytes.fromhex("69696ee955b62b73cd62bda875fc73d68219e0036b7a0b37")
-        pt = bytes.fromhex(
-            "be075fc53c81f2d5cf141316ebeb0c7b5228c52a4c62cbd44b66849b64244ffce5ecbaaf33bd751a1ac728d45e6c61296cdc3c01233561f41db66cce314adb310e3be8250c46f06dceea3a7fa1348057e2f6556ad6b1318a024a838f21af1fde048977eb48f59ffd4924ca1c60902e52f0a089bc76897040e082f937763848645e0705"
-        )
-        expected_box = bytes.fromhex(
-            "f3ffc7703f9400e52a7dfb4b3d3305d98e993b9f48681273c29650ba32fc76ce48332ea7164d96a4476fb8c531a1186ac0dfc17c98dce87b4da7f011ec48c97271d2c20f9b928fe2270d6fb863d51738b48eeee314a7cc8ab932164548e526ae90224368517acfeabd6bb3732bc0e9da99832b61ca01b6de56244a9e88d5f9b37973f622a43d14a6599b1f654cb45a74e355a5"
-        )
-        self.assertEqual(_xsalsa20_poly1305_encrypt(pt, nonce24, beforenm), expected_box)
-        self.assertEqual(_xsalsa20_poly1305_decrypt(expected_box, nonce24, beforenm), pt)
+        # 模擬 PyNaCl 加密內部失敗 -> 固定錯誤碼 secret_encryption_failed，絕不洩漏明文或內部例外細節
+        with mock.patch.dict(sys.modules, _make_stub_nacl_modules(fail_encrypt=True)):
+            secret_val = "SuperSecretCollectorDsn_DoNotLeak"
+            with self.assertRaises(NeonSetupValidationError) as cm_enc:
+                encrypt_secret_with_pynacl(secret_val, FAKE_32B_PK_B64)
+            self.assertEqual(cm_enc.exception.code, "secret_encryption_failed")
+            self.assertNotIn(secret_val, str(cm_enc.exception))
+            self.assertNotIn("simulated_libsodium", str(cm_enc.exception))
 
-        # 4) Sealed box round-trip (both default backend & forced pure-Python backend) + tamper detection
-        recip_sk = bytes.fromhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
-        recip_pk = _x25519_public_from_private_pure(recip_sk)
-        secret_msg = b"postgresql://airguard_collector:TestRandomPw@ep-demo.us-east-1.aws.neon.tech/neondb?sslmode=require"
-        for force_pure in (False, True):
-            sealed = crypto_box_seal(secret_msg, recip_pk, force_pure_python=force_pure)
-            self.assertEqual(len(sealed), 32 + 16 + len(secret_msg))
-            self.assertEqual(crypto_box_seal_open(sealed, recip_sk), secret_msg)
-            tampered = sealed[:-1] + bytes([sealed[-1] ^ 0x01])
-            with self.assertRaises(ValueError):
-                crypto_box_seal_open(tampered, recip_sk)
+        # 預檢階段收到無效 GitHub 公鑰 -> 不得觸發任何 DB 連線或 ALTER ROLE
+        db_calls = [0]
+        with mock.patch.dict(sys.modules, _make_stub_nacl_modules()):
+            with self.assertRaises(NeonSetupValidationError) as cm_bad_pk:
+                run_neon_collector_setup(
+                    owner_dsn_raw=FAKE_OWNER_DIRECT_DSN,
+                    confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                    connect_fn=lambda _d: (db_calls.__setitem__(0, db_calls[0] + 1), _FakeConn())[1],
+                    github_token_fn=lambda: "ghp_testtoken1234567890",
+                    github_http_fn=lambda m, u, **kw: (200, {"key_id": "k1", "key": "not_base64!!"}),
+                )
+            self.assertEqual(cm_bad_pk.exception.code, "github_public_key_invalid")
+            self.assertEqual(db_calls[0], 0)
+
+    @unittest.skipUnless(HAS_REAL_PYNACL, "PyNaCl 未安裝於目前執行環境（於 postgres-store-tests CI 及本機 requirements-g3-setup.txt 執行）")
+    def test_real_pynacl_sealed_box_roundtrip_against_github_public_key_format(self) -> None:
+        """P1 BLOCKER 1：使用真實 PyNaCl / libsodium SealedBox 驗證 GitHub 32-byte Base64 公鑰格式加密解密往返。"""
+        from nacl.public import PrivateKey, SealedBox  # type: ignore[import-not-found]
+
+        recip_sk = PrivateKey.generate()
+        gh_pk_b64 = base64.b64encode(bytes(recip_sk.public_key)).decode("ascii")
+        sample_dsn = f"postgresql://airguard_collector:TestRandom43CharPw_1234567890@{FAKE_DIRECT_HOST}/neondb?sslmode=require"
+
+        encrypted_b64 = encrypt_secret_with_pynacl(sample_dsn, gh_pk_b64)
+        decrypted = SealedBox(recip_sk).decrypt(base64.b64decode(encrypted_b64)).decode("utf-8")
+        self.assertEqual(decrypted, sample_dsn)
+
+    def test_isolated_g3_setup_requirements_never_pollutes_lite_production(self) -> None:
+        """P1 BLOCKER 1：PyNaCl 僅鎖定於隔離 requirements-g3-setup.txt，絕不污染根目錄 Lite pyproject.toml 或 requirements.lock.txt。"""
+        g3_req = (REPO_ROOT / "requirements-g3-setup.txt").read_text(encoding="utf-8")
+        self.assertIn("PyNaCl==1.6.2", g3_req)
+        self.assertIn("psycopg[binary]==3.3.6", g3_req)
+
+        pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8").lower()
+        lock_text = (REPO_ROOT / "requirements.lock.txt").read_text(encoding="utf-8").lower()
+        self.assertNotIn("pynacl", pyproject_text)
+        self.assertNotIn("pynacl", lock_text)
 
 
 class TestW6RealMLG3NeonCollectorSetupNegativeMatrix(unittest.TestCase):
-    def test_rejects_no_tls_insecure_tls_pooler_non_neon_wrong_db_wrong_role_and_wrong_endpoint(self) -> None:
+    def test_rejects_missing_endpoint_alias_wrong_endpoint_pooler_no_tls_wrong_db_and_wrong_role(self) -> None:
+        """P1 BLOCKER 2：強制鎖定核准 Endpoint ID，拒絕缺端點、錯端點、別名主機、Pooler、無 TLS、非 Neon、錯資料庫與錯角色。"""
         cases = [
-            # 無 sslmode（未明確啟用 TLS）
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb", "insecure_tls_rejected", None),
-            # sslmode=disable / allow / prefer
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=disable", "insecure_tls_rejected", None),
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=prefer", "insecure_tls_rejected", None),
-            # Neon Pooler 必須拒絕（不可靜默覆寫）
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_POOLER_HOST}/neondb?sslmode=require", "neon_pooler_disallowed_require_direct_tls", None),
+            # 缺／空白 expected_endpoint_id 不可略過
+            (FAKE_OWNER_DIRECT_DSN, "expected_endpoint_id_required", ""),
+            (FAKE_OWNER_DIRECT_DSN, "expected_endpoint_id_required", "   "),
+            # 無 sslmode（未明確啟用 TLS）與不安全 sslmode
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb", "insecure_tls_rejected", APPROVED_NEON_ENDPOINT_ID),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=disable", "insecure_tls_rejected", APPROVED_NEON_ENDPOINT_ID),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=prefer", "insecure_tls_rejected", APPROVED_NEON_ENDPOINT_ID),
+            # Neon Pooler 必須拒絕
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_POOLER_HOST}/neondb?sslmode=require", "neon_pooler_disallowed_require_direct_tls", APPROVED_NEON_ENDPOINT_ID),
             # 非 Neon 主機與本機
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@db.example.com:5432/neondb?sslmode=require", "non_neon_host_rejected", None),
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@127.0.0.1:5432/neondb?sslmode=require", "non_neon_host_rejected", None),
-            # 錯誤資料庫名稱
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/wrong_db?sslmode=require", "unexpected_database_name", None),
-            # 錯誤擁有者角色
-            (f"postgresql://airguard_collector:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=require", "unexpected_owner_role", None),
-            (f"postgresql://postgres:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=require", "unexpected_owner_role", None),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@db.example.com:5432/neondb?sslmode=require", "non_neon_host_rejected", APPROVED_NEON_ENDPOINT_ID),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@127.0.0.1:5432/neondb?sslmode=require", "non_neon_host_rejected", APPROVED_NEON_ENDPOINT_ID),
+            # 錯誤 Compute Endpoint ID 與別名 URL
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_WRONG_EP_HOST}/neondb?sslmode=require", "unexpected_neon_endpoint_id", APPROVED_NEON_ENDPOINT_ID),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_ALIAS_HOST}/neondb?sslmode=require", "unexpected_neon_endpoint_id", APPROVED_NEON_ENDPOINT_ID),
+            # 錯誤資料庫名稱與擁有者角色
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/wrong_db?sslmode=require", "unexpected_database_name", APPROVED_NEON_ENDPOINT_ID),
+            (f"postgresql://airguard_collector:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=require", "unexpected_owner_role", APPROVED_NEON_ENDPOINT_ID),
+            (f"postgresql://postgres:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=require", "unexpected_owner_role", APPROVED_NEON_ENDPOINT_ID),
             # 缺密碼
-            (f"postgresql://neondb_owner@{FAKE_DIRECT_HOST}/neondb?sslmode=require", "missing_owner_password", None),
-            # 錯誤 Neon Endpoint ID（鎖定專案端點不符）
-            (FAKE_OWNER_DIRECT_DSN, "unexpected_neon_endpoint_id", "ep-other-project-999"),
+            (f"postgresql://neondb_owner@{FAKE_DIRECT_HOST}/neondb?sslmode=require", "missing_owner_password", APPROVED_NEON_ENDPOINT_ID),
         ]
         for dsn, expected_code, ep_id in cases:
-            with self.subTest(expected_code=expected_code):
+            with self.subTest(expected_code=expected_code, ep_id=ep_id):
                 with self.assertRaises(NeonSetupValidationError) as cm:
                     validate_neon_owner_direct_dsn(dsn, expected_endpoint_id=ep_id)
                 self.assertEqual(cm.exception.code, expected_code)
                 self.assertNotIn(FAKE_OWNER_PW, str(cm.exception))
                 self.assertNotIn(FAKE_DIRECT_HOST, str(cm.exception))
 
-        # 正例：Direct TLS + neondb_owner + neondb + 相符 endpoint ID
+        # 正例：核准 Compute Endpoint + Direct TLS + neondb_owner + neondb
         hardened, meta = validate_neon_owner_direct_dsn(
             FAKE_OWNER_DIRECT_DSN,
-            expected_endpoint_id="ep-unit-test-123456",
+            expected_endpoint_id=APPROVED_NEON_ENDPOINT_ID,
         )
         self.assertEqual(meta["connection_mode"], "neon_direct_tls")
+        self.assertEqual(meta["endpoint_id_verified"], APPROVED_NEON_ENDPOINT_ID)
         self.assertTrue(meta["tls_required"])
         self.assertIn("sslmode=require", hardened)
 
-    def test_rejects_wrong_project_wrong_branch_wrong_table_owner_and_privilege_violations(self) -> None:
-        # 1) 專案確認輸入不符 -> 未連 DB 即阻斷
+    def test_mandatory_neon_project_and_branch_gucs_reject_null_empty_and_mismatch(self) -> None:
+        """P1 BLOCKER 2：neon.project_id 與 neon.branch_id GUC 缺失（NULL）、空字串、空白或不符時一律 Fail-Closed。"""
+        for bad_proj, code in (
+            (None, "missing_neon_project_id_guc"),
+            ("", "missing_neon_project_id_guc"),
+            ("   ", "missing_neon_project_id_guc"),
+            ("other-project-999999", "neon_project_mismatch"),
+        ):
+            with self.subTest(bad_proj=bad_proj):
+                with self.assertRaises(NeonSetupValidationError) as cm:
+                    audit_neon_schema_and_roles(_FakeConn(neon_project_id=bad_proj))
+                self.assertEqual(cm.exception.code, code)
+
+        for bad_branch, code in (
+            (None, "missing_neon_branch_id_guc"),
+            ("", "missing_neon_branch_id_guc"),
+            ("   ", "missing_neon_branch_id_guc"),
+            ("br-wrong-branch-111", "neon_branch_mismatch"),
+        ):
+            with self.subTest(bad_branch=bad_branch):
+                with self.assertRaises(NeonSetupValidationError) as cm:
+                    audit_neon_schema_and_roles(_FakeConn(neon_branch_id=bad_branch))
+                self.assertEqual(cm.exception.code, code)
+
+        # 未核准之 project / branch / endpoint / repo 參數一律於連線前阻斷
         called = [0]
-        with self.assertRaises(NeonSetupValidationError) as cm_pid:
-            run_neon_collector_setup(
-                owner_dsn_raw=FAKE_OWNER_DIRECT_DSN,
-                confirmed_project_id="wrong-project-00000000",
-                connect_fn=lambda _dsn: called.__setitem__(0, called[0] + 1),
-            )
-        self.assertEqual(cm_pid.exception.code, "project_id_confirmation_mismatch")
+        for kwargs, exp_code in (
+            ({"expected_project_id": "other-project-123456"}, "unapproved_neon_project_id"),
+            ({"expected_branch_id": "br-other-branch-123"}, "unapproved_neon_branch_id"),
+            ({"expected_endpoint_id": ""}, "expected_endpoint_id_required"),
+            ({"expected_endpoint_id": "ep-other-compute-999"}, "unapproved_neon_endpoint_id"),
+            ({"github_repo": "attacker/evil-repo"}, "disallowed_github_repo"),
+            ({"confirmed_project_id": "wrong-confirm-000"}, "project_id_confirmation_mismatch"),
+        ):
+            with self.subTest(exp_code=exp_code):
+                params: dict[str, Any] = {
+                    "owner_dsn_raw": FAKE_OWNER_DIRECT_DSN,
+                    "confirmed_project_id": APPROVED_NEON_PROJECT_ID,
+                    "connect_fn": lambda _d: (called.__setitem__(0, called[0] + 1), _FakeConn())[1],
+                }
+                params.update(kwargs)
+                with self.assertRaises(NeonSetupValidationError) as cm:
+                    run_neon_collector_setup(**params)
+                self.assertEqual(cm.exception.code, exp_code)
         self.assertEqual(called[0], 0)
 
-        # 2) 伺服器回報錯誤 Neon Project ID
-        with self.assertRaises(NeonSetupValidationError) as cm_srv_p:
-            audit_neon_schema_and_roles(_FakeConn(neon_project_id="other-project-999999"))
-        self.assertEqual(cm_srv_p.exception.code, "neon_project_mismatch")
-
-        # 3) 伺服器回報錯誤 Neon Branch ID
-        with self.assertRaises(NeonSetupValidationError) as cm_srv_b:
-            audit_neon_schema_and_roles(_FakeConn(neon_branch_id="br-wrong-branch-111"))
-        self.assertEqual(cm_srv_b.exception.code, "neon_branch_mismatch")
-
-        # 4) 資料表所有權非 neondb_owner -> 拒絕（不更改所有權）
+        # 表所有權錯誤、缺 Migration、缺角色與權限契約違反
         bad_owners = {t: ("airguard_migrator" if t == "hourly_pm25_observations" else EXPECTED_OWNER_ROLE) for t in EXPECTED_TABLES}
         with self.assertRaises(NeonSetupValidationError) as cm_own:
             audit_neon_schema_and_roles(_FakeConn(tables=bad_owners))
         self.assertEqual(cm_own.exception.code, "unexpected_table_owner")
 
-        # 5) 缺少 Migration 或缺少角色
         with self.assertRaises(NeonSetupValidationError) as cm_mig:
             audit_neon_schema_and_roles(_FakeConn(migrations=[]))
         self.assertEqual(cm_mig.exception.code, "missing_expected_migration")
@@ -323,64 +421,56 @@ class TestW6RealMLG3NeonCollectorSetupNegativeMatrix(unittest.TestCase):
             audit_neon_schema_and_roles(_FakeConn(roles=("airguard_collector",)))
         self.assertEqual(cm_role.exception.code, "missing_expected_roles")
 
-        # 6) airguard_collector 意外具 CREATE DDL 權限 -> 拒絕
         conn_coll_ddl = _FakeConn()
         conn_coll_ddl.privileges["airguard_collector"]["schema_create"] = True
         with self.assertRaises(NeonSetupValidationError) as cm_cp:
             audit_neon_schema_and_roles(conn_coll_ddl)
         self.assertEqual(cm_cp.exception.code, "collector_privilege_contract_violation")
 
-        # 7) airguard_api_reader 意外具寫入或稽核表讀取權限 -> 拒絕
         conn_ro_bad = _FakeConn()
         conn_ro_bad.privileges["airguard_api_reader"]["audit_select"] = True
         with self.assertRaises(NeonSetupValidationError) as cm_rp:
             audit_neon_schema_and_roles(conn_ro_bad)
         self.assertEqual(cm_rp.exception.code, "reader_privilege_contract_violation")
 
-    def test_hard_locks_single_role_password_rotation_and_github_secret_name(self) -> None:
+    def test_hard_locks_single_role_and_approved_github_destination(self) -> None:
         conn = _FakeConn()
         pw = generate_collector_password()
         self.assertGreaterEqual(len(pw), 43)
 
-        # 禁止修改任何非 airguard_collector 角色
         for forbidden_role in ("airguard_migrator", "airguard_api_reader", "neondb_owner", "postgres"):
             with self.assertRaises(NeonSetupValidationError) as cm:
                 rotate_collector_password_only(conn, new_password=pw, target_role=forbidden_role)
             self.assertEqual(cm.exception.code, "only_airguard_collector_role_allowed")
+            with self.assertRaises(NeonSetupValidationError) as cm_rb:
+                rollback_collector_password_to_null(conn, target_role=forbidden_role)
+            self.assertEqual(cm_rb.exception.code, "only_airguard_collector_role_allowed")
             with self.assertRaises(NeonSetupValidationError) as cm2:
                 build_collector_direct_dsn(FAKE_OWNER_DIRECT_DSN, pw, target_role=forbidden_role)
             self.assertEqual(cm2.exception.code, "only_airguard_collector_role_allowed")
         self.assertEqual(conn.executed, [])
 
-        # 禁止對 Pooler 或無 TLS 建立 Collector DSN
-        with self.assertRaises(NeonSetupValidationError) as cm_pool:
-            build_collector_direct_dsn(
-                f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_POOLER_HOST}/neondb?sslmode=require",
-                pw,
-            )
-        self.assertEqual(cm_pool.exception.code, "neon_pooler_disallowed_require_direct_tls")
-
-        with self.assertRaises(NeonSetupValidationError) as cm_notls:
-            build_collector_direct_dsn(
-                f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=disable",
-                pw,
-            )
-        self.assertEqual(cm_notls.exception.code, "insecure_tls_rejected")
-
-        # 禁止覆寫其他 GitHub Secret 名稱
         http_calls = [0]
-        with self.assertRaises(NeonSetupValidationError) as cm_sec:
-            upsert_encrypted_github_secret(
-                repo=DEFAULT_GITHUB_REPO,
-                secret_name="MOENV_API_KEY",
-                secret_value="dummy",
-                github_token="ghp_testtoken1234567890",
-                http_fn=lambda *a, **kw: (http_calls.__setitem__(0, http_calls[0] + 1), (200, {}))[1],
-            )
-        self.assertEqual(cm_sec.exception.code, "disallowed_github_secret_name")
+        with mock.patch.dict(sys.modules, _make_stub_nacl_modules()):
+            with self.assertRaises(NeonSetupValidationError) as cm_repo:
+                fetch_github_secret_public_key(
+                    repo="other-owner/other-repo",
+                    github_token="ghp_testtoken1234567890",
+                    http_fn=lambda *a, **kw: (http_calls.__setitem__(0, http_calls[0] + 1), (200, {}))[1],
+                )
+            self.assertEqual(cm_repo.exception.code, "disallowed_github_repo")
+
+            with self.assertRaises(NeonSetupValidationError) as cm_sec:
+                upsert_encrypted_github_secret(
+                    repo=APPROVED_GITHUB_REPO,
+                    secret_name="MOENV_API_KEY",
+                    secret_value="dummy",
+                    github_token="ghp_testtoken1234567890",
+                    http_fn=lambda *a, **kw: (http_calls.__setitem__(0, http_calls[0] + 1), (200, {}))[1],
+                )
+            self.assertEqual(cm_sec.exception.code, "disallowed_github_secret_name")
         self.assertEqual(http_calls[0], 0)
 
-        # 若 Collector 連線實測允許 CREATE TABLE DDL -> 必須 Fail-Closed
         coll_dsn = build_collector_direct_dsn(FAKE_OWNER_DIRECT_DSN, pw)
         with self.assertRaises(NeonSetupValidationError) as cm_ddl:
             verify_collector_connection_and_ddl_blocked(
@@ -389,25 +479,21 @@ class TestW6RealMLG3NeonCollectorSetupNegativeMatrix(unittest.TestCase):
             )
         self.assertEqual(cm_ddl.exception.code, "collector_unexpectedly_allowed_ddl")
 
-    def test_end_to_end_orchestrator_rotates_only_collector_encrypts_secret_and_leaks_nothing(self) -> None:
-        recip_sk = bytes.fromhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
-        recip_pk = _x25519_public_from_private_pure(recip_sk)
+    def test_end_to_end_pynacl_orchestrator_and_safe_rollback_recovery_on_upload_failure(self) -> None:
         fake_gh_token = "ghp_UnitTestSecretToken_1234567890abcdef"
         fixed_coll_pw = "CollectorRandomPw_TestOnly_43Chars_12345678"
 
+        # 1) 成功路徑（使用 PyNaCl stub 驗證端到端編排、單一 ALTER ROLE 與零洩漏）
         owner_conn = _FakeConn(session_user=EXPECTED_OWNER_ROLE)
         collector_conn = _FakeConn(session_user=TARGET_COLLECTOR_ROLE, block_ddl=True, obs_count=0)
-        seen_dsns: list[str] = []
+        captured_put: dict[str, Any] = {}
 
         def _fake_connect(dsn: str) -> _FakeConn:
-            seen_dsns.append(dsn)
             if dsn.startswith("postgresql://neondb_owner:"):
                 return owner_conn
             if dsn.startswith("postgresql://airguard_collector:"):
                 return collector_conn
             raise AssertionError(f"Unexpected connection role: {dsn[:30]}")
-
-        captured_put: dict[str, Any] = {}
 
         def _fake_gh_http(
             method: str,
@@ -417,71 +503,95 @@ class TestW6RealMLG3NeonCollectorSetupNegativeMatrix(unittest.TestCase):
             body: bytes | None = None,
         ) -> tuple[int, dict[str, Any]]:
             self.assertEqual(headers.get("Authorization"), f"Bearer {fake_gh_token}")
+            self.assertIn(f"/repos/{APPROVED_GITHUB_REPO}/actions/secrets/", url)
             if method == "GET" and url.endswith("/actions/secrets/public-key"):
-                return 200, {"key_id": "test-key-001", "key": base64.b64encode(recip_pk).decode("ascii")}
+                return 200, {"key_id": "test-key-001", "key": FAKE_32B_PK_B64}
             if method == "PUT" and url.endswith(f"/actions/secrets/{TARGET_GITHUB_SECRET_NAME}"):
-                captured_put["url"] = url
                 captured_put["payload"] = json.loads((body or b"{}").decode("utf-8"))
                 return 201, {}
             raise AssertionError(f"Unexpected HTTP call: {method} {url}")
 
-        report = run_neon_collector_setup(
-            owner_dsn_raw=FAKE_OWNER_DIRECT_DSN,
-            confirmed_project_id=DEFAULT_EXPECTED_PROJECT_ID,
-            expected_project_id=DEFAULT_EXPECTED_PROJECT_ID,
-            expected_branch_id=DEFAULT_EXPECTED_BRANCH_ID,
-            expected_database=DEFAULT_EXPECTED_DATABASE,
-            expected_endpoint_id="ep-unit-test-123456",
-            connect_fn=_fake_connect,
-            password_generator=lambda: fixed_coll_pw,
-            github_token_fn=lambda: fake_gh_token,
-            github_http_fn=_fake_gh_http,
-        )
+        with mock.patch.dict(sys.modules, _make_stub_nacl_modules()):
+            report = run_neon_collector_setup(
+                owner_dsn_raw=FAKE_OWNER_DIRECT_DSN,
+                confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                connect_fn=_fake_connect,
+                password_generator=lambda: fixed_coll_pw,
+                github_token_fn=lambda: fake_gh_token,
+                github_http_fn=_fake_gh_http,
+            )
 
         self.assertTrue(report["ok"])
         self.assertTrue(report["collector_password_rotated"])
         self.assertEqual(report["target_role_modified"], TARGET_COLLECTOR_ROLE)
         self.assertFalse(report["other_roles_modified"])
-        self.assertFalse(report["audit"]["schema_or_ownership_modified"])
-        self.assertTrue(report["collector_verification"]["collector_ddl_blocked"])
-        self.assertEqual(report["github_secret"]["github_secret_http_status"], 201)
-
-        # 僅有一條 ALTER ROLE，且對象鎖定 airguard_collector（絕無 CREATE TABLE / OWNER TO / 其他角色）
+        self.assertTrue(report["github_secret"]["encrypted_with_pynacl_sealed_box"])
+        self.assertEqual(report["github_secret"]["github_repo"], APPROVED_GITHUB_REPO)
         self.assertEqual(len(owner_conn.mutating_sql), 1)
         self.assertIn("airguard_collector", owner_conn.mutating_sql[0])
-        self.assertNotIn("airguard_migrator", owner_conn.mutating_sql[0])
-        self.assertNotIn("airguard_api_reader", owner_conn.mutating_sql[0])
-        self.assertNotIn("neondb_owner", owner_conn.mutating_sql[0])
+        self.assertEqual(captured_put["payload"]["key_id"], "test-key-001")
 
-        # 解密送往 GitHub Secrets API 的密文，確認內容為精確之 Direct TLS Collector DSN
-        sealed_bytes = base64.b64decode(captured_put["payload"]["encrypted_value"])
-        decrypted_dsn = crypto_box_seal_open(sealed_bytes, recip_sk).decode("utf-8")
-        self.assertIn(f"postgresql://airguard_collector:{fixed_coll_pw}@{FAKE_DIRECT_HOST}/neondb", decrypted_dsn)
-        self.assertIn("sslmode=require", decrypted_dsn)
-        self.assertNotIn("-pooler", decrypted_dsn)
-
-        # 報告全文嚴禁包含任何密碼、DSN、主機或 GitHub Token
         dumped = json.dumps(report, ensure_ascii=False)
         for forbidden in (FAKE_OWNER_PW, fixed_coll_pw, FAKE_DIRECT_HOST, fake_gh_token, "postgresql://"):
             self.assertNotIn(forbidden, dumped)
 
-        # Dry-run 稽核模式：零密碼變更、零 GitHub API 呼叫
+        # 2) 恢復／安全回滾路徑：密碼已輪替，但 GitHub Secret PUT 回 500 -> 自動復原 PASSWORD NULL 且回傳脫敏 recovery 資訊
+        owner_conns_fail: list[_FakeConn] = []
+
+        def _fake_connect_fail(dsn: str) -> _FakeConn:
+            if dsn.startswith("postgresql://neondb_owner:"):
+                c = _FakeConn(session_user=EXPECTED_OWNER_ROLE)
+                owner_conns_fail.append(c)
+                return c
+            return _FakeConn(session_user=TARGET_COLLECTOR_ROLE, block_ddl=True)
+
+        def _fake_gh_put_500(
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str],
+            body: bytes | None = None,
+        ) -> tuple[int, dict[str, Any]]:
+            if method == "GET":
+                return 200, {"key_id": "test-key-001", "key": FAKE_32B_PK_B64}
+            return 500, {}
+
+        with mock.patch.dict(sys.modules, _make_stub_nacl_modules()):
+            with self.assertRaises(NeonSetupValidationError) as cm_rec:
+                run_neon_collector_setup(
+                    owner_dsn_raw=FAKE_OWNER_DIRECT_DSN,
+                    confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                    connect_fn=_fake_connect_fail,
+                    password_generator=lambda: fixed_coll_pw,
+                    github_token_fn=lambda: fake_gh_token,
+                    github_http_fn=_fake_gh_put_500,
+                )
+        self.assertEqual(cm_rec.exception.code, "github_secret_upload_failed")
+        rec = cm_rec.exception.recovery
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertTrue(rec["password_rotated_before_failure"])
+        self.assertTrue(rec["rollback_attempted"])
+        self.assertTrue(rec["rollback_succeeded"])
+        self.assertFalse(rec["remote_secret_confirmed"])
+        # 驗證第二條 owner 連線確實執行了 ALTER ROLE "airguard_collector" WITH PASSWORD NULL
+        self.assertEqual(len(owner_conns_fail), 2)
+        self.assertTrue(any("password null" in s.lower() and "airguard_collector" in s.lower() for s in owner_conns_fail[1].mutating_sql))
+
+        # 3) Dry-run 稽核模式：不需要 PyNaCl 亦不修改密碼、不呼叫 GitHub API
         dry_owner = _FakeConn(session_user=EXPECTED_OWNER_ROLE)
-        dry_gh_calls = [0]
-        dry_rep = run_neon_collector_setup(
-            owner_dsn_raw=FAKE_OWNER_DIRECT_DSN,
-            confirmed_project_id=DEFAULT_EXPECTED_PROJECT_ID,
-            dry_run_audit_only=True,
-            connect_fn=lambda _d: dry_owner,
-            github_http_fn=lambda *a, **kw: (dry_gh_calls.__setitem__(0, dry_gh_calls[0] + 1), (200, {}))[1],
-        )
+        with mock.patch.dict(sys.modules, {"nacl": None, "nacl.public": None}):
+            dry_rep = run_neon_collector_setup(
+                owner_dsn_raw=FAKE_OWNER_DIRECT_DSN,
+                confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                dry_run_audit_only=True,
+                connect_fn=lambda _d: dry_owner,
+            )
         self.assertEqual(dry_rep["mode"], "dry_run_audit_only")
         self.assertFalse(dry_rep["collector_password_rotated"])
         self.assertEqual(dry_owner.mutating_sql, [])
-        self.assertEqual(dry_gh_calls[0], 0)
 
-    def test_leak_detector_cli_exception_redaction_and_static_script_safety(self) -> None:
-        # 1) assert_report_contains_no_secrets 必須攔截密碼、DSN、Neon 主機與 Token
+    def test_leak_detector_cli_redaction_no_custom_crypto_and_static_script_safety(self) -> None:
         for leaky in (
             '{"msg": "leaked TestSecretPw123"}',
             '{"dsn": "postgresql://u:p@h/db"}',
@@ -493,11 +603,11 @@ class TestW6RealMLG3NeonCollectorSetupNegativeMatrix(unittest.TestCase):
             with self.assertRaises(NeonSetupValidationError):
                 assert_report_contains_no_secrets(leaky, forbidden_values=("TestSecretPw123",))
 
-        # 2) CLI 發生未預期例外（訊息內含密碼與主機）時，stderr 絕不可洩露任何敏感字元
+        # CLI 發生例外時絕不洩漏密碼／DSN／主機
         out_buf = io.StringIO()
         err_buf = io.StringIO()
         with (
-            mock.patch("builtins.input", return_value=DEFAULT_EXPECTED_PROJECT_ID),
+            mock.patch("builtins.input", return_value=APPROVED_NEON_PROJECT_ID),
             mock.patch("getpass.getpass", return_value=FAKE_OWNER_DIRECT_DSN),
             mock.patch(
                 "scripts.w6_realml_g3_neon_collector_setup._default_pg_connect",
@@ -506,7 +616,7 @@ class TestW6RealMLG3NeonCollectorSetupNegativeMatrix(unittest.TestCase):
             redirect_stdout(out_buf),
             redirect_stderr(err_buf),
         ):
-            rc = setup_cli_main([])
+            rc = setup_cli_main(["--dry-run-audit-only"])
         self.assertEqual(rc, 1)
         combined = out_buf.getvalue() + "\n" + err_buf.getvalue()
         self.assertIn("unexpected_error:RuntimeError", err_buf.getvalue())
@@ -514,14 +624,17 @@ class TestW6RealMLG3NeonCollectorSetupNegativeMatrix(unittest.TestCase):
         self.assertNotIn(FAKE_DIRECT_HOST, combined)
         self.assertNotIn("postgresql://", combined)
 
-        # 3) CLI 禁止提供明文 --dsn / --password 參數
-        with redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as cm_exit:
-                setup_cli_main(["--dsn", FAKE_OWNER_DIRECT_DSN])
-            self.assertEqual(cm_exit.exception.code, 2)
+        # CLI 禁止 --dsn / --github-repo 覆寫
+        for bad_args in (["--dsn", FAKE_OWNER_DIRECT_DSN], ["--github-repo", "attacker/repo"]):
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm_exit:
+                    setup_cli_main(bad_args)
+                self.assertEqual(cm_exit.exception.code, 2)
 
-        # 4) 公開工具程式碼本身不含任何真實憑證、DSN 或 Neon 實例主機
+        # 靜態稽核：已徹底移除自製密碼學實作，且無任何真實憑證
         script_text = (REPO_ROOT / "scripts" / "w6_realml_g3_neon_collector_setup.py").read_text(encoding="utf-8")
+        for forbidden_crypto in ("_x25519_scalar_mult_pure", "_poly1305_mac_pure", "_salsa20_core", "_hsalsa20"):
+            self.assertNotIn(forbidden_crypto, script_text)
         for pat in (
             r"\bnpg_[A-Za-z0-9_-]{6,}",
             r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{10,}",

@@ -616,6 +616,15 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
         self.assertNotIn(secret_host, combined)
         self.assertNotIn("airguard_collector", combined)
 
+        # 白名單收斂：未列於固定白名單的任意自訂 reason 字串必正規化為 hourly_store_unavailable
+        from airguard.hourly_store import HourlyStoreUnavailableError
+        from scripts.w6c2b_hourly_collector import _format_safe_cli_error
+
+        leaky_exc = HourlyStoreUnavailableError("raw_untrusted_host_or_pw_fragment")
+        safe_line = _format_safe_cli_error(leaky_exc)
+        self.assertEqual(safe_line, "ERROR: HourlyStoreUnavailableError:hourly_store_unavailable")
+        self.assertNotIn("raw_untrusted", safe_line)
+
     def test_manual_only_g3_collector_workflow_security_and_no_schedule_contract(self) -> None:
         """G3 Phase 2：正式 `.github/workflows/w6-realml-g3-hourly-collector.yml` 必須僅限 workflow_dispatch、零 schedule、零輸入注入與強制 Direct TLS。"""
         wf_path = REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector.yml"

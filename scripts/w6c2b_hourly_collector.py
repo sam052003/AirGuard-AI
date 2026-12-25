@@ -37,10 +37,26 @@ from airguard.hourly_store import HourlyStoreUnavailableError  # noqa: E402
 from airguard.moenv import UTC, DataError, FetchError  # noqa: E402
 
 
+_SAFE_HOURLY_STORE_REASON_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "hourly_store_invalid_dsn",
+        "hourly_store_insecure_tls_rejected",
+        "hourly_store_driver_missing",
+        "hourly_store_closed",
+        "hourly_store_timeout",
+        "hourly_store_connection_failed",
+        "hourly_store_query_failed",
+        "hourly_store_unavailable",
+    }
+)
+
+
 def _format_safe_cli_error(exc: Exception) -> str:
-    """僅輸出錯誤類別與固定安全錯誤碼，絕不將原始資料庫／系統例外字串（可能含主機、路徑或連線片段）印至 CI Logs。"""
+    """僅輸出錯誤類別與固定白名單安全錯誤碼，絕不將原始資料庫／系統例外字串（可能含主機、路徑或連線片段）印至 CI Logs。"""
     if isinstance(exc, HourlyStoreUnavailableError):
-        return f"ERROR: HourlyStoreUnavailableError:{exc.reason}"
+        raw_reason = str(exc.reason or "").strip()
+        safe_reason = raw_reason if raw_reason in _SAFE_HOURLY_STORE_REASON_ALLOWLIST else "hourly_store_unavailable"
+        return f"ERROR: HourlyStoreUnavailableError:{safe_reason}"
     if isinstance(exc, FetchError):
         return "ERROR: FetchError:upstream_fetch_failed"
     if isinstance(exc, DataError):

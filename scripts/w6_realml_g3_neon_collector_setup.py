@@ -2,29 +2,34 @@
 """W6-RealML-G3 Phase 2｜公開可審查之 Neon Collector 最小權限安全設定工具。
 
 嚴格安全與隔離契約：
-1. 不含任何真實密碼、DSN、API Key、Token 或主機資訊，且不提供 `--dsn`/`--password`/`--token` 命令列參數。
-2. 僅接受透過遮罩輸入（`getpass.getpass`）提供之 Neon Direct TLS `neondb_owner` 連線字串：
-   - 明確拒絕非 Neon 主機、本機位址、`-pooler` 連線池主機、省略或非加密 `sslmode`（僅允許 `require`/`verify-ca`/`verify-full`）、
-     錯誤資料庫名稱與錯誤擁有者角色。
-   - 連線後先執行唯讀稽核：驗證專案 ID／分支 ID（若伺服器回報）、三張資料表存在且均由 `neondb_owner` 擁有、
-     Migration `0001_w6c2_hourly_store_v1` 已套用、三組角色存在且符合最小權限邊界。**絕不重建資料表或更改所有權**。
-3. 角色密碼變更硬鎖定於 `airguard_collector`：
-   - 使用密碼學安全隨機數產生器（`secrets.token_urlsafe(32)`，256-bit 熵、43 字元 URL-safe），僅在記憶體中處理。
+1. 不含任何真實密碼、DSN、API Key、Token 或實際主機憑證，且不提供 `--dsn`/`--password`/`--token` 命令列參數。
+2. 僅使用官方維護之 **PyNaCl / libsodium `nacl.public.SealedBox`** 加密 GitHub Actions Secret（嚴禁自製密碼學後備實作）：
+   - 執行任何資料庫密碼變更前，先驗證 PyNaCl 可用與目標倉庫 `sam052003/AirGuard-AI` 之 GitHub 公鑰（精確 32 bytes）合法；
+     若缺少安全加密套件或公鑰不合法，立即 Fail-Closed（`missing_secure_crypto_dependency`／`github_public_key_invalid`），
+     絕不先修改 `airguard_collector` 密碼。
+3. 強制 Neon 身分與端點鎖定（全部必填，不可省略）：
+   - 僅接受透過遮罩輸入（`getpass.getpass`）提供之 Neon Direct TLS `neondb_owner` 連線字串。
+   - 強制鎖定核准專案 ID（`frosty-brook-48819243`）、核准分支 ID（`br-wispy-mud-blqmvv4e`）、核准 Compute Endpoint ID
+     （`ep-icy-credit-blhqoaeb`）與資料庫 `neondb`；拒絕無 TLS、不安全 `sslmode`、`-pooler`、非 Neon 主機、別名主機、
+     缺漏或空字串 `neon.project_id`／`neon.branch_id` GUC。
+   - 唯讀驗證三張資料表存在且均由 `neondb_owner` 擁有、Migration `0001_w6c2_hourly_store_v1` 已套用、三角色存在且符合
+     最小權限契約；**絕不重建資料表或更改所有權**。
+4. 角色密碼輪替硬鎖定於 `airguard_collector`（`secrets.token_urlsafe(32)`，256-bit 熵、43 字元 URL-safe）：
    - 嚴格拒絕修改 `airguard_migrator`、`airguard_api_reader`、`neondb_owner` 或任何其他角色。
-4. 驗證新建 `airguard_collector` Direct TLS 連線可正常查詢且 **DDL（`CREATE TABLE`）遭 PostgreSQL 拒絕**。
-5. 僅透過 GitHub Actions Encrypted Secrets API（libsodium `crypto_box_seal`：Curve25519 + XSalsa20-Poly1305）
-   將加密後之 Direct TLS DSN 寫入硬鎖定之 `AIRGUARD_COLLECTOR_DATABASE_URL`，並對輸出執行防洩漏二次掃描。
+   - 若密碼輪替後發生 Collector 驗證失敗或 GitHub Secret 上傳失敗，自動嘗試將 `airguard_collector` 密碼安全回滾為 `NULL`
+     （防止孤兒未知密碼留存）並回傳結構化脫敏恢復資訊，絕不誤報完成。
+5. GitHub Secret 目的地硬鎖定為 `sam052003/AirGuard-AI` 之 `AIRGUARD_COLLECTOR_DATABASE_URL`，
+   所有標準輸出與錯誤輸出均經防洩漏二次掃描與固定安全錯誤碼收斂。
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import getpass
-import hashlib
 import json
 import re
 import secrets
-import struct
 import subprocess
 import sys
 import urllib.error
@@ -46,14 +51,15 @@ from airguard.postgres_store import (  # noqa: E402
     validate_and_harden_postgres_dsn,
 )
 
-SETUP_TOOL_SCHEMA_VERSION = "w6.realml_g3_neon_collector_setup.v1"
-DEFAULT_GITHUB_REPO = "sam052003/AirGuard-AI"
+SETUP_TOOL_SCHEMA_VERSION = "w6.realml_g3_neon_collector_setup.v2"
+APPROVED_GITHUB_REPO = "sam052003/AirGuard-AI"
 TARGET_GITHUB_SECRET_NAME = "AIRGUARD_COLLECTOR_DATABASE_URL"
 TARGET_COLLECTOR_ROLE = "airguard_collector"
 EXPECTED_OWNER_ROLE = "neondb_owner"
-DEFAULT_EXPECTED_PROJECT_ID = "frosty-brook-48819243"
-DEFAULT_EXPECTED_BRANCH_ID = "br-wispy-mud-blqmvv4e"
-DEFAULT_EXPECTED_DATABASE = "neondb"
+APPROVED_NEON_PROJECT_ID = "frosty-brook-48819243"
+APPROVED_NEON_BRANCH_ID = "br-wispy-mud-blqmvv4e"
+APPROVED_NEON_ENDPOINT_ID = "ep-icy-credit-blhqoaeb"
+APPROVED_NEON_DATABASE = "neondb"
 EXPECTED_TABLES: tuple[str, ...] = (
     "hourly_pm25_observations",
     "hourly_ingest_audit",
@@ -67,7 +73,8 @@ EXPECTED_ROLES: tuple[str, ...] = (
 MIN_COLLECTOR_PASSWORD_LEN = 32
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
-_SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SAFE_ENDPOINT_ID_RE = re.compile(r"^ep-[a-z0-9-]{4,80}$")
+_NEON_DIRECT_HOST_RE = re.compile(r"^(ep-[a-z0-9-]{4,80})\.[a-z0-9-]+\.[a-z0-9-]+\.neon\.tech$")
 _FORBIDDEN_OUTPUT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"postgres(?:ql)?://", re.IGNORECASE),
     re.compile(r"\bnpg_[A-Za-z0-9_-]{6,}"),
@@ -76,259 +83,53 @@ _FORBIDDEN_OUTPUT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\.neon\.tech\b", re.IGNORECASE),
 )
 
-# ---------------------------------------------------------------------------
-# Pure-Python RFC 7748 (X25519) + RFC 8439 (Poly1305) + NaCl XSalsa20
-# 優先使用 PyNaCl／cryptography，若環境未安裝則以標準函式庫精確執行 libsodium crypto_box_seal。
-# ---------------------------------------------------------------------------
-_SIGMA = b"expand 32-byte k"
-_CURVE25519_P = (1 << 255) - 19
-_CURVE25519_A24 = 121665
 
-
-def _cswap(swap: int, x_2: int, x_3: int) -> tuple[int, int]:
-    dummy = (-swap) & (x_2 ^ x_3)
-    return x_2 ^ dummy, x_3 ^ dummy
-
-
-def _x25519_scalar_mult_pure(scalar_bytes: bytes, u_bytes: bytes) -> bytes:
-    """RFC 7748 Section 5 exact Curve25519 Montgomery ladder."""
-    if len(scalar_bytes) != 32 or len(u_bytes) != 32:
-        raise ValueError("x25519_invalid_key_length")
-    k_ba = bytearray(scalar_bytes)
-    k_ba[0] &= 248
-    k_ba[31] &= 127
-    k_ba[31] |= 64
-    k = int.from_bytes(k_ba, "little")
-
-    u_ba = bytearray(u_bytes)
-    u_ba[31] &= 127
-    u = int.from_bytes(u_ba, "little") % _CURVE25519_P
-
-    x_1 = u
-    x_2, z_2 = 1, 0
-    x_3, z_3 = u, 1
-    swap = 0
-    p = _CURVE25519_P
-
-    for t in range(254, -1, -1):
-        k_t = (k >> t) & 1
-        swap ^= k_t
-        x_2, x_3 = _cswap(swap, x_2, x_3)
-        z_2, z_3 = _cswap(swap, z_2, z_3)
-        swap = k_t
-
-        a = (x_2 + z_2) % p
-        aa = (a * a) % p
-        b = (x_2 - z_2) % p
-        bb = (b * b) % p
-        e = (aa - bb) % p
-        c = (x_3 + z_3) % p
-        d = (x_3 - z_3) % p
-        da = (d * a) % p
-        cb = (c * b) % p
-        x_3 = pow(da + cb, 2, p)
-        z_3 = (x_1 * pow(da - cb, 2, p)) % p
-        x_2 = (aa * bb) % p
-        z_2 = (e * (aa + _CURVE25519_A24 * e)) % p
-
-    x_2, x_3 = _cswap(swap, x_2, x_3)
-    z_2, z_3 = _cswap(swap, z_2, z_3)
-    res = (x_2 * pow(z_2, p - 2, p)) % p
-    return res.to_bytes(32, "little")
-
-
-def _x25519_public_from_private_pure(sk_bytes: bytes) -> bytes:
-    basepoint = bytes([9]) + bytes(31)
-    return _x25519_scalar_mult_pure(sk_bytes, basepoint)
-
-
-def _poly1305_mac_pure(key32: bytes, msg: bytes) -> bytes:
-    """RFC 8439 Section 2.5 exact Poly1305 one-time authenticator."""
-    if len(key32) != 32:
-        raise ValueError("poly1305_invalid_key_length")
-    r_int = int.from_bytes(key32[:16], "little") & 0x0FFFFFFC0FFFFFFC0FFFFFFC0FFFFFFF
-    s_int = int.from_bytes(key32[16:32], "little")
-    p = (1 << 130) - 5
-    acc = 0
-    for i in range(0, len(msg), 16):
-        block = msg[i : i + 16]
-        n = int.from_bytes(block + b"\x01", "little")
-        acc = ((acc + n) * r_int) % p
-    return ((acc + s_int) & ((1 << 128) - 1)).to_bytes(16, "little")
-
-
-def _rotl32(v: int, c: int) -> int:
-    return ((v << c) & 0xFFFFFFFF) | (v >> (32 - c))
-
-
-def _salsa20_core(in16: list[int], *, add_input: bool) -> list[int]:
-    x = list(in16)
-    for _ in range(10):
-        x[4] ^= _rotl32((x[0] + x[12]) & 0xFFFFFFFF, 7)
-        x[8] ^= _rotl32((x[4] + x[0]) & 0xFFFFFFFF, 9)
-        x[12] ^= _rotl32((x[8] + x[4]) & 0xFFFFFFFF, 13)
-        x[0] ^= _rotl32((x[12] + x[8]) & 0xFFFFFFFF, 18)
-
-        x[9] ^= _rotl32((x[5] + x[1]) & 0xFFFFFFFF, 7)
-        x[13] ^= _rotl32((x[9] + x[5]) & 0xFFFFFFFF, 9)
-        x[1] ^= _rotl32((x[13] + x[9]) & 0xFFFFFFFF, 13)
-        x[5] ^= _rotl32((x[1] + x[13]) & 0xFFFFFFFF, 18)
-
-        x[14] ^= _rotl32((x[10] + x[6]) & 0xFFFFFFFF, 7)
-        x[2] ^= _rotl32((x[14] + x[10]) & 0xFFFFFFFF, 9)
-        x[6] ^= _rotl32((x[2] + x[14]) & 0xFFFFFFFF, 13)
-        x[10] ^= _rotl32((x[6] + x[2]) & 0xFFFFFFFF, 18)
-
-        x[3] ^= _rotl32((x[15] + x[11]) & 0xFFFFFFFF, 7)
-        x[7] ^= _rotl32((x[3] + x[15]) & 0xFFFFFFFF, 9)
-        x[11] ^= _rotl32((x[7] + x[3]) & 0xFFFFFFFF, 13)
-        x[15] ^= _rotl32((x[11] + x[7]) & 0xFFFFFFFF, 18)
-
-        x[1] ^= _rotl32((x[0] + x[3]) & 0xFFFFFFFF, 7)
-        x[2] ^= _rotl32((x[1] + x[0]) & 0xFFFFFFFF, 9)
-        x[3] ^= _rotl32((x[2] + x[1]) & 0xFFFFFFFF, 13)
-        x[0] ^= _rotl32((x[3] + x[2]) & 0xFFFFFFFF, 18)
-
-        x[6] ^= _rotl32((x[5] + x[4]) & 0xFFFFFFFF, 7)
-        x[7] ^= _rotl32((x[6] + x[5]) & 0xFFFFFFFF, 9)
-        x[4] ^= _rotl32((x[7] + x[6]) & 0xFFFFFFFF, 13)
-        x[5] ^= _rotl32((x[4] + x[7]) & 0xFFFFFFFF, 18)
-
-        x[11] ^= _rotl32((x[10] + x[9]) & 0xFFFFFFFF, 7)
-        x[8] ^= _rotl32((x[11] + x[10]) & 0xFFFFFFFF, 9)
-        x[9] ^= _rotl32((x[8] + x[11]) & 0xFFFFFFFF, 13)
-        x[10] ^= _rotl32((x[9] + x[8]) & 0xFFFFFFFF, 18)
-
-        x[12] ^= _rotl32((x[15] + x[14]) & 0xFFFFFFFF, 7)
-        x[13] ^= _rotl32((x[12] + x[15]) & 0xFFFFFFFF, 9)
-        x[14] ^= _rotl32((x[13] + x[12]) & 0xFFFFFFFF, 13)
-        x[15] ^= _rotl32((x[14] + x[13]) & 0xFFFFFFFF, 18)
-
-    if add_input:
-        return [(x[i] + in16[i]) & 0xFFFFFFFF for i in range(16)]
-    return x
-
-
-def _hsalsa20(key: bytes, nonce16: bytes) -> bytes:
-    if len(key) != 32 or len(nonce16) != 16:
-        raise ValueError("hsalsa20_invalid_input_length")
-    c = struct.unpack("<4I", _SIGMA)
-    k = struct.unpack("<8I", key)
-    n = struct.unpack("<4I", nonce16)
-    state = [
-        c[0], k[0], k[1], k[2],
-        k[3], c[1], n[0], n[1],
-        n[2], n[3], c[2], k[4],
-        k[5], k[6], k[7], c[3],
-    ]
-    out = _salsa20_core(state, add_input=False)
-    return struct.pack("<8I", out[0], out[5], out[10], out[15], out[6], out[7], out[8], out[9])
-
-
-def _salsa20_stream(key: bytes, nonce8: bytes, length: int) -> bytes:
-    if len(key) != 32 or len(nonce8) != 8:
-        raise ValueError("salsa20_invalid_input_length")
-    c = struct.unpack("<4I", _SIGMA)
-    k = struct.unpack("<8I", key)
-    n0, n1 = struct.unpack("<2I", nonce8)
-    out = bytearray()
-    counter = 0
-    while len(out) < length:
-        state = [
-            c[0], k[0], k[1], k[2],
-            k[3], c[1], n0, n1,
-            counter & 0xFFFFFFFF, (counter >> 32) & 0xFFFFFFFF, c[2], k[4],
-            k[5], k[6], k[7], c[3],
-        ]
-        out.extend(struct.pack("<16I", *_salsa20_core(state, add_input=True)))
-        counter += 1
-    return bytes(out[:length])
-
-
-def _xsalsa20_poly1305_encrypt(plaintext: bytes, nonce24: bytes, key32: bytes) -> bytes:
-    subkey = _hsalsa20(key32, nonce24[:16])
-    stream = _salsa20_stream(subkey, nonce24[16:], 32 + len(plaintext))
-    poly_key = stream[:32]
-    cipher = bytes(a ^ b for a, b in zip(plaintext, stream[32:]))
-    try:
-        from cryptography.hazmat.primitives.poly1305 import Poly1305  # type: ignore[import-not-found]
-
-        tag = Poly1305.generate_tag(poly_key, cipher)
-    except ImportError:
-        tag = _poly1305_mac_pure(poly_key, cipher)
-    return tag + cipher
-
-
-def _xsalsa20_poly1305_decrypt(boxed: bytes, nonce24: bytes, key32: bytes) -> bytes:
-    if len(boxed) < 16:
-        raise ValueError("ciphertext_too_short")
-    subkey = _hsalsa20(key32, nonce24[:16])
-    tag = boxed[:16]
-    cipher = boxed[16:]
-    stream = _salsa20_stream(subkey, nonce24[16:], 32 + len(cipher))
-    poly_key = stream[:32]
-    expected_tag = _poly1305_mac_pure(poly_key, cipher)
-    if not secrets.compare_digest(tag, expected_tag):
-        raise ValueError("poly1305_mac_verification_failed")
-    return bytes(a ^ b for a, b in zip(cipher, stream[32:]))
-
-
-def crypto_box_seal(plaintext: bytes, recipient_pk_bytes: bytes, *, force_pure_python: bool = False) -> bytes:
-    """使用 libsodium `crypto_box_seal` 規格加密 GitHub Actions Secret（ephemeral_pk || tag || ciphertext）。"""
-    if len(recipient_pk_bytes) != 32:
-        raise ValueError("recipient_public_key_must_be_32_bytes")
-    if not force_pure_python:
-        try:
-            from nacl.public import PublicKey, SealedBox  # type: ignore[import-not-found]
-
-            return bytes(SealedBox(PublicKey(recipient_pk_bytes)).encrypt(plaintext))
-        except ImportError:
-            pass
-        try:
-            from cryptography.hazmat.primitives.asymmetric.x25519 import (  # type: ignore[import-not-found]
-                X25519PrivateKey,
-                X25519PublicKey,
-            )
-            from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat  # type: ignore[import-not-found]
-
-            eph_sk = X25519PrivateKey.generate()
-            eph_pk = eph_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-            shared = eph_sk.exchange(X25519PublicKey.from_public_bytes(recipient_pk_bytes))
-            box_key = _hsalsa20(shared, b"\x00" * 16)
-            nonce = hashlib.blake2b(eph_pk + recipient_pk_bytes, digest_size=24).digest()
-            return eph_pk + _xsalsa20_poly1305_encrypt(plaintext, nonce, box_key)
-        except ImportError:
-            pass
-
-    eph_sk_bytes = secrets.token_bytes(32)
-    eph_pk_bytes = _x25519_public_from_private_pure(eph_sk_bytes)
-    shared = _x25519_scalar_mult_pure(eph_sk_bytes, recipient_pk_bytes)
-    box_key = _hsalsa20(shared, b"\x00" * 16)
-    nonce = hashlib.blake2b(eph_pk_bytes + recipient_pk_bytes, digest_size=24).digest()
-    return eph_pk_bytes + _xsalsa20_poly1305_encrypt(plaintext, nonce, box_key)
-
-
-def crypto_box_seal_open(sealed: bytes, recipient_sk_bytes: bytes) -> bytes:
-    """解密 `crypto_box_seal` 密文（僅供自動化單元測試驗證端到端加密正確性）。"""
-    if len(sealed) < 48 or len(recipient_sk_bytes) != 32:
-        raise ValueError("invalid_sealed_box_input")
-    eph_pk_bytes = sealed[:32]
-    recip_pk_bytes = _x25519_public_from_private_pure(recipient_sk_bytes)
-    shared = _x25519_scalar_mult_pure(recipient_sk_bytes, eph_pk_bytes)
-    box_key = _hsalsa20(shared, b"\x00" * 16)
-    nonce = hashlib.blake2b(eph_pk_bytes + recip_pk_bytes, digest_size=24).digest()
-    return _xsalsa20_poly1305_decrypt(sealed[32:], nonce, box_key)
-
-
-# ---------------------------------------------------------------------------
-# Fail-closed validation, audit, single-role rotation & encrypted GitHub Secret upload
-# ---------------------------------------------------------------------------
 class NeonSetupValidationError(ValueError):
-    """安全檢查失敗例外；只攜帶固定安全錯誤碼，絕不包含密碼、DSN、主機名或 Token。"""
+    """安全檢查失敗例外；僅攜帶固定安全錯誤碼與選填脫敏恢復狀態，絕不含密碼、DSN、主機或 Token。"""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, recovery: Mapping[str, Any] | None = None) -> None:
         self.code = str(code or "neon_setup_validation_failed")
+        self.recovery = dict(recovery) if recovery is not None else None
         super().__init__(self.code)
+
+
+def require_pynacl_sealed_box() -> tuple[Any, Any]:
+    """強制載入官方 PyNaCl / libsodium `PublicKey` 與 `SealedBox`；缺套件一律 Fail-Closed，絕不退回自製密碼學。"""
+    try:
+        from nacl.public import PublicKey, SealedBox  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise NeonSetupValidationError("missing_secure_crypto_dependency") from exc
+    if PublicKey is None or SealedBox is None:
+        raise NeonSetupValidationError("missing_secure_crypto_dependency")
+    return PublicKey, SealedBox
+
+
+def decode_and_validate_github_public_key(public_key_b64: str) -> bytes:
+    """嚴格驗證 GitHub Actions Repository Secret 公鑰為合法 Base64 且精確為 32 bytes Curve25519 公鑰。"""
+    if not isinstance(public_key_b64, str) or not public_key_b64.strip():
+        raise NeonSetupValidationError("github_public_key_invalid")
+    try:
+        pk_bytes = base64.b64decode(public_key_b64.strip(), validate=True)
+    except (binascii.Error, ValueError):
+        raise NeonSetupValidationError("github_public_key_invalid") from None
+    if len(pk_bytes) != 32:
+        raise NeonSetupValidationError("github_public_key_invalid")
+    return pk_bytes
+
+
+def encrypt_secret_with_pynacl(secret_value: str, public_key_b64: str) -> str:
+    """僅透過 PyNaCl / libsodium `SealedBox` 加密 Secret 並回傳 Base64 密文。"""
+    if not isinstance(secret_value, str) or not secret_value.strip():
+        raise NeonSetupValidationError("empty_secret_value")
+    pk_bytes = decode_and_validate_github_public_key(public_key_b64)
+    public_key_cls, sealed_box_cls = require_pynacl_sealed_box()
+    try:
+        sealed = sealed_box_cls(public_key_cls(pk_bytes)).encrypt(secret_value.encode("utf-8"))
+    except Exception:
+        raise NeonSetupValidationError("secret_encryption_failed") from None
+    if not isinstance(sealed, (bytes, bytearray)) or len(sealed) < 48:
+        raise NeonSetupValidationError("secret_encryption_failed")
+    return base64.b64encode(bytes(sealed)).decode("ascii")
 
 
 def generate_collector_password(num_bytes: int = 32) -> str:
@@ -341,14 +142,56 @@ def generate_collector_password(num_bytes: int = 32) -> str:
     return pw
 
 
+def _validate_approved_target_ids(
+    *,
+    expected_project_id: str,
+    expected_branch_id: str,
+    expected_endpoint_id: str,
+    expected_database: str,
+    github_repo: str,
+) -> tuple[str, str, str, str, str]:
+    pid = (expected_project_id or "").strip()
+    bid = (expected_branch_id or "").strip()
+    eid = (expected_endpoint_id or "").strip().lower()
+    db = (expected_database or "").strip()
+    repo = (github_repo or "").strip()
+
+    if not pid or not _SAFE_ID_RE.fullmatch(pid):
+        raise NeonSetupValidationError("invalid_expected_project_id")
+    if pid != APPROVED_NEON_PROJECT_ID:
+        raise NeonSetupValidationError("unapproved_neon_project_id")
+
+    if not bid or not _SAFE_ID_RE.fullmatch(bid):
+        raise NeonSetupValidationError("invalid_expected_branch_id")
+    if bid != APPROVED_NEON_BRANCH_ID:
+        raise NeonSetupValidationError("unapproved_neon_branch_id")
+
+    if not eid or not _SAFE_ENDPOINT_ID_RE.fullmatch(eid):
+        raise NeonSetupValidationError("expected_endpoint_id_required")
+    if eid != APPROVED_NEON_ENDPOINT_ID:
+        raise NeonSetupValidationError("unapproved_neon_endpoint_id")
+
+    if db != APPROVED_NEON_DATABASE:
+        raise NeonSetupValidationError("unexpected_database_name")
+
+    if repo != APPROVED_GITHUB_REPO:
+        raise NeonSetupValidationError("disallowed_github_repo")
+
+    return pid, bid, eid, db, repo
+
+
 def validate_neon_owner_direct_dsn(
     raw_dsn: str,
     *,
-    expected_database: str = DEFAULT_EXPECTED_DATABASE,
+    expected_database: str = APPROVED_NEON_DATABASE,
     expected_owner_role: str = EXPECTED_OWNER_ROLE,
-    expected_endpoint_id: str | None = None,
+    expected_endpoint_id: str = APPROVED_NEON_ENDPOINT_ID,
 ) -> tuple[str, dict[str, Any]]:
-    """嚴格驗證 Neon Owner Direct TLS 連線字串：拒絕無 TLS、Pooler、非 Neon、錯誤資料庫與錯誤角色。"""
+    """嚴格驗證 Neon Owner Direct TLS 連線字串：強制鎖定 Compute Endpoint ID、TLS、非 Pooler、資料庫與擁有者角色。"""
+    exp_ep = (expected_endpoint_id or "").strip().lower()
+    if not exp_ep or not _SAFE_ENDPOINT_ID_RE.fullmatch(exp_ep):
+        raise NeonSetupValidationError("expected_endpoint_id_required")
+
     if not isinstance(raw_dsn, str) or not raw_dsn.strip():
         raise NeonSetupValidationError("empty_dsn")
     cleaned = raw_dsn.strip()
@@ -362,7 +205,7 @@ def validate_neon_owner_direct_dsn(
     except ValueError:
         raise NeonSetupValidationError("invalid_dsn_format") from None
 
-    # 明確強制原始連線字串即具備安全 sslmode（拒絕省略 sslmode 或 disable/allow/prefer）
+    # 強制原始 DSN 即明確包含安全 sslmode（拒絕省略 sslmode 與 disable/allow/prefer）
     raw_sslmode = str(query_pairs.get("sslmode") or "").strip().lower()
     if raw_sslmode not in SECURE_SSLMODES:
         raise NeonSetupValidationError("insecure_tls_rejected")
@@ -380,6 +223,11 @@ def validate_neon_owner_direct_dsn(
     if ep.get("connection_mode") != "neon_direct_tls" or not ep.get("tls_required"):
         raise NeonSetupValidationError("neon_direct_tls_required")
 
+    # 拒絕別名主機與未核准 Compute Endpoint（必須精確為 <expected_endpoint_id>.<region>.<cloud>.neon.tech）
+    m_host = _NEON_DIRECT_HOST_RE.fullmatch(host)
+    if m_host is None or m_host.group(1) != exp_ep:
+        raise NeonSetupValidationError("unexpected_neon_endpoint_id")
+
     db_name = parsed.path.lstrip("/")
     if db_name != expected_database:
         raise NeonSetupValidationError("unexpected_database_name")
@@ -391,16 +239,12 @@ def validate_neon_owner_direct_dsn(
     if not (parsed.password or "").strip():
         raise NeonSetupValidationError("missing_owner_password")
 
-    if expected_endpoint_id:
-        exp_ep = expected_endpoint_id.strip().lower()
-        if not _SAFE_ID_RE.fullmatch(exp_ep) or not host.startswith(f"{exp_ep}."):
-            raise NeonSetupValidationError("unexpected_neon_endpoint_id")
-
     return hardened, {
         "connection_mode": ep["connection_mode"],
         "tls_required": True,
         "is_neon_host": True,
         "is_neon_pooler": False,
+        "endpoint_id_verified": exp_ep,
         "database": db_name,
         "owner_role": user_name,
     }
@@ -411,17 +255,22 @@ def build_collector_direct_dsn(
     collector_password: str,
     *,
     target_role: str = TARGET_COLLECTOR_ROLE,
-    expected_database: str = DEFAULT_EXPECTED_DATABASE,
+    expected_database: str = APPROVED_NEON_DATABASE,
+    expected_endpoint_id: str = APPROVED_NEON_ENDPOINT_ID,
 ) -> str:
-    """由已驗證的 Direct TLS Owner DSN 建立 `airguard_collector` Direct TLS DSN（拒絕他角與 Pooler）。"""
+    """由已驗證的 Direct TLS Owner DSN 建立 `airguard_collector` Direct TLS DSN（拒絕他角、Pooler、無 TLS 與錯端點）。"""
     if target_role != TARGET_COLLECTOR_ROLE:
         raise NeonSetupValidationError("only_airguard_collector_role_allowed")
     if (
         not isinstance(collector_password, str)
         or len(collector_password) < MIN_COLLECTOR_PASSWORD_LEN
-        or any(ch.isspace() or ch in "@:/?#[]%" for ch in collector_password)
+        or any(ch.isspace() or ch in "'\";@:/?#[]%" for ch in collector_password)
     ):
         raise NeonSetupValidationError("invalid_collector_password_format")
+
+    exp_ep = (expected_endpoint_id or "").strip().lower()
+    if not exp_ep or not _SAFE_ENDPOINT_ID_RE.fullmatch(exp_ep):
+        raise NeonSetupValidationError("expected_endpoint_id_required")
 
     try:
         parsed = urlsplit(owner_dsn.strip())
@@ -437,6 +286,9 @@ def build_collector_direct_dsn(
         raise NeonSetupValidationError("non_neon_host_rejected")
     if "-pooler." in host or "-pooler" in host.split(".")[0]:
         raise NeonSetupValidationError("neon_pooler_disallowed_require_direct_tls")
+    m_host = _NEON_DIRECT_HOST_RE.fullmatch(host)
+    if m_host is None or m_host.group(1) != exp_ep:
+        raise NeonSetupValidationError("unexpected_neon_endpoint_id")
     if parsed.path.lstrip("/") != expected_database:
         raise NeonSetupValidationError("unexpected_database_name")
 
@@ -458,12 +310,12 @@ def build_collector_direct_dsn(
 def audit_neon_schema_and_roles(
     conn: Any,
     *,
-    expected_project_id: str = DEFAULT_EXPECTED_PROJECT_ID,
-    expected_branch_id: str = DEFAULT_EXPECTED_BRANCH_ID,
-    expected_database: str = DEFAULT_EXPECTED_DATABASE,
+    expected_project_id: str = APPROVED_NEON_PROJECT_ID,
+    expected_branch_id: str = APPROVED_NEON_BRANCH_ID,
+    expected_database: str = APPROVED_NEON_DATABASE,
     expected_owner_role: str = EXPECTED_OWNER_ROLE,
 ) -> dict[str, Any]:
-    """嚴格唯讀稽核：驗證 Neon 專案／分支／資料庫／資料表所有權／Migration 與三角色最小權限。"""
+    """嚴格唯讀稽核：強制要求伺服器回報非空且精確相符之 `neon.project_id` 與 `neon.branch_id`，並檢核三表所有權、Migration 與三角色權限。"""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -479,11 +331,19 @@ def audit_neon_schema_and_roles(
         if ident.get("usr") != expected_owner_role:
             raise NeonSetupValidationError("unexpected_owner_role")
 
-        srv_project = (ident.get("neon_project_id") or "").strip() or None
-        srv_branch = (ident.get("neon_branch_id") or "").strip() or None
-        if srv_project is not None and srv_project != expected_project_id:
+        # P1 BLOCKER 2：neon.project_id 與 neon.branch_id 不可缺失或為空，必須精確符合核准值
+        raw_srv_project = ident.get("neon_project_id")
+        srv_project = str(raw_srv_project).strip() if raw_srv_project is not None else ""
+        if not srv_project:
+            raise NeonSetupValidationError("missing_neon_project_id_guc")
+        if srv_project != expected_project_id:
             raise NeonSetupValidationError("neon_project_mismatch")
-        if srv_branch is not None and srv_branch != expected_branch_id:
+
+        raw_srv_branch = ident.get("neon_branch_id")
+        srv_branch = str(raw_srv_branch).strip() if raw_srv_branch is not None else ""
+        if not srv_branch:
+            raise NeonSetupValidationError("missing_neon_branch_id_guc")
+        if srv_branch != expected_branch_id:
             raise NeonSetupValidationError("neon_branch_mismatch")
 
         cur.execute(
@@ -537,7 +397,6 @@ def audit_neon_schema_and_roles(
             row = cur.fetchone() or {}
             priv_matrix[role_name] = {str(k): bool(v) for k, v in dict(row).items()}
 
-    # 驗證 collector 與 api_reader 嚴格遵守最小權限契約
     coll_p = priv_matrix["airguard_collector"]
     if not (
         coll_p.get("schema_usage")
@@ -604,9 +463,28 @@ def rotate_collector_password_only(
             sql.Literal(new_password),
         )
     except ImportError:
-        # 離線單元測試無 psycopg 時仍以白名單字面安全構造（已驗證不含空白與引號）
         stmt = f'ALTER ROLE "{TARGET_COLLECTOR_ROLE}" WITH LOGIN PASSWORD \'{new_password}\''
 
+    with conn.cursor() as cur:
+        cur.execute(stmt)
+    conn.commit()
+
+
+def rollback_collector_password_to_null(
+    conn: Any,
+    *,
+    target_role: str = TARGET_COLLECTOR_ROLE,
+) -> None:
+    """於輪替後驗證／GitHub Secret 上傳失敗時，安全將 `airguard_collector` 密碼復原為 NULL，避免孤兒未知憑證留存。"""
+    if target_role != TARGET_COLLECTOR_ROLE:
+        raise NeonSetupValidationError("only_airguard_collector_role_allowed")
+    stmt: Any
+    try:
+        from psycopg import sql  # type: ignore[import-not-found]
+
+        stmt = sql.SQL("ALTER ROLE {} WITH PASSWORD NULL").format(sql.Identifier(TARGET_COLLECTOR_ROLE))
+    except ImportError:
+        stmt = f'ALTER ROLE "{TARGET_COLLECTOR_ROLE}" WITH PASSWORD NULL'
     with conn.cursor() as cur:
         cur.execute(stmt)
     conn.commit()
@@ -687,21 +565,15 @@ def _default_github_http(
         return int(exc.code), {}
 
 
-def upsert_encrypted_github_secret(
+def fetch_github_secret_public_key(
     *,
-    repo: str,
-    secret_name: str,
-    secret_value: str,
+    repo: str = APPROVED_GITHUB_REPO,
     github_token: str,
     http_fn: Callable[..., tuple[int, dict[str, Any]]] | None = None,
-) -> dict[str, Any]:
-    """透過 GitHub Actions Encrypted Secrets API 加密寫入硬鎖定之 `AIRGUARD_COLLECTOR_DATABASE_URL`。"""
-    if secret_name != TARGET_GITHUB_SECRET_NAME:
-        raise NeonSetupValidationError("disallowed_github_secret_name")
-    if not _SAFE_REPO_RE.fullmatch((repo or "").strip()):
-        raise NeonSetupValidationError("invalid_github_repo")
-    if not (secret_value or "").strip():
-        raise NeonSetupValidationError("empty_secret_value")
+) -> tuple[str, str]:
+    """預先取得並驗證核准倉庫 `sam052003/AirGuard-AI` 之 GitHub Actions 公鑰（精確 32 bytes Base64）。"""
+    if (repo or "").strip() != APPROVED_GITHUB_REPO:
+        raise NeonSetupValidationError("disallowed_github_repo")
     if not (github_token or "").strip():
         raise NeonSetupValidationError("missing_github_token")
 
@@ -709,33 +581,69 @@ def upsert_encrypted_github_secret(
     hdr = {
         "Authorization": f"Bearer {github_token.strip()}",
         "Accept": "application/vnd.github+json",
-        "Content-Type": "application/json",
         "User-Agent": "AirGuard-G3-Neon-Collector-Setup",
     }
     c_pk, pk_data = caller(
         "GET",
-        f"https://api.github.com/repos/{repo.strip()}/actions/secrets/public-key",
+        f"https://api.github.com/repos/{APPROVED_GITHUB_REPO}/actions/secrets/public-key",
         headers=hdr,
         body=None,
     )
-    if c_pk != 200 or not pk_data.get("key") or not pk_data.get("key_id"):
+    if c_pk != 200 or not isinstance(pk_data, Mapping):
         raise NeonSetupValidationError("github_public_key_fetch_failed")
 
-    try:
-        pk_bytes = base64.b64decode(str(pk_data["key"]))
-    except Exception:
-        raise NeonSetupValidationError("github_public_key_invalid") from None
+    key_id = str(pk_data.get("key_id") or "").strip()
+    key_b64 = str(pk_data.get("key") or "").strip()
+    if not key_id or not _SAFE_ID_RE.fullmatch(key_id):
+        raise NeonSetupValidationError("github_public_key_invalid")
+    decode_and_validate_github_public_key(key_b64)
+    return key_id, key_b64
 
-    sealed = crypto_box_seal(secret_value.encode("utf-8"), pk_bytes)
-    payload = json.dumps(
-        {
-            "encrypted_value": base64.b64encode(sealed).decode("ascii"),
-            "key_id": str(pk_data["key_id"]),
-        }
-    ).encode("utf-8")
+
+def upsert_encrypted_github_secret(
+    *,
+    repo: str = APPROVED_GITHUB_REPO,
+    secret_name: str = TARGET_GITHUB_SECRET_NAME,
+    secret_value: str,
+    github_token: str,
+    prefetched_public_key: tuple[str, str] | None = None,
+    http_fn: Callable[..., tuple[int, dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """僅透過 PyNaCl `SealedBox` 加密寫入硬鎖定 `sam052003/AirGuard-AI` 之 `AIRGUARD_COLLECTOR_DATABASE_URL`。"""
+    if (repo or "").strip() != APPROVED_GITHUB_REPO:
+        raise NeonSetupValidationError("disallowed_github_repo")
+    if secret_name != TARGET_GITHUB_SECRET_NAME:
+        raise NeonSetupValidationError("disallowed_github_secret_name")
+    if not (secret_value or "").strip():
+        raise NeonSetupValidationError("empty_secret_value")
+    if not (github_token or "").strip():
+        raise NeonSetupValidationError("missing_github_token")
+
+    require_pynacl_sealed_box()
+    caller = http_fn or _default_github_http
+    if prefetched_public_key is not None:
+        key_id, key_b64 = prefetched_public_key
+        if not key_id or not _SAFE_ID_RE.fullmatch(key_id):
+            raise NeonSetupValidationError("github_public_key_invalid")
+        decode_and_validate_github_public_key(key_b64)
+    else:
+        key_id, key_b64 = fetch_github_secret_public_key(
+            repo=APPROVED_GITHUB_REPO,
+            github_token=github_token,
+            http_fn=caller,
+        )
+
+    encrypted_b64 = encrypt_secret_with_pynacl(secret_value, key_b64)
+    hdr = {
+        "Authorization": f"Bearer {github_token.strip()}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "AirGuard-G3-Neon-Collector-Setup",
+    }
+    payload = json.dumps({"encrypted_value": encrypted_b64, "key_id": key_id}).encode("utf-8")
     c_put, _ = caller(
         "PUT",
-        f"https://api.github.com/repos/{repo.strip()}/actions/secrets/{secret_name}",
+        f"https://api.github.com/repos/{APPROVED_GITHUB_REPO}/actions/secrets/{TARGET_GITHUB_SECRET_NAME}",
         headers=hdr,
         body=payload,
     )
@@ -743,10 +651,10 @@ def upsert_encrypted_github_secret(
         raise NeonSetupValidationError("github_secret_upload_failed")
 
     return {
-        "github_repo": repo.strip(),
-        "github_secret_uploaded": secret_name,
+        "github_repo": APPROVED_GITHUB_REPO,
+        "github_secret_uploaded": TARGET_GITHUB_SECRET_NAME,
         "github_secret_http_status": c_put,
-        "encrypted_with_libsodium_sealed_box": True,
+        "encrypted_with_pynacl_sealed_box": True,
     }
 
 
@@ -767,7 +675,7 @@ def assert_report_contains_no_secrets(
 def _load_github_token_from_git_credential() -> str:
     proc = subprocess.run(
         ["git", "credential", "fill"],
-        input="protocol=https\nhost=github.com\n\n",
+        input=f"protocol=https\nhost=github.com\npath={APPROVED_GITHUB_REPO}.git\n\n",
         capture_output=True,
         text=True,
         check=False,
@@ -786,31 +694,35 @@ def run_neon_collector_setup(
     *,
     owner_dsn_raw: str,
     confirmed_project_id: str,
-    expected_project_id: str = DEFAULT_EXPECTED_PROJECT_ID,
-    expected_branch_id: str = DEFAULT_EXPECTED_BRANCH_ID,
-    expected_database: str = DEFAULT_EXPECTED_DATABASE,
+    expected_project_id: str = APPROVED_NEON_PROJECT_ID,
+    expected_branch_id: str = APPROVED_NEON_BRANCH_ID,
+    expected_database: str = APPROVED_NEON_DATABASE,
     expected_owner_role: str = EXPECTED_OWNER_ROLE,
-    expected_endpoint_id: str | None = None,
-    github_repo: str = DEFAULT_GITHUB_REPO,
+    expected_endpoint_id: str = APPROVED_NEON_ENDPOINT_ID,
+    github_repo: str = APPROVED_GITHUB_REPO,
     dry_run_audit_only: bool = False,
+    rollback_on_failure: bool = True,
     connect_fn: Callable[[str], Any] | None = None,
     password_generator: Callable[[], str] | None = None,
     github_token_fn: Callable[[], str] | None = None,
     github_http_fn: Callable[..., tuple[int, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """端到端安全編排：驗證輸入與專案確認 → 唯讀稽核 → 僅改 `airguard_collector` 密碼 → 驗證 Direct TLS＋拒 DDL → 加密上傳 Secret。"""
-    if not _SAFE_ID_RE.fullmatch((expected_project_id or "").strip()):
-        raise NeonSetupValidationError("invalid_expected_project_id")
-    if not _SAFE_ID_RE.fullmatch((expected_branch_id or "").strip()):
-        raise NeonSetupValidationError("invalid_expected_branch_id")
-    if (confirmed_project_id or "").strip() != expected_project_id.strip():
+    """端到端安全編排：PyNaCl／GitHub 公鑰與目標鎖定預檢 → 唯讀稽核 → 僅改 `airguard_collector` 密碼 → 驗證＋加密上傳（失敗安全回滾）。"""
+    pid, bid, eid, db, repo = _validate_approved_target_ids(
+        expected_project_id=expected_project_id,
+        expected_branch_id=expected_branch_id,
+        expected_endpoint_id=expected_endpoint_id,
+        expected_database=expected_database,
+        github_repo=github_repo,
+    )
+    if (confirmed_project_id or "").strip() != pid:
         raise NeonSetupValidationError("project_id_confirmation_mismatch")
 
     owner_dsn, dsn_meta = validate_neon_owner_direct_dsn(
         owner_dsn_raw,
-        expected_database=expected_database,
+        expected_database=db,
         expected_owner_role=expected_owner_role,
-        expected_endpoint_id=expected_endpoint_id,
+        expected_endpoint_id=eid,
     )
     parsed_owner = urlsplit(owner_dsn)
     forbidden_vals: list[str] = [
@@ -820,13 +732,26 @@ def run_neon_collector_setup(
         (parsed_owner.hostname or "").strip(),
     ]
 
+    # P1 BLOCKER 1：任何非 dry-run 操作必須於連線或 ALTER ROLE 之前即驗證 PyNaCl 與 GitHub 公鑰就緒
+    gh_tok = ""
+    prefetched_pk: tuple[str, str] | None = None
+    if not dry_run_audit_only:
+        require_pynacl_sealed_box()
+        gh_tok = (github_token_fn or _load_github_token_from_git_credential)()
+        forbidden_vals.append(gh_tok)
+        prefetched_pk = fetch_github_secret_public_key(
+            repo=repo,
+            github_token=gh_tok,
+            http_fn=github_http_fn,
+        )
+
     connector = connect_fn or _default_pg_connect
     with connector(owner_dsn) as conn:
         audit = audit_neon_schema_and_roles(
             conn,
-            expected_project_id=expected_project_id.strip(),
-            expected_branch_id=expected_branch_id.strip(),
-            expected_database=expected_database,
+            expected_project_id=pid,
+            expected_branch_id=bid,
+            expected_database=db,
             expected_owner_role=expected_owner_role,
         )
 
@@ -835,8 +760,9 @@ def run_neon_collector_setup(
                 "schema_version": SETUP_TOOL_SCHEMA_VERSION,
                 "ok": True,
                 "mode": "dry_run_audit_only",
-                "expected_project_id": expected_project_id.strip(),
-                "expected_branch_id": expected_branch_id.strip(),
+                "expected_project_id": pid,
+                "expected_branch_id": bid,
+                "expected_endpoint_id": eid,
                 "dsn_validation": dsn_meta,
                 "audit": audit,
                 "collector_password_rotated": False,
@@ -851,32 +777,53 @@ def run_neon_collector_setup(
         forbidden_vals.append(collector_pw)
         rotate_collector_password_only(conn, new_password=collector_pw, target_role=TARGET_COLLECTOR_ROLE)
 
-    collector_dsn = build_collector_direct_dsn(
-        owner_dsn,
-        collector_pw,
-        target_role=TARGET_COLLECTOR_ROLE,
-        expected_database=expected_database,
-    )
-    forbidden_vals.append(collector_dsn)
-
-    collector_verify = verify_collector_connection_and_ddl_blocked(collector_dsn, connect_fn=connector)
-
-    gh_tok = (github_token_fn or _load_github_token_from_git_credential)()
-    forbidden_vals.append(gh_tok)
-    gh_res = upsert_encrypted_github_secret(
-        repo=github_repo,
-        secret_name=TARGET_GITHUB_SECRET_NAME,
-        secret_value=collector_dsn,
-        github_token=gh_tok,
-        http_fn=github_http_fn,
-    )
+    # 輪替後任何驗證或 Secret 上傳失敗皆進入安全恢復／回滾流程，絕不回報成功亦不留存孤兒未知密碼
+    try:
+        collector_dsn = build_collector_direct_dsn(
+            owner_dsn,
+            collector_pw,
+            target_role=TARGET_COLLECTOR_ROLE,
+            expected_database=db,
+            expected_endpoint_id=eid,
+        )
+        forbidden_vals.append(collector_dsn)
+        collector_verify = verify_collector_connection_and_ddl_blocked(collector_dsn, connect_fn=connector)
+        gh_res = upsert_encrypted_github_secret(
+            repo=repo,
+            secret_name=TARGET_GITHUB_SECRET_NAME,
+            secret_value=collector_dsn,
+            github_token=gh_tok,
+            prefetched_public_key=prefetched_pk,
+            http_fn=github_http_fn,
+        )
+    except Exception as exc:
+        err_code = exc.code if isinstance(exc, NeonSetupValidationError) else f"post_rotation_error:{type(exc).__name__}"
+        rollback_attempted = False
+        rollback_succeeded = False
+        if rollback_on_failure:
+            rollback_attempted = True
+            try:
+                with connector(owner_dsn) as rb_conn:
+                    rollback_collector_password_to_null(rb_conn, target_role=TARGET_COLLECTOR_ROLE)
+                rollback_succeeded = True
+            except Exception:
+                rollback_succeeded = False
+        recovery = {
+            "password_rotated_before_failure": True,
+            "rollback_attempted": rollback_attempted,
+            "rollback_succeeded": rollback_succeeded,
+            "remote_secret_confirmed": False,
+            "next_action": "verify_github_access_and_rerun_idempotent_setup",
+        }
+        raise NeonSetupValidationError(err_code, recovery=recovery) from None
 
     report = {
         "schema_version": SETUP_TOOL_SCHEMA_VERSION,
         "ok": True,
         "mode": "rotate_collector_and_upload_secret",
-        "expected_project_id": expected_project_id.strip(),
-        "expected_branch_id": expected_branch_id.strip(),
+        "expected_project_id": pid,
+        "expected_branch_id": bid,
+        "expected_endpoint_id": eid,
         "dsn_validation": dsn_meta,
         "audit": audit,
         "collector_password_rotated": True,
@@ -895,23 +842,30 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "AirGuard W6-RealML-G3｜安全檢查 Neon 資料表／三角色／Migration，"
-            "並以遮罩輸入僅更新 airguard_collector 密碼與加密上傳 AIRGUARD_COLLECTOR_DATABASE_URL"
+            "並以 PyNaCl SealedBox 僅更新 airguard_collector 密碼與加密上傳 AIRGUARD_COLLECTOR_DATABASE_URL"
         )
     )
-    parser.add_argument("--expected-project-id", default=DEFAULT_EXPECTED_PROJECT_ID, help="預期 Neon Project ID")
-    parser.add_argument("--expected-branch-id", default=DEFAULT_EXPECTED_BRANCH_ID, help="預期 Neon Branch ID")
-    parser.add_argument("--expected-database", default=DEFAULT_EXPECTED_DATABASE, help="預期資料庫名稱（預設 neondb）")
-    parser.add_argument("--expected-endpoint-id", default=None, help="選填：鎖定預期 Neon Direct Endpoint ID（ep-...）")
-    parser.add_argument("--github-repo", default=DEFAULT_GITHUB_REPO, help="目標 GitHub 倉庫（owner/repo）")
+    parser.add_argument("--expected-project-id", default=APPROVED_NEON_PROJECT_ID, help="核准 Neon Project ID")
+    parser.add_argument("--expected-branch-id", default=APPROVED_NEON_BRANCH_ID, help="核准 Neon Branch ID")
+    parser.add_argument("--expected-endpoint-id", default=APPROVED_NEON_ENDPOINT_ID, help="核准 Neon Direct Compute Endpoint ID（必填）")
+    parser.add_argument("--expected-database", default=APPROVED_NEON_DATABASE, help="預期資料庫名稱（預設 neondb）")
     parser.add_argument(
         "--dry-run-audit-only",
         action="store_true",
         help="僅執行唯讀檢查，不變更 airguard_collector 密碼亦不上傳 GitHub Secret",
     )
+    parser.add_argument(
+        "--no-rollback-on-failure",
+        action="store_true",
+        help="僅於已確認需保留輪替後狀態時停用失敗自動復原為 PASSWORD NULL（預設啟用安全回滾）",
+    )
     args = parser.parse_args(argv)
 
-    print("AirGuard AI W6-RealML-G3｜Neon Collector 安全設定工具（遮罩輸入、零密碼輸出）")
-    print(f"Expected Target: Project={args.expected_project_id} / Branch={args.expected_branch_id} / DB={args.expected_database}")
+    print("AirGuard AI W6-RealML-G3｜Neon Collector 安全設定工具（PyNaCl SealedBox、遮罩輸入、零密碼輸出）")
+    print(
+        f"Approved Target: Project={args.expected_project_id} / Branch={args.expected_branch_id} "
+        f"/ Endpoint={args.expected_endpoint_id} / DB={args.expected_database} / Repo={APPROVED_GITHUB_REPO}"
+    )
     print("Policy: Only airguard_collector password may be updated; NO table recreation or ownership change.\n")
 
     try:
@@ -924,14 +878,26 @@ def main(argv: list[str] | None = None) -> int:
             expected_branch_id=args.expected_branch_id,
             expected_database=args.expected_database,
             expected_endpoint_id=args.expected_endpoint_id,
-            github_repo=args.github_repo,
+            github_repo=APPROVED_GITHUB_REPO,
             dry_run_audit_only=bool(args.dry_run_audit_only),
+            rollback_on_failure=not bool(args.no_rollback_on_failure),
         )
     except NeonSetupValidationError as exc:
-        print(json.dumps({"ok": False, "error": exc.code, "secrets_or_dsn_printed": False}, ensure_ascii=False, indent=2), file=sys.stderr)
+        err_payload: dict[str, Any] = {
+            "ok": False,
+            "error": exc.code,
+            "secrets_or_dsn_printed": False,
+        }
+        if exc.recovery is not None:
+            err_payload["recovery"] = exc.recovery
+        err_text = json.dumps(err_payload, ensure_ascii=False, indent=2)
+        try:
+            assert_report_contains_no_secrets(err_text)
+        except NeonSetupValidationError:
+            err_text = json.dumps({"ok": False, "error": "redacted_error", "secrets_or_dsn_printed": False})
+        print(err_text, file=sys.stderr)
         return 1
     except Exception as exc:
-        # 絕不將原始 psycopg／系統例外訊息印至終端或日誌
         print(
             json.dumps(
                 {"ok": False, "error": f"unexpected_error:{type(exc).__name__}", "secrets_or_dsn_printed": False},

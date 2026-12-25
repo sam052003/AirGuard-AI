@@ -1,0 +1,11 @@
+# ==============================================================================
+# AirGuard AI W6-RealML-G3｜本機安全設定工具專用隔離依賴（NOT for Lite Production）
+# ==============================================================================
+# 用途：僅供專案負責人於本機執行 scripts/w6_realml_g3_neon_collector_setup.py
+#       （PyNaCl/libsodium SealedBox 加密 GitHub Secret 與 psycopg 連線 Neon）。
+# 安全隔離：
+# - 嚴禁加入根目錄 pyproject.toml 預設依賴或 Vercel Lite Production 建置。
+# - 本機安裝指令：py -m pip install -r requirements-g3-setup.txt
+# ==============================================================================
+PyNaCl==1.6.2
+psycopg[binary]==3.3.6
