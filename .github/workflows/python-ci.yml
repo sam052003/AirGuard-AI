@@ -116,10 +116,13 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Install AirGuard with locked CPU-only [ml-cpu,postgres] target runtime constraints
-        run: python -m pip install -c requirements.lock.txt -e ".[ml-cpu,postgres]"
-      - name: Run real PostgreSQL 16 integration & SQLite parity tests
+      - name: Install AirGuard with locked CPU-only [ml-cpu,postgres] target runtime constraints and isolated G3 setup PyNaCl
+        run: |
+          python -m pip install -c requirements.lock.txt -e ".[ml-cpu,postgres]"
+          python -m pip install -r requirements-g3-setup.txt
+      - name: Run real PostgreSQL 16 integration, SQLite parity, and PyNaCl G3 setup tests
         env:
           AIRGUARD_TEST_POSTGRES_URL: postgresql://airguard:airguard_ephemeral_ci_pw@127.0.0.1:5432/airguard_test?sslmode=disable
           AIRGUARD_POSTGRES_ALLOW_INSECURE_LOCAL: "1"
-        run: python -m unittest tests/test_w6c2b_postgres_integration.py -v
+        run: |
+          python -m unittest tests/test_w6c2b_postgres_integration.py tests/test_w6_realml_g3_neon_collector_setup.py -v
