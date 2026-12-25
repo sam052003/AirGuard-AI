@@ -34,6 +34,7 @@ for _candidate_src in (_DEPLOY_ROOT / "src", _DEPLOY_ROOT.parent / "src"):
 from airguard.agent import LiveW1W3ToolProvider  # noqa: E402
 from airguard.api import AirGuardAPIService, create_app  # noqa: E402
 from airguard.canary_model_delivery import CanaryModelRuntime  # noqa: E402
+from airguard.postgres_store import create_hourly_store_from_env  # noqa: E402
 
 MIN_CANARY_TOKEN_LEN = 24
 
@@ -43,20 +44,30 @@ def create_canary_app(
     canary_runtime: CanaryModelRuntime | None = None,
     probe_token: str | None = None,
     service: AirGuardAPIService | None = None,
+    hourly_store: Any = None,
     rate_limit_per_min: int = 30,
 ) -> FastAPI:
-    """建立隔離 ML Canary FastAPI 應用（強制存取權杖、noindex、不預設連 PG、不以 Synthetic 冒充 Live）。"""
+    """建立隔離 ML Canary FastAPI 應用（強制存取權杖、noindex、選配唯讀 Neon Pooled TLS Reader、不以 Synthetic 冒充 Live）。"""
     runtime = canary_runtime or CanaryModelRuntime()
+    if hourly_store is not None:
+        resolved_store = hourly_store
+        store_meta: dict[str, Any] = {
+            "configured": True,
+            "backend": type(hourly_store).__name__,
+            "status": "injected",
+        }
+    else:
+        resolved_store, store_meta = create_hourly_store_from_env(default_auto_migrate=False)
 
     class _CanaryLiveProvider(LiveW1W3ToolProvider):
-        """重用既有 W1 MOENV 與 W3 推論契約，但模型來源嚴格鎖定為 CanaryModelRuntime 單一信任根。"""
+        """重用既有 W1 MOENV、G3 唯讀逐時庫與 W3 推論契約，但模型來源嚴格鎖定為 CanaryModelRuntime 單一信任根。"""
 
         def __init__(self) -> None:
             super().__init__(
                 forecast_service=None,
                 model_bundle_dir=None,
                 model_unavailable_reason="canary_model_not_ready",
-                hourly_store=None,
+                hourly_store=resolved_store,
             )
 
         def _get_forecast_service(self) -> Any | None:
@@ -72,13 +83,14 @@ def create_canary_app(
             default_mode="live",
             live_provider=_CanaryLiveProvider(),
             model_bundle_dir=None,
-            hourly_store=None,
+            private_model_runtime=runtime,
+            hourly_store=resolved_store,
         )
     else:
         api_service = service
 
     canary_app = create_app(service=api_service, rate_limit_per_min=rate_limit_per_min)
-    canary_app.title = "AirGuard AI W6-RealML-G2 Isolated ML Canary"
+    canary_app.title = "AirGuard AI W6-RealML-G2/G4 Isolated ML Canary"
 
     @canary_app.middleware("http")
     async def _canary_access_and_noindex_guard(request: Request, call_next: Any):
@@ -109,13 +121,15 @@ def create_canary_app(
         resp = await call_next(request)
         resp.headers["Cache-Control"] = "no-store"
         resp.headers["X-Robots-Tag"] = "noindex, nofollow"
-        resp.headers["X-AirGuard-Canary"] = "g2-isolated"
+        resp.headers["X-AirGuard-Canary"] = "g4-isolated"
         return resp
 
     @canary_app.get("/api/v1/canary/health")
     def canary_health() -> JSONResponse:
         st = runtime.get_sanitized_state()
         ready = bool(st.get("model_bundle_ready") and st.get("verified_18_models_loaded"))
+        _, live_health = api_service.get_health(mode="live")
+        live_readiness = live_health.get("readiness") if isinstance(live_health, dict) else {}
         body = {
             "status": "ok" if ready else "unavailable",
             "canary_isolated": True,
@@ -136,9 +150,12 @@ def create_canary_app(
             "cold_load_ms": st.get("cold_load_ms"),
             "peak_rss_mib": st.get("peak_rss_mib"),
             "nvidia_cuda_mib": st.get("nvidia_cuda_mib"),
-            "hourly_store_configured": False,
-            "hourly_history_fresh_verified": False,
-            "ml_live_verified": False,
+            "hourly_store_configured": bool(live_readiness.get("hourly_store_configured", store_meta.get("configured", False))),
+            "hourly_store_status": str(live_readiness.get("hourly_store_status") or store_meta.get("status") or "not_configured"),
+            "hourly_history_fresh_verified": bool(live_readiness.get("hourly_history_fresh_verified", False)),
+            "ml_runtime_ready": bool(live_readiness.get("ml_runtime_ready", False)),
+            "ml_live_verified": bool(live_readiness.get("ml_live_verified", False)),
+            "ml_live_verification_reason": str(live_readiness.get("ml_live_verification_reason") or "not_attested"),
             "w3_test_split": "sealed_not_evaluated",
             "rejection_reason": st.get("rejection_reason"),
             "diagnostics": st.get("diagnostics") or [],

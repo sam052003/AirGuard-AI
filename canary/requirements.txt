@@ -1,9 +1,11 @@
-# AirGuard AI W6-RealML-G2 隔離 Vercel ML Canary 鎖定 CPU-only 相依套件
-# 與根目錄 requirements.lock.txt 精確對齊；嚴禁包含 nvidia-nccl-cu12 或 psycopg（G2 不連接雲端 PostgreSQL）
+# AirGuard AI W6-RealML-G2/G4 隔離 Vercel ML Canary 鎖定 CPU-only 相依套件（含唯讀 PostgreSQL Reader）
+# 與根目錄 requirements.lock.txt 精確對齊；嚴禁包含 nvidia-nccl-cu12（根目錄 Lite Production 維持零 ML／零 psycopg）
 python-dotenv==1.2.4
 fastapi==0.142.2
 uvicorn==0.54.0
 httpx==0.28.1
+psycopg==3.3.6
+psycopg-binary==3.3.6
 starlette==1.7.0
 pydantic==2.13.5
 pydantic-core==2.46.5

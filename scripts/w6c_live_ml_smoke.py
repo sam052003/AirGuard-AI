@@ -21,6 +21,7 @@ import argparse
 import ipaddress
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -281,11 +282,16 @@ def default_http_requester(
     url: str,
     payload: Mapping[str, Any] | None,
     timeout_sec: float,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> HttpResponseData:
     headers = {
         "Accept": "application/json",
         "User-Agent": "AirGuard-AI-W6c-Live-ML-Smoke/1.0",
     }
+    if extra_headers:
+        for k, v in extra_headers.items():
+            if k and v:
+                headers[str(k)] = str(v)
     data: bytes | None = None
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1207,6 +1213,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="選填：核准之目標測站 canonical_series_sha256（64 位十六進位，比對 forecast.dataset_version；非全域 Frozen Split Manifest SHA256）",
     )
+    parser.add_argument(
+        "--canary-token-env",
+        default=None,
+        help="選填：隔離 Canary 驗證時由此環境變數讀取 X-AirGuard-Canary-Token（禁止傳明文至 CLI 參數，亦絕不輸出至報告）",
+    )
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC)
     parser.add_argument("--commit-sha", default=None)
     parser.add_argument("--deployment-id", default=None)
@@ -1214,6 +1225,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--md-out", default=None)
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     args = parser.parse_args(argv)
+
+    requester_fn = default_http_requester
+    if args.canary_token_env:
+        tok_val = str(os.environ.get(args.canary_token_env) or "").strip()
+        if not tok_val:
+            print(f"ERROR: 環境變數 {args.canary_token_env} 未設定或為空", file=sys.stderr)
+            return 2
+        _canary_hdrs = {"X-AirGuard-Canary-Token": tok_val}
+        requester_fn = lambda m, u, p, t: default_http_requester(m, u, p, t, extra_headers=_canary_hdrs)  # noqa: E731
 
     try:
         report = run_w6c_live_ml_smoke(
@@ -1225,6 +1245,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout_sec=args.timeout,
             commit_sha=args.commit_sha,
             deployment_id=args.deployment_id,
+            requester=requester_fn,
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
