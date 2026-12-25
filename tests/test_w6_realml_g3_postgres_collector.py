@@ -626,13 +626,13 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
         self.assertEqual(safe_line, "ERROR: HourlyStoreUnavailableError:hourly_store_unavailable")
         self.assertNotIn("raw_untrusted", safe_line)
 
-    def test_hourly_g3_collector_workflow_security_and_exact_20_utc_cron_contract(self) -> None:
-        """G3 Phase 2：正式 `.github/workflows/w6-realml-g3-hourly-collector.yml` 僅允許精確 `20 * * * *` 排程＋手動觸發、零輸入注入與強制 Direct TLS。"""
+    def test_hourly_g3_collector_workflow_security_and_exact_23_utc_cron_contract(self) -> None:
+        """G3 Phase 2：正式 `.github/workflows/w6-realml-g3-hourly-collector.yml` 僅允許精確單一離峰 `23 * * * *` 排程＋手動觸發、零輸入注入與強制 Direct TLS。"""
         wf_path = REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector.yml"
         self.assertTrue(wf_path.is_file(), "缺少 G3 逐時收集工作流")
         wf_text = wf_path.read_text(encoding="utf-8")
 
-        # 1) 觸發器嚴格限制：僅允許 workflow_dispatch 與單一每小時 :20 UTC schedule，禁止 push / pull_request / workflow_run
+        # 1) 觸發器嚴格限制：僅允許 workflow_dispatch 與單一每小時 :23 UTC 離峰 schedule（禁止加倍 Cron 與 push/pull_request/workflow_run）
         self.assertIn("workflow_dispatch:", wf_text)
         self.assertIn("schedule:", wf_text)
         cron_lines = [
@@ -640,7 +640,7 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
             for line in wf_text.splitlines()
             if line.strip().startswith("- cron:")
         ]
-        self.assertEqual(cron_lines, ['- cron: "20 * * * *"'])
+        self.assertEqual(cron_lines, ['- cron: "23 * * * *"'])
         for line in wf_text.splitlines():
             s = line.strip()
             if not s.startswith("#"):
@@ -663,7 +663,7 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
             "--prune-audit-retention-days 30",
             "--mode verify-readiness",
             "--mode verify-42-features",
-            "if: steps.collect.outcome == 'success'",
+            "if: (success() || failure()) && steps.collect.outcome == 'success'",
             "is_neon_pooler",
             "if-no-files-found: ignore",
             "secrets.MOENV_API_KEY",

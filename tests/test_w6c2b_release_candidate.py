@@ -587,8 +587,8 @@ class TestW6c2bHourlyCollectorAndNoScheduler(unittest.TestCase):
                 ]
                 self.assertEqual(
                     cron_lines,
-                    ['- cron: "20 * * * *"'],
-                    msg="G3 逐時收集工作流僅允許單一每小時 :20 UTC 排程",
+                    ['- cron: "23 * * * *"'],
+                    msg="G3 逐時收集工作流僅允許單一每小時 :23 UTC 離峰排程（不得加倍 Cron）",
                 )
                 continue
             for line in text.splitlines():

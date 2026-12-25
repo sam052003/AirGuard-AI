@@ -142,7 +142,11 @@
    - 預期結果：`ingestion_status="passed"`（6/6 寫入）、`ml_readiness_status="blocked_warmup"`、`verify-42-features` 回 `overall_status="blocked_warmup"`（`all_stations_42_features_ready=false`）——確認初期不足 6 筆時**絕不冒充 Live ML Ready**。
 
 ### Step 4｜經 Owner 另行核准後啟用每小時排程並驗證 6h+ 暖機
-1. 確認單次寫入、三角色隔離與費用配額皆正常後，再由 Owner 獨立核准解除 `schedule:`（`cron: "20 * * * *"`）。
+1. 確認單次寫入、三角色隔離與費用配額皆正常後，再由 Owner 獨立核准解除 `schedule:`（改採離峰單一每小時 `cron: "23 * * * *"`）。
+   - **2026-12-25 排程未觸發診斷與最低額度修復**：PR #57 於 `11:43Z` 首次由手動工作流加入 `cron: "20 * * * *"` 後，`12:20Z`–`15:20Z` 共 4 個時槽均未見 `event=schedule` 觸發（GitHub Actions 新註冊排程未同步／`:20` 整十分鐘佇列高峰略過）。本修復將排程改為非整十離峰 **`23 * * * *`** 以強制 GitHub Actions 重新註冊排程，並修正 `verify-42-features` 步驟條件為 `if: (success() || failure()) && steps.collect.outcome == 'success'`，確保暖機期間即使 `verify-readiness` 誠實回傳 `exit 2 (blocked_warmup)` 仍持續產出 42 維特徵驗證報告。
+   - **配額影響評估（維持嚴格 1 次／小時，不加倍 Cron）**：
+     - **GitHub Actions**：維持 `720 次／月`（`+0` 次／月；公開倉庫免費 Runner `$0`；即便以每次 `~0.7 分鐘` 計僅 `~504 分鐘／月`）。若加倍為每小時 2 次將倍增至 `1,440 次／月`（`~1,008 分鐘／月`）卻不會增加任何新的小時觀測槽。
+     - **Neon Free（`0.5 GB` 儲存／`100 CU-hours／月` 算力）**：每次喚醒執行 `~10s`＋5 分鐘自動休眠約 `~5.2 分鐘／小時`，於 `0.25 CU` 下月耗約 `~15.6 CU-hours／月`（`+0` 增幅，遠低於 `100 CU-hours／月` 上限）；加倍為每小時 2 次將使月算力倍增至 `~31.2 CU-hours／月` 且毫無必要，故嚴格維持單一每小時排程。
 2. 累計至少 6–8 小時後，執行不勾選 `allow_cold_start_warmup` 的手動或排程檢核，確認臺中六站 `28,29,30,31,32,88` 皆達成：
    - `ingestion_status="passed"`、`ml_readiness_status="passed"`（`ml_history_ready=true`）
    - `verify-42-features` 達成 `all_stations_42_features_ready=true`（初期為 `ready_with_missing_long_lags`，累計滿 7 天或補入歷史後進入 `ready_full_lags`）。
