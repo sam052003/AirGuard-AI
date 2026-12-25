@@ -28,6 +28,11 @@ on:
         type: boolean
         required: false
         default: false
+      backfill_p488_live:
+        description: "選填：於手動觸發時先回補環境部官方 AQX_P_488 近 168 小時逐時 PM2.5（僅取當小時 pm2.5，排除 pm2.5_avg 與 AQI；排程預設不啟用）"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -93,6 +98,24 @@ jobs:
               "schedule_cron": "23 * * * *",
           }, indent=2))
           PY
+
+      - name: Optional manual backfill of official AQX_P_488 hourly PM2.5 (workflow_dispatch opt-in only)
+        if: github.event_name == 'workflow_dispatch' && inputs.backfill_p488_live == true
+        env:
+          MOENV_API_KEY: ${{ secrets.MOENV_API_KEY }}
+          AIRGUARD_COLLECTOR_DATABASE_URL: ${{ secrets.AIRGUARD_COLLECTOR_DATABASE_URL }}
+          AIRGUARD_POSTGRES_AUTO_MIGRATE: "false"
+        run: |
+          mkdir -p collector-artifacts
+          python scripts/w6c2b_hourly_collector.py \
+            --mode backfill-p488 \
+            --live \
+            --postgres-dsn-env AIRGUARD_COLLECTOR_DATABASE_URL \
+            --stations 28,29,30,31,32,88 \
+            --p488-limit-per-station 168 \
+            --prune-retention-hours 168 \
+            --prune-audit-retention-days 30 \
+            --json-out collector-artifacts/hourly-p488-backfill-summary.json
 
       - name: Collect official AQX_P_432 hourly PM2.5 for Taichung 6 stations with bounded retention
         id: collect
@@ -164,6 +187,7 @@ jobs:
               return json.loads(fp.read_text(encoding="utf-8")) if fp.is_file() else None
 
           col = load_json("collector-artifacts/hourly-collector-summary.json") or {}
+          p488 = load_json("collector-artifacts/hourly-p488-backfill-summary.json")
           rd = load_json("collector-artifacts/hourly-readiness-verdict.json") or {}
           f42 = load_json("collector-artifacts/hourly-42-feature-verdict.json") or {}
           up = col.get("upsert") or {}
@@ -176,12 +200,19 @@ jobs:
               f"- **retrieved_at_utc**: `{col.get('retrieved_at_utc')}`",
               f"- **accepted_for_upsert**: `{col.get('accepted_for_upsert')}` / 6",
               f"- **upsert**: inserted=`{up.get('inserted')}`, deduplicated=`{up.get('deduplicated')}`, conflicts=`{up.get('conflicting_redeliveries')}`, rejected=`{up.get('rejected')}`",
+          ]
+          if isinstance(p488, dict):
+              up488 = p488.get("upsert") or {}
+              lines.append(
+                  f"- **optional_p488_backfill**: accepted=`{p488.get('accepted_for_upsert')}`, inserted=`{up488.get('inserted')}`, deduplicated=`{up488.get('deduplicated')}`, conflicts=`{up488.get('conflicting_redeliveries')}`, skipped_old=`{p488.get('skipped_older_than_retention')}`"
+              )
+          lines.extend([
               f"- **observation_prune_cutoff_utc**: `{col.get('observation_prune_cutoff_utc')}` (pruned_rows=`{col.get('pruned_rows')}`, pruned_audit_rows=`{col.get('pruned_audit_rows')}`)",
               f"- **ingestion_status**: `{rd.get('ingestion_status')}` (`ingestion_success={rd.get('ingestion_success')}`)",
               f"- **ml_readiness_status**: `{rd.get('ml_readiness_status')}` (`ml_history_ready={rd.get('ml_history_ready')}`)",
               f"- **42-feature overall_status**: `{f42.get('overall_status')}` (`all_stations_42_features_ready={f42.get('all_stations_42_features_ready')}`, `all_stations_full_169h_lags_ready={f42.get('all_stations_full_169h_lags_ready')}`)",
               f"- **honesty flags**: `forward_fill_used={f42.get('forward_fill_used')}`, `missing_filled_with_zero={f42.get('missing_filled_with_zero')}`, `ml_live_verified={f42.get('ml_live_verified')}`, `w3_test_split={f42.get('w3_test_split')}`",
-          ]
+          ])
           with open(summary_path, "a", encoding="utf-8") as fh:
               fh.write("\n".join(lines) + "\n")
           PY
@@ -194,6 +225,7 @@ jobs:
           if-no-files-found: ignore
           path: |
             collector-artifacts/hourly-collector-summary.json
+            collector-artifacts/hourly-p488-backfill-summary.json
             collector-artifacts/hourly-readiness-verdict.json
             collector-artifacts/hourly-42-feature-verdict.json
           retention-days: 7

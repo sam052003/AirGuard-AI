@@ -133,6 +133,81 @@ def aqi_record_to_hourly_pm25_observation(
     }
 
 
+def historical_aqi_record_to_hourly_pm25_observation(
+    record: Mapping[str, Any],
+    *,
+    retrieved_at_utc: str | datetime | None = None,
+    max_valid_pm25_ug_m3: float | None = MAX_VALID_PM25_UG_M3,
+) -> dict[str, Any]:
+    """將已解析之官方 AQX_P_488 歷史紀錄轉換為單一逐時 PM2.5 觀測槽位（僅取當小時 observed_pm25_ug_m3）。
+
+    嚴格禁止：
+    - 不使用 `pm25_moving_avg_ug_m3`（移動平均）或 `official_aqi`。
+    - 缺值或無效值維持 `value_ug_m3=None`，絕不補 0 或前向填補。
+    - 必須具備含明確時區之整點 `observed_at_utc` 與 `retrieved_at_utc`，且拒絕 `observed_at_utc > retrieved_at_utc`。
+    - `published_at_utc` 維持 `None`（AQX_P_488 未另提供發布延遲時間戳），`available_at_utc` 取 `max(observed_at_utc, retrieved_at_utc)` 確保因果安全。
+    """
+    if not isinstance(record, Mapping):
+        raise ValueError("AQX_P_488 紀錄必須為物件")
+    src = str(record.get("source_id") or "").strip()
+    if src != "AQX_P_488":
+        raise ValueError(f"僅接受 source_id='AQX_P_488' 之官方歷史紀錄（實測：{src!r}）")
+
+    sid = validate_station_id(str(record.get("station_id") or ""))
+    obs_dt = _parse_explicit_utc(record.get("observed_at_utc"), field_name="observed_at_utc")
+    if obs_dt.minute != 0 or obs_dt.second != 0 or obs_dt.microsecond != 0:
+        raise ValueError("AQX_P_488 observed_at_utc 非 UTC 整點時槽，拒絕猜測對齊")
+
+    raw_ret = retrieved_at_utc if retrieved_at_utc is not None else record.get("retrieved_at_utc")
+    ret_dt = _parse_explicit_utc(raw_ret, field_name="retrieved_at_utc")
+    if obs_dt > ret_dt:
+        raise ValueError("AQX_P_488 observed_at_utc 不可晚於 retrieved_at_utc")
+    available_dt = max(obs_dt, ret_dt)
+
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
+    raw_val = record.get("observed_pm25_ug_m3")
+    raw_status = str(record.get("pm25_status") or "").strip().lower()
+
+    if raw_status == "invalid":
+        value: float | None = None
+        qflag = "invalid"
+    elif raw_val is None or raw_status == "missing":
+        value = None
+        qflag = "missing"
+    elif isinstance(raw_val, bool):
+        value = None
+        qflag = "invalid"
+    else:
+        try:
+            fval = float(raw_val)
+        except (TypeError, ValueError):
+            value = None
+            qflag = "invalid"
+        else:
+            if not math.isfinite(fval) or fval < 0.0 or (max_pm25 is not None and fval > max_pm25):
+                value = None
+                qflag = "invalid"
+            else:
+                value = fval
+                qflag = "ok"
+
+    return {
+        "source_id": "AQX_P_488",
+        "station_id": sid,
+        "station_name": record.get("station_name"),
+        "pollutant": "PM2.5",
+        "value_ug_m3": value,
+        "unit": "μg/m³",
+        "quality_flag": qflag,
+        "observed_at_utc": obs_dt.isoformat(),
+        "published_at_utc": None,
+        "retrieved_at_utc": ret_dt.isoformat(),
+        "available_at_utc": available_dt.isoformat(),
+        "averaging_window": "hourly",
+        "fusion_version": HOURLY_FUSION_CONTRACT_VERSION,
+    }
+
+
 def build_sources_from_hourly_observations(
     observations: Sequence[Mapping[str, Any]],
     *,

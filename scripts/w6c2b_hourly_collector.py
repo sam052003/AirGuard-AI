@@ -26,8 +26,11 @@ if str(SRC_DIR) not in sys.path:
 
 from airguard.hourly_collector import (  # noqa: E402
     DEFAULT_MAX_P432_SNAPSHOT_AGE_HOURS,
+    DEFAULT_P488_LIMIT_PER_STATION,
     assess_six_station_42_feature_readiness,
     backfill_aqx_p13_payload_once,
+    backfill_aqx_p488_live_once,
+    backfill_aqx_p488_payload_once,
     collect_aqx_p432_live_once,
     collect_aqx_p432_payload_once,
     evaluate_collector_readiness,
@@ -76,9 +79,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=("collect-once", "backfill-p13", "verify-readiness", "verify-42-features"),
+        choices=("collect-once", "backfill-p13", "backfill-p488", "verify-readiness", "verify-42-features"),
         default="collect-once",
-        help="collect-once：單次收集 AQX_P_432；backfill-p13：單次回補 AQX_P_13；verify-readiness：驗證收集摘要；verify-42-features：直接從資料庫實測六站 42 維因果特徵就緒度",
+        help="collect-once：單次收集 AQX_P_432；backfill-p13：單次離線回補 AQX_P_13；backfill-p488：單次回補官方 AQX_P_488 逐時 PM2.5；verify-readiness：驗證收集摘要；verify-42-features：直接從資料庫實測六站 42 維因果特徵就緒度",
     )
     parser.add_argument("--as-of-utc", default=None, help="verify-42-features 模式之基準時間 ISO-8601（省略時使用當前 UTC）")
     parser.add_argument("--readiness-input-json", default=None, help="verify-readiness 模式之收集摘要 JSON 檔路徑")
@@ -123,6 +126,12 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=None,
         help="選填：清理超過 N 天之舊稽核紀錄（須 >= 7；正式排程建議設為 30）",
+    )
+    parser.add_argument(
+        "--p488-limit-per-station",
+        type=int,
+        default=DEFAULT_P488_LIMIT_PER_STATION,
+        help="backfill-p488 --live 每站最多擷取之官方 AQX_P_488 筆數（預設 168，上限 200）",
     )
     parser.add_argument("--json-out", default=None, help="選填：將摘要 JSON 寫入指定檔案")
     args = parser.parse_args(argv)
@@ -240,6 +249,26 @@ def main(argv: list[str] | None = None) -> int:
                     retrieved_at_utc=args.retrieved_at_utc,
                     station_ids=station_list,
                     max_snapshot_age_hours=max_age,
+                    prune_retention_hours=args.prune_retention_hours,
+                    prune_audit_retention_days=args.prune_audit_retention_days,
+                    is_live_api=False,
+                )
+        elif args.mode == "backfill-p488":
+            if args.live:
+                report = backfill_aqx_p488_live_once(
+                    store,
+                    station_ids=station_list,
+                    limit_per_station=int(args.p488_limit_per_station),
+                    prune_retention_hours=args.prune_retention_hours,
+                    prune_audit_retention_days=args.prune_audit_retention_days,
+                )
+            else:
+                payload = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
+                report = backfill_aqx_p488_payload_once(
+                    payload,
+                    store,
+                    retrieved_at_utc=args.retrieved_at_utc,
+                    station_ids=station_list,
                     prune_retention_hours=args.prune_retention_hours,
                     prune_audit_retention_days=args.prune_audit_retention_days,
                     is_live_api=False,
