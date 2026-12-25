@@ -346,6 +346,8 @@ class _StubVercelAPI:
         fail_post_exception: Exception | None = None,
         omit_created_id_for_key: str | None = None,
         downgrade_db_env_type_on_read: str | None = None,
+        downgrade_env_type_by_key: Mapping[str, str] | None = None,
+        override_targets_by_key_on_read: Mapping[str, list[str]] | None = None,
         fail_post_write_get: bool = False,
         fail_delete: bool = False,
         initial_envs: list[dict[str, Any]] | None = None,
@@ -359,6 +361,8 @@ class _StubVercelAPI:
         self.fail_post_exception = fail_post_exception
         self.omit_created_id_for_key = omit_created_id_for_key
         self.downgrade_db_env_type_on_read = downgrade_db_env_type_on_read
+        self.downgrade_env_type_by_key = dict(downgrade_env_type_by_key or {})
+        self.override_targets_by_key_on_read = dict(override_targets_by_key_on_read or {})
         self.fail_post_write_get = fail_post_write_get
         self.fail_delete = fail_delete
         self.envs: dict[str, dict[str, Any]] = {}
@@ -400,8 +404,13 @@ class _StubVercelAPI:
             out_envs: list[dict[str, Any]] = []
             for item in self.envs.values():
                 rec = dict(item)
-                if rec.get("key") == "AIRGUARD_DATABASE_URL" and self.downgrade_db_env_type_on_read:
+                k_rec = str(rec.get("key") or "")
+                if k_rec == "AIRGUARD_DATABASE_URL" and self.downgrade_db_env_type_on_read:
                     rec["type"] = self.downgrade_db_env_type_on_read
+                if k_rec in self.downgrade_env_type_by_key:
+                    rec["type"] = self.downgrade_env_type_by_key[k_rec]
+                if k_rec in self.override_targets_by_key_on_read:
+                    rec["target"] = list(self.override_targets_by_key_on_read[k_rec])
                 out_envs.append(rec)
             return 200, {"envs": out_envs}
 
@@ -1203,6 +1212,260 @@ class TestW6RealMLG4Integration(unittest.TestCase):
             with redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as se:
                     reader_setup_mod.main([bad_flag, "should_not_be_accepted"])
+                self.assertEqual(se.exception.code, 2)
+
+    def test_mission_c_moenv_canary_masked_setup_validation_allowlist_and_zero_leak(self) -> None:
+        """Mission C + PR #62 R1 P1：驗證隔離 Canary MOENV_API_KEY 完整非破壞性契約（首次非覆寫交付、既有 Secret Fail-Closed、409 並發、Timeout/5xx/缺 ID 不確定狀態、寫後型別與目標範圍驗證失敗及零密鑰洩漏）。"""
+        from scripts import w6_realml_g4_moenv_canary_setup as moenv_setup_mod
+
+        fake_valid_key = "11111111-2222-3333-4444-555555555555"
+        anchor = datetime(2026, 12, 25, 16, 0, 0, tzinfo=UTC)
+
+        class _GoodMOENVClient(_StubLiveMOENVClient):
+            def fetch(self, dataset_id: str, *, limit: int = 1000, offset: int = 0, timeout: float | None = None) -> dict[str, Any]:
+                if dataset_id == "AQX_P_13":
+                    return {
+                        "records": [
+                            {
+                                "siteid": "32",
+                                "sitename": "西屯",
+                                "county": "臺中市",
+                                "itemengname": "PM2.5",
+                                "itemunit": "μg/m3",
+                                "monitordate": "2026-12-24",
+                                "monitorvalue00": "15",
+                                "monitorvalue01": "16",
+                            }
+                        ]
+                    }
+                return super().fetch(dataset_id, limit=limit, offset=offset, timeout=timeout)
+
+        class _RevokedMOENVClient:
+            def fetch(self, dataset_id: str, *, limit: int = 1000, offset: int = 0, timeout: float | None = None) -> dict[str, Any]:
+                from airguard.moenv import FetchError
+
+                raise FetchError("該 API KEY 不存在或已失效。")
+
+        # 1) 首次乾淨交付：必須使用非覆寫 POST（無 upsert=true）、核對確切 created.id、sensitive 型別與 preview/production 目標，零金鑰洩漏
+        api_ok = _StubVercelAPI()
+        rep = moenv_setup_mod.run_canary_moenv_key_setup(
+            moenv_api_key_raw=fake_valid_key,
+            client_factory=lambda _k: _GoodMOENVClient(anchor_utc=anchor),
+            vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+            vercel_http_fn=api_ok,
+        )
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["mode"], "validate_and_create_canary_moenv_key")
+        self.assertTrue(rep["created_moenv_env_ownership_confirmed"])
+        self.assertTrue(bool(rep["created_moenv_env_id"]))
+        self.assertTrue(rep["moenv_key_delivered_as_sensitive"])
+        self.assertTrue(rep["post_write_verified"])
+        self.assertEqual(rep["vercel_targets"], ["preview", "production"])
+        post_calls_ok = [(u, b) for m, u, b in api_ok.calls if m == "POST"]
+        self.assertEqual(len(post_calls_ok), 1)
+        self.assertNotIn("upsert=true", post_calls_ok[0][0])
+        self.assertEqual(post_calls_ok[0][1]["type"], "sensitive")
+        self.assertEqual(post_calls_ok[0][1]["target"], ["preview", "production"])
+        raw_rep = json.dumps(rep, ensure_ascii=False)
+        self.assertNotIn(fake_valid_key, raw_rep)
+        self.assertNotIn(TEST_VERCEL_TOKEN, raw_rep)
+
+        # 2) 既有 MOENV_API_KEY 保護：Preflight GET /env 偵測既有 Secret 必直接 Fail-Closed（零 POST、零 DELETE、零上游呼叫、原 Secret 完好）
+        api_existing = _StubVercelAPI(
+            initial_envs=[
+                {"id": "env_preexisting_moenv_99", "key": "MOENV_API_KEY", "type": "sensitive", "target": ["preview", "production"]},
+            ]
+        )
+        moenv_called = [0]
+
+        def _forbid_moenv_call(_k: str) -> Any:
+            moenv_called[0] += 1
+            raise AssertionError("既有 MOENV_API_KEY 存在時必於 Preflight 即刻中止，不應進行後續寫入流程！")
+
+        with self.assertRaises(NeonSetupValidationError) as ctx_exist:
+            moenv_setup_mod.run_canary_moenv_key_setup(
+                moenv_api_key_raw=fake_valid_key,
+                client_factory=_forbid_moenv_call,
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_existing,
+            )
+        self.assertEqual(ctx_exist.exception.code, "existing_canary_moenv_key_requires_controlled_rotation")
+        self.assertTrue(ctx_exist.exception.recovery["preexisting_secret_untouched"])
+        self.assertEqual(moenv_called[0], 0)
+        self.assertEqual([m for m, _u, _b in api_existing.calls if m in ("POST", "DELETE")], [])
+        self.assertIn("env_preexisting_moenv_99", api_existing.envs)
+
+        # 3) 409 並發衝突（Preflight 通過後另一操作者先建立）：確定未建立，零 DELETE、partial_state_manual_action_required=False
+        api_409 = _StubVercelAPI(fail_post_key="MOENV_API_KEY", fail_post_status=409)
+        with self.assertRaises(NeonSetupValidationError) as ctx_409:
+            moenv_setup_mod.run_canary_moenv_key_setup(
+                moenv_api_key_raw=fake_valid_key,
+                client_factory=lambda _k: _GoodMOENVClient(anchor_utc=anchor),
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_409,
+            )
+        self.assertEqual(ctx_409.exception.code, "canary_moenv_key_already_exists_concurrent")
+        self.assertFalse(ctx_409.exception.recovery["vercel_write_state_indeterminate"])
+        self.assertFalse(ctx_409.exception.recovery["vercel_cleanup_attempted"])
+        self.assertFalse(ctx_409.exception.recovery["partial_state_manual_action_required"])
+        self.assertEqual([m for m, _u, _b in api_409.calls if m == "DELETE"], [])
+
+        # 4) API Timeout、HTTP 500、缺少 created.id（結果不確定）：嚴禁盲刪、不報告成功、輸出脫敏人工復原指示且零 Secret 洩漏
+        for label, api_unc, expected_code in (
+            ("timeout", _StubVercelAPI(fail_post_key="MOENV_API_KEY", fail_post_exception=TimeoutError("simulated_timeout")), "vercel_moenv_key_write_timeout_or_network_error"),
+            ("http_500", _StubVercelAPI(fail_post_key="MOENV_API_KEY", fail_post_status=500), "vercel_moenv_key_write_indeterminate_http_error"),
+            ("missing_created_id", _StubVercelAPI(omit_created_id_for_key="MOENV_API_KEY"), "vercel_moenv_key_created_id_unconfirmed"),
+        ):
+            with self.subTest(indeterminate=label):
+                with self.assertRaises(NeonSetupValidationError) as ctx_u:
+                    moenv_setup_mod.run_canary_moenv_key_setup(
+                        moenv_api_key_raw=fake_valid_key,
+                        client_factory=lambda _k: _GoodMOENVClient(anchor_utc=anchor),
+                        vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                        vercel_http_fn=api_unc,
+                    )
+                self.assertEqual(ctx_u.exception.code, expected_code)
+                rec = ctx_u.exception.recovery
+                self.assertTrue(rec["vercel_write_state_indeterminate"])
+                self.assertFalse(rec["vercel_cleanup_attempted"])
+                self.assertTrue(rec["partial_state_manual_action_required"])
+                self.assertTrue(bool(rec["manual_recovery_guidance"]))
+                self.assertEqual([m for m, _u, _b in api_unc.calls if m == "DELETE"], [])
+                raw_rec = json.dumps(rec, ensure_ascii=False)
+                self.assertNotIn(fake_valid_key, raw_rec)
+                self.assertNotIn(TEST_VERCEL_TOKEN, raw_rec)
+
+        # 5) 寫後驗證失敗（被降級為 plain、缺少 production target、或寫後 GET 500 + DELETE 500）：僅刪除本次確切歸屬 ID（無額外 GET 掃描）
+        api_plain = _StubVercelAPI(downgrade_env_type_by_key={"MOENV_API_KEY": "plain"})
+        with self.assertRaises(NeonSetupValidationError) as ctx_plain:
+            moenv_setup_mod.run_canary_moenv_key_setup(
+                moenv_api_key_raw=fake_valid_key,
+                client_factory=lambda _k: _GoodMOENVClient(anchor_utc=anchor),
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_plain,
+            )
+        self.assertEqual(ctx_plain.exception.code, "vercel_moenv_key_not_confirmed_sensitive")
+        self.assertTrue(ctx_plain.exception.recovery["vercel_cleanup_attempted"])
+        self.assertTrue(ctx_plain.exception.recovery["vercel_cleanup_succeeded"])
+        self.assertEqual(ctx_plain.exception.recovery["vercel_moenv_key_env_deleted_count"], 1)
+        self.assertFalse(ctx_plain.exception.recovery["partial_state_manual_action_required"])
+        self.assertEqual(len([u for m, u, _b in api_plain.calls if m == "GET" and "/env?" in u]), 2)
+        self.assertEqual(api_plain.envs, {})
+
+        api_bad_tgt = _StubVercelAPI(override_targets_by_key_on_read={"MOENV_API_KEY": ["preview"]})
+        with self.assertRaises(NeonSetupValidationError) as ctx_tgt:
+            moenv_setup_mod.run_canary_moenv_key_setup(
+                moenv_api_key_raw=fake_valid_key,
+                client_factory=lambda _k: _GoodMOENVClient(anchor_utc=anchor),
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_bad_tgt,
+            )
+        self.assertEqual(ctx_tgt.exception.code, "vercel_moenv_key_targets_mismatch")
+        self.assertEqual(ctx_tgt.exception.recovery["vercel_moenv_key_env_deleted_count"], 1)
+        self.assertEqual(api_bad_tgt.envs, {})
+
+        api_extra_tgt = _StubVercelAPI(override_targets_by_key_on_read={"MOENV_API_KEY": ["preview", "production", "development"]})
+        with self.assertRaises(NeonSetupValidationError) as ctx_etgt:
+            moenv_setup_mod.run_canary_moenv_key_setup(
+                moenv_api_key_raw=fake_valid_key,
+                client_factory=lambda _k: _GoodMOENVClient(anchor_utc=anchor),
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_extra_tgt,
+            )
+        self.assertEqual(ctx_etgt.exception.code, "vercel_moenv_key_targets_mismatch")
+        self.assertEqual(ctx_etgt.exception.recovery["vercel_moenv_key_env_deleted_count"], 1)
+        self.assertEqual(api_extra_tgt.envs, {})
+
+        # 直接測試 cleanup_owned_canary_moenv_env：嚴禁刪除 preexisting ID（零 DELETE）
+        api_pre_guard = _StubVercelAPI(
+            initial_envs=[
+                {"id": "env_preexisting_moenv_99", "key": "MOENV_API_KEY", "type": "sensitive", "target": ["preview", "production"]},
+            ]
+        )
+        ok_clean, del_cnt = moenv_setup_mod.cleanup_owned_canary_moenv_env(
+            project_id=APPROVED_CANARY_VERCEL_PROJECT_ID,
+            team_id=APPROVED_VERCEL_TEAM_ID,
+            vercel_token=TEST_VERCEL_TOKEN,
+            created_env_ids=["env_preexisting_moenv_99"],
+            preexisting_env_ids=["env_preexisting_moenv_99"],
+            http_fn=api_pre_guard,
+        )
+        self.assertFalse(ok_clean)
+        self.assertEqual(del_cnt, 0)
+        self.assertEqual([m for m, _u, _b in api_pre_guard.calls if m == "DELETE"], [])
+        self.assertIn("env_preexisting_moenv_99", api_pre_guard.envs)
+
+        api_del_fail = _StubVercelAPI(fail_post_write_get=True, fail_delete=True)
+        with self.assertRaises(NeonSetupValidationError) as ctx_df:
+            moenv_setup_mod.run_canary_moenv_key_setup(
+                moenv_api_key_raw=fake_valid_key,
+                client_factory=lambda _k: _GoodMOENVClient(anchor_utc=anchor),
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_del_fail,
+            )
+        self.assertEqual(ctx_df.exception.code, "vercel_env_post_write_verification_failed")
+        self.assertTrue(ctx_df.exception.recovery["vercel_cleanup_attempted"])
+        self.assertFalse(ctx_df.exception.recovery["vercel_cleanup_succeeded"])
+        self.assertTrue(ctx_df.exception.recovery["partial_state_manual_action_required"])
+
+        # 6) 禁止寫入正式 Production 專案 ID、失效金鑰於寫入前拒絕、CLI main() 零金鑰輸出並拒絕明文參數
+        for prod_pid in sorted(FORBIDDEN_PRODUCTION_PROJECT_IDS):
+            with self.assertRaises(NeonSetupValidationError) as ctx_p:
+                moenv_setup_mod.run_canary_moenv_key_setup(
+                    moenv_api_key_raw=fake_valid_key,
+                    vercel_project_id=prod_pid,
+                    client_factory=lambda _k: _GoodMOENVClient(anchor_utc=anchor),
+                    vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                    vercel_http_fn=_StubVercelAPI(),
+                )
+            self.assertEqual(ctx_p.exception.code, "production_vercel_project_forbidden")
+
+        api_rev = _StubVercelAPI()
+        with self.assertRaises(NeonSetupValidationError) as ctx_r:
+            moenv_setup_mod.run_canary_moenv_key_setup(
+                moenv_api_key_raw=fake_valid_key,
+                client_factory=lambda _k: _RevokedMOENVClient(),
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_rev,
+            )
+        self.assertEqual(ctx_r.exception.code, "moenv_api_key_upstream_verification_failed")
+        self.assertEqual([m for m, _u, _b in api_rev.calls if m == "POST"], [])
+
+        # CLI main() 端到端測試（成功 stdout 與失敗 stderr 均零金鑰洩漏）
+        api_cli_ok = _StubVercelAPI()
+        out_cli, err_cli = io.StringIO(), io.StringIO()
+        with (
+            patch.object(moenv_setup_mod, "load_vercel_cli_token", return_value=TEST_VERCEL_TOKEN),
+            patch.object(moenv_setup_mod, "_default_vercel_http", side_effect=api_cli_ok),
+            patch.object(moenv_setup_mod, "MOENVClient", side_effect=lambda api_key, timeout=15.0: _GoodMOENVClient(anchor_utc=anchor)),
+            patch("getpass.getpass", return_value=fake_valid_key),
+            redirect_stdout(out_cli),
+            redirect_stderr(err_cli),
+        ):
+            rc_cli = moenv_setup_mod.main([])
+        self.assertEqual(rc_cli, 0, msg=err_cli.getvalue())
+        self.assertNotIn(fake_valid_key, out_cli.getvalue())
+        self.assertNotIn(TEST_VERCEL_TOKEN, out_cli.getvalue())
+        self.assertIn('"post_write_verified": true', out_cli.getvalue())
+
+        out_cli_err, err_cli_err = io.StringIO(), io.StringIO()
+        with (
+            patch.object(moenv_setup_mod, "load_vercel_cli_token", return_value=TEST_VERCEL_TOKEN),
+            patch.object(moenv_setup_mod, "_default_vercel_http", side_effect=api_cli_ok),
+            patch("getpass.getpass", return_value=fake_valid_key),
+            redirect_stdout(out_cli_err),
+            redirect_stderr(err_cli_err),
+        ):
+            rc_cli_exist = moenv_setup_mod.main([])
+        self.assertEqual(rc_cli_exist, 1)
+        self.assertIn("existing_canary_moenv_key_requires_controlled_rotation", err_cli_err.getvalue())
+        self.assertNotIn(fake_valid_key, err_cli_err.getvalue())
+        self.assertNotIn(TEST_VERCEL_TOKEN, err_cli_err.getvalue())
+
+        for bad_flag in ("--api-key", "--token"):
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as se:
+                    moenv_setup_mod.main([bad_flag, "nope"])
                 self.assertEqual(se.exception.code, 2)
 
 
