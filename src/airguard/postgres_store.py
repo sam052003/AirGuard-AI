@@ -253,6 +253,7 @@ class PostgresHourlyObservationStore:
         self._schema_initialized = not self._auto_migrate
         self._closed = False
         self._init_error: HourlyStoreUnavailableError | None = None
+        self._is_pooler = False
 
         try:
             self._dsn = validate_and_harden_postgres_dsn(
@@ -261,6 +262,7 @@ class PostgresHourlyObservationStore:
                 connect_timeout_sec=self._connect_timeout_sec,
             )
             self._raw_redacted = redact_database_url(self._dsn)
+            self._is_pooler = bool(classify_postgres_endpoint(self._dsn).get("is_neon_pooler"))
         except HourlyStoreUnavailableError as exc:
             if not lazy_init:
                 raise
@@ -296,34 +298,45 @@ class PostgresHourlyObservationStore:
         if self._init_error is not None:
             raise self._init_error
 
-        options_str = f"-c statement_timeout={self._statement_timeout_ms}"
+        # Neon PgBouncer (-pooler) 交易連線池拒絕於 startup packet 帶入 `options=-c statement_timeout=...`
+        # （會觸發 FATAL: unsupported startup parameter: statement_timeout）。
+        # 因此絕不於 startup options 設定 statement_timeout，改由 `_run_with_connection()` 於交易內以
+        # 交易作用域 `SELECT set_config('statement_timeout', %s, true)` 安全套用；
+        # 並於 Neon Pooler 停用 client-side prepared statements (`prepare_threshold=None`) 防交易池衝突。
+        connect_kwargs: dict[str, Any] = {
+            "connect_timeout": self._connect_timeout_sec,
+        }
+        if self._is_pooler:
+            connect_kwargs["prepare_threshold"] = None
+
         if self._connect_fn is not None:
-            return self._connect_fn(
-                self._dsn,
-                connect_timeout=self._connect_timeout_sec,
-                options=options_str,
-            )
+            return self._connect_fn(self._dsn, **connect_kwargs)
 
         psycopg, dict_row = _import_psycopg()
         return psycopg.connect(
             self._dsn,
-            connect_timeout=self._connect_timeout_sec,
-            options=options_str,
             row_factory=dict_row,
+            **connect_kwargs,
         )
 
     def _run_with_connection(self, op: Callable[[Any], Any], *, transactional: bool = False) -> Any:
         """執行受有界重試與安全錯誤轉譯保護之資料庫操作（絕不洩露密碼／完整 DSN）。"""
         last_reason = "hourly_store_connection_failed"
         attempts = self._max_retries + 1
+        timeout_setting = f"{self._statement_timeout_ms}ms"
         for attempt in range(attempts):
             conn = None
             try:
                 conn = self._open_connection()
-                if transactional:
-                    with conn.transaction():
-                        return op(conn)
-                return op(conn)
+                # 無論讀寫一律以交易內 local set_config 套用 statement_timeout，
+                # 確保 PgBouncer 交易連線池與直連 PostgreSQL 皆強制執行且不污染共享工作階段。
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT set_config('statement_timeout', %s, true)",
+                            (timeout_setting,),
+                        )
+                    return op(conn)
             except HourlyStoreUnavailableError:
                 raise
             except ValueError:
