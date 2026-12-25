@@ -41,6 +41,7 @@ from .live_history import (
     _parse_explicit_utc,
     aqi_record_to_hourly_pm25_observation,
     build_sources_from_hourly_observations,
+    historical_aqi_record_to_hourly_pm25_observation,
 )
 from .moenv import (
     MAX_VALID_PM25_UG_M3,
@@ -50,6 +51,7 @@ from .moenv import (
     DataError,
     FetchError,
     parse_aqi,
+    parse_historical_aqi,
     parse_hourly_pm25,
     validate_max_valid_pm25,
     validate_station_id,
@@ -62,6 +64,9 @@ SHORT_LAG_HOURS: tuple[int, ...] = (0, 1, 3, 6, 12, 24)
 LONG_LAG_HOURS: tuple[int, ...] = (48, 168)
 DEFAULT_P432_INGEST_VERSION = "w6c2b.collector.p432.v1"
 DEFAULT_P13_INGEST_VERSION = "w6c2b.collector.p13.v1"
+DEFAULT_P488_INGEST_VERSION = "w6c2b.collector.p488.v1"
+DEFAULT_P488_LIMIT_PER_STATION = 168
+MAX_P488_LIMIT_PER_STATION = 200
 DEFAULT_MAX_P432_SNAPSHOT_AGE_HOURS = float(MAX_OBSERVATION_AGE_HOURS)
 
 
@@ -455,6 +460,185 @@ def backfill_aqx_p13_payload_once(
         "stations_ml_eligible_count": eligible_count,
         "all_stations_ml_eligible": eligible_count == len(targets),
     }
+
+
+def backfill_aqx_p488_payload_once(
+    payload: Any,
+    store: HourlyObservationStore,
+    *,
+    retrieved_at_utc: datetime | str | None = None,
+    station_ids: Sequence[str] | None = None,
+    max_valid_pm25_ug_m3: float | None = MAX_VALID_PM25_UG_M3,
+    ingest_version: str = DEFAULT_P488_INGEST_VERSION,
+    prune_retention_hours: int | None = None,
+    prune_audit_retention_days: int | None = None,
+    is_live_api: bool = False,
+) -> dict[str, Any]:
+    """單次解析官方 `AQX_P_488` 歷史逐時資料並回補真實當小時 `observed_pm25_ug_m3`（嚴禁使用移動平均或 AQI，絕不前向填補或補 0）。"""
+    targets = _normalize_target_stations(station_ids)
+    target_set = set(targets)
+    max_pm25 = validate_max_valid_pm25(max_valid_pm25_ug_m3)
+    if prune_retention_hours is not None and (
+        isinstance(prune_retention_hours, bool) or int(prune_retention_hours) < DEFAULT_RETENTION_HOURS
+    ):
+        raise ValueError(f"prune_retention_hours 不可低於 {DEFAULT_RETENTION_HOURS} 小時")
+    if prune_audit_retention_days is not None and (
+        isinstance(prune_audit_retention_days, bool) or int(prune_audit_retention_days) < MIN_AUDIT_RETENTION_DAYS
+    ):
+        raise ValueError(f"prune_audit_retention_days 不可低於 {MIN_AUDIT_RETENTION_DAYS} 天")
+    ret_dt = (
+        _parse_explicit_utc(retrieved_at_utc, field_name="retrieved_at_utc")
+        if retrieved_at_utc is not None
+        else datetime.now(UTC)
+    )
+    obs_prune_cutoff = (
+        compute_observation_prune_cutoff_utc(ret_dt, int(prune_retention_hours))
+        if prune_retention_hours is not None
+        else None
+    )
+
+    parsed_rows = parse_historical_aqi(
+        payload,
+        fetched_at=ret_dt,
+        max_valid_pm25_ug_m3=max_pm25,
+    )
+
+    ignored_other_stations = 0
+    skipped_older_than_retention = 0
+    rejected_pre_store: list[dict[str, Any]] = []
+    to_upsert: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(parsed_rows):
+        sid = str(row.get("station_id") or "").strip()
+        if sid not in target_set:
+            ignored_other_stations += 1
+            continue
+        try:
+            obs_dt = _parse_explicit_utc(row.get("observed_at_utc"), field_name="observed_at_utc")
+        except ValueError:
+            rejected_pre_store.append({"index": idx, "station_id": sid, "reason": "invalid_observed_timestamp"})
+            continue
+        if obs_dt > ret_dt:
+            rejected_pre_store.append(
+                {
+                    "index": idx,
+                    "station_id": sid,
+                    "observed_at_utc": obs_dt.isoformat(),
+                    "reason": "future_observed_timestamp_rejected",
+                }
+            )
+            continue
+        if obs_prune_cutoff is not None and obs_dt < obs_prune_cutoff:
+            skipped_older_than_retention += 1
+            continue
+        try:
+            hourly_obs = historical_aqi_record_to_hourly_pm25_observation(
+                row,
+                retrieved_at_utc=ret_dt,
+                max_valid_pm25_ug_m3=max_pm25,
+            )
+        except ValueError as exc:
+            rejected_pre_store.append({"index": idx, "station_id": sid, "reason": f"hourly_conversion_rejected:{exc}"})
+            continue
+        to_upsert.append(hourly_obs)
+
+    upsert_res = store.upsert_observations(
+        to_upsert,
+        ingest_version=ingest_version,
+        max_valid_pm25_ug_m3=max_pm25,
+    )
+
+    pruned_rows = store.prune_older_than(obs_prune_cutoff) if obs_prune_cutoff is not None else 0
+    pruned_audit_rows = (
+        store.prune_audit_older_than(ret_dt - timedelta(days=int(prune_audit_retention_days)))
+        if prune_audit_retention_days is not None
+        else 0
+    )
+
+    per_station_sli = {
+        sid: store.compute_freshness_sli(sid, as_of_utc=ret_dt)
+        for sid in targets
+    }
+    eligible_count = sum(1 for s in per_station_sli.values() if s.get("eligible_for_w3_ml"))
+
+    return {
+        "schema_version": COLLECTOR_SCHEMA_VERSION,
+        "source_id": "AQX_P_488",
+        "mode": "live_api" if is_live_api else "offline_fixture",
+        "is_live_api": bool(is_live_api),
+        "scheduler_enabled": False,
+        "retrieved_at_utc": ret_dt.isoformat(),
+        "target_stations": list(targets),
+        "parsed_records": len(parsed_rows),
+        "ignored_other_stations": ignored_other_stations,
+        "skipped_older_than_retention": skipped_older_than_retention,
+        "accepted_for_upsert": len(to_upsert),
+        "rejected_pre_store_count": len(rejected_pre_store),
+        "rejected_pre_store": rejected_pre_store,
+        "upsert": upsert_res,
+        "observation_prune_cutoff_utc": obs_prune_cutoff.isoformat() if obs_prune_cutoff is not None else None,
+        "pruned_rows": pruned_rows,
+        "pruned_audit_rows": pruned_audit_rows,
+        "per_station_freshness_sli": per_station_sli,
+        "stations_ml_eligible_count": eligible_count,
+        "all_stations_ml_eligible": eligible_count == len(targets),
+    }
+
+
+def backfill_aqx_p488_live_once(
+    store: HourlyObservationStore,
+    *,
+    client: MOENVClient | None = None,
+    env_file: Path | str | None = None,
+    station_ids: Sequence[str] | None = None,
+    limit_per_station: int = DEFAULT_P488_LIMIT_PER_STATION,
+    max_valid_pm25_ug_m3: float | None = MAX_VALID_PM25_UG_M3,
+    ingest_version: str = DEFAULT_P488_INGEST_VERSION,
+    prune_retention_hours: int | None = None,
+    prune_audit_retention_days: int | None = None,
+    timeout_sec: float = 15.0,
+    now_fn: Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
+    """手動單次呼叫環境部正式 `AQX_P_488`（依目標測站過濾）補齊官方歷史逐時 PM2.5，嚴守回應完成後時間戳因果性。"""
+    if isinstance(limit_per_station, bool) or not isinstance(limit_per_station, int) or not (1 <= limit_per_station <= MAX_P488_LIMIT_PER_STATION):
+        raise ValueError(f"limit_per_station 必須介於 1 與 {MAX_P488_LIMIT_PER_STATION} 之間")
+    targets = _normalize_target_stations(station_ids)
+    moenv = client or MOENVClient(timeout=timeout_sec, env_file=env_file)
+    clock = now_fn or (lambda: datetime.now(UTC))
+
+    combined_records: list[dict[str, Any]] = []
+    for sid in targets:
+        payload = moenv.fetch(
+            "AQX_P_488",
+            limit=limit_per_station,
+            filters=f"siteid,EQ,{sid}",
+            timeout=timeout_sec,
+        )
+        raw_items = payload.get("records") if isinstance(payload, Mapping) else payload
+        if isinstance(raw_items, list):
+            for rec in raw_items:
+                if isinstance(rec, Mapping):
+                    combined_records.append(dict(rec))
+
+    completed_dt = _parse_explicit_utc(clock(), field_name="retrieved_at_utc")
+    client_completed = getattr(moenv, "last_response_completed_at_utc", None)
+    if client_completed is not None:
+        client_dt = _parse_explicit_utc(client_completed, field_name="last_response_completed_at_utc")
+        retrieved_dt = max(completed_dt, client_dt)
+    else:
+        retrieved_dt = completed_dt
+
+    return backfill_aqx_p488_payload_once(
+        {"records": combined_records},
+        store,
+        retrieved_at_utc=retrieved_dt,
+        station_ids=targets,
+        max_valid_pm25_ug_m3=max_valid_pm25_ug_m3,
+        ingest_version=ingest_version,
+        prune_retention_hours=prune_retention_hours,
+        prune_audit_retention_days=prune_audit_retention_days,
+        is_live_api=True,
+    )
 
 
 def make_store_from_cli_args(

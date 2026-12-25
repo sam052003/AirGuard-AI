@@ -719,6 +719,215 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
         self.assertEqual(verdict_conflict["ingestion_status"], "degraded")
         self.assertFalse(verdict_conflict["ingestion_success"])
 
+    def test_official_p488_backfill_contract_fusion_retention_and_cli_live_mock(self) -> None:
+        """G3 官方 AQX_P_488 逐時回補：僅取當小時 pm2.5、嚴禁移動平均/AQI/未來時間、守 168h 留存、與 AQX_P_432 融合達六站 42-feature ready。"""
+        from airguard.hourly_collector import (
+            TAICHUNG_6_STATION_IDS,
+            assess_six_station_42_feature_readiness,
+            backfill_aqx_p488_live_once,
+            backfill_aqx_p488_payload_once,
+            collect_aqx_p432_payload_once,
+        )
+        from airguard.live_history import historical_aqi_record_to_hourly_pm25_observation
+        from scripts import w6c2b_hourly_collector as collector_cli
+
+        ret_dt = datetime(2026, 12, 25, 17, 45, 0, tzinfo=UTC)
+
+        # 1) 單元契約：絕不混用 pm25_moving_avg_ug_m3 / official_aqi；缺值保 None；拒錯 source / 非整點 / 未來時間
+        missing_pm25_rec = {
+            "source_id": "AQX_P_488",
+            "station_id": "32",
+            "station_name": "西屯",
+            "official_aqi": 72,
+            "observed_pm25_ug_m3": None,
+            "pm25_status": "missing",
+            "pm25_moving_avg_ug_m3": 24.5,
+            "pm25_moving_avg_status": "ok",
+            "observed_at_utc": "2026-12-25T15:00:00+00:00",
+            "retrieved_at_utc": ret_dt.isoformat(),
+        }
+        obs_miss = historical_aqi_record_to_hourly_pm25_observation(missing_pm25_rec, retrieved_at_utc=ret_dt)
+        self.assertEqual(obs_miss["source_id"], "AQX_P_488")
+        self.assertIsNone(obs_miss["value_ug_m3"])
+        self.assertEqual(obs_miss["quality_flag"], "missing")
+        self.assertIsNone(obs_miss["published_at_utc"])
+        self.assertEqual(obs_miss["available_at_utc"], ret_dt.isoformat())
+
+        with self.assertRaises(ValueError):
+            historical_aqi_record_to_hourly_pm25_observation({**missing_pm25_rec, "source_id": "AQX_P_432"}, retrieved_at_utc=ret_dt)
+        with self.assertRaises(ValueError):
+            historical_aqi_record_to_hourly_pm25_observation({**missing_pm25_rec, "observed_at_utc": "2026-12-25T15:30:00+00:00"}, retrieved_at_utc=ret_dt)
+        with self.assertRaises(ValueError):
+            historical_aqi_record_to_hourly_pm25_observation({**missing_pm25_rec, "observed_at_utc": "2026-12-25T18:00:00+00:00"}, retrieved_at_utc=ret_dt)
+
+        # 2) 六站官方 AQX_P_488（涵蓋 lag_168h..lag_1h，含未來無效紀錄、超 168h 舊紀錄、非目標測站與單槽缺值）
+        #    搭配最新 AQX_P_432（lag_0h）融合 -> 六站達 ready_with_missing_long_lags / ready_full_lags 且零 forward-fill / 零補 0
+        def _fmt_tst(utc_dt: datetime) -> str:
+            return (utc_dt + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
+
+        origin_dt = datetime(2026, 12, 25, 17, 0, 0, tzinfo=UTC)
+        p488_by_station: dict[str, list[dict[str, Any]]] = {}
+        for s_idx, sid in enumerate(TAICHUNG_6_STATION_IDS):
+            recs: list[dict[str, Any]] = []
+            # 納入 lag_1..lag_10（連續 10h）+ lag_48 + lag_168 + lag_169（應被 retention 跳過）+ lag_-1（未來，應拒收）
+            for lag_h in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 48, 168, 169):
+                t_utc = origin_dt - timedelta(hours=lag_h)
+                pm25_str = "-" if (sid == "32" and lag_h == 5) else str(round(12.0 + s_idx + 0.2 * (lag_h % 12), 1))
+                recs.append(
+                    {
+                        "siteid": sid,
+                        "sitename": f"站{sid}",
+                        "county": "臺中市",
+                        "aqi": "45",
+                        "pm2.5": pm25_str,
+                        "pm2.5_avg": "99.9",  # 故意設不同移動平均，驗證絕不被誤用
+                        "datacreationdate": _fmt_tst(t_utc),
+                    }
+                )
+            # 未來時間戳 + 非臺中測站
+            recs.append(
+                {
+                    "siteid": sid,
+                    "sitename": f"站{sid}",
+                    "county": "臺中市",
+                    "aqi": "50",
+                    "pm2.5": "33",
+                    "pm2.5_avg": "30",
+                    "datacreationdate": _fmt_tst(origin_dt + timedelta(hours=1)),
+                }
+            )
+            recs.append(
+                {
+                    "siteid": "999",
+                    "sitename": "他縣市",
+                    "county": "臺北市",
+                    "aqi": "40",
+                    "pm2.5": "15",
+                    "pm2.5_avg": "15",
+                    "datacreationdate": _fmt_tst(origin_dt - timedelta(hours=1)),
+                }
+            )
+            p488_by_station[sid] = recs
+
+        class _StubP488Client:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, int, str | None]] = []
+                self.last_response_completed_at_utc = ret_dt
+
+            def fetch(self, dataset: str, *, limit: int = 1000, offset: int = 0, filters: str | None = None, timeout: float | None = None) -> dict[str, Any]:
+                self.calls.append((dataset, limit, filters))
+                sid = str(filters or "").split(",")[-1]
+                return {"records": list(p488_by_station[sid])}
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "g3_p488_fusion.sqlite3"
+            store = SQLiteHourlyObservationStore(db_path)
+            stub_client = _StubP488Client()
+
+            rep_p488 = backfill_aqx_p488_live_once(
+                store,
+                client=stub_client,
+                prune_retention_hours=168,
+                prune_audit_retention_days=30,
+                now_fn=lambda: ret_dt,
+            )
+            self.assertEqual(rep_p488["source_id"], "AQX_P_488")
+            self.assertTrue(rep_p488["is_live_api"])
+            self.assertEqual(len(stub_client.calls), 6)
+            self.assertEqual(rep_p488["ignored_other_stations"], 6)
+            self.assertEqual(rep_p488["skipped_older_than_retention"], 6)
+            self.assertEqual(rep_p488["rejected_pre_store_count"], 6)
+            self.assertEqual(rep_p488["accepted_for_upsert"], 6 * 12)  # 12 slots in [origin-168h, origin-1h]
+            self.assertEqual(rep_p488["upsert"]["inserted"], 6 * 12)
+            self.assertEqual(rep_p488["upsert"]["conflicting_redeliveries"], 0)
+            self.assertEqual(rep_p488["observation_prune_cutoff_utc"], "2026-12-18T17:00:00+00:00")
+
+            # 二次冪等回補：零新增、全去重
+            rep_p488_dup = backfill_aqx_p488_live_once(
+                store,
+                client=stub_client,
+                prune_retention_hours=168,
+                prune_audit_retention_days=30,
+                now_fn=lambda: ret_dt,
+            )
+            self.assertEqual(rep_p488_dup["upsert"]["inserted"], 0)
+            self.assertEqual(rep_p488_dup["upsert"]["deduplicated"], 6 * 12)
+
+            # 疊加官方最新 AQX_P_432（lag_0h）
+            p432_payload = {
+                "records": [
+                    {
+                        "siteid": sid,
+                        "sitename": f"站{sid}",
+                        "county": "臺中市",
+                        "aqi": "42",
+                        "pm2.5": str(14.0 + i),
+                        "pm2.5_avg": "88.8",
+                        "publishtime": _fmt_tst(origin_dt),
+                    }
+                    for i, sid in enumerate(TAICHUNG_6_STATION_IDS)
+                ]
+            }
+            rep_p432 = collect_aqx_p432_payload_once(
+                p432_payload,
+                store,
+                retrieved_at_utc=ret_dt,
+                prune_retention_hours=168,
+                prune_audit_retention_days=30,
+            )
+            self.assertTrue(rep_p432["all_stations_ml_eligible"])
+
+            # 驗證六站 42 維特徵就緒：全數 ready_full_lags，站 32 lag_5 缺值維持 NaN（絕不被 pm2.5_avg=99.9 污染）
+            f42 = assess_six_station_42_feature_readiness(store, as_of_utc=ret_dt)
+            self.assertTrue(f42["all_stations_42_features_ready"])
+            self.assertTrue(f42["all_stations_full_169h_lags_ready"])
+            self.assertEqual(f42["overall_status"], "ready_full_lags")
+            self.assertFalse(f42["forward_fill_used"])
+            self.assertFalse(f42["missing_filled_with_zero"])
+            for sid in TAICHUNG_6_STATION_IDS:
+                st = f42["per_station"][sid]
+                self.assertEqual(st["feature_readiness_status"], "ready_full_lags")
+                self.assertIn("AQX_P_488", st["sources_used"])
+                self.assertIn("AQX_P_432", st["sources_used"])
+            fused_32 = store.get_fused_history("32", origin_at_utc=origin_dt, as_of_utc=ret_dt, hours=24)
+            lag5_row = [r for r in fused_32["observations"] if r["observed_at_utc"] == (origin_dt - timedelta(hours=5)).isoformat()][0]
+            self.assertEqual(lag5_row["quality_flag"], "missing")
+            self.assertIsNone(lag5_row["value_ug_m3"])
+            self.assertTrue(all(r["value_ug_m3"] != 99.9 for r in fused_32["observations"]))
+
+            # CLI 離線 --mode backfill-p488 驗證
+            fixture_path = Path(td) / "p488_fixture.json"
+            fixture_path.write_text(json.dumps({"records": p488_by_station["32"]}, ensure_ascii=False), encoding="utf-8")
+            out_json = Path(td) / "p488_out.json"
+            rc = collector_cli.main(
+                [
+                    "--mode",
+                    "backfill-p488",
+                    "--input-json",
+                    str(fixture_path),
+                    "--sqlite-path",
+                    str(db_path),
+                    "--retrieved-at-utc",
+                    ret_dt.isoformat(),
+                    "--prune-retention-hours",
+                    "168",
+                    "--json-out",
+                    str(out_json),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            cli_rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(cli_rep["source_id"], "AQX_P_488")
+            self.assertEqual(cli_rep["upsert"]["inserted"], 0)
+            store.close()
+
+        # Workflow 安全契約：backfill_p488_live 預設 false、僅限 workflow_dispatch、不改變單一 cron
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector.yml").read_text(encoding="utf-8")
+        self.assertIn("backfill_p488_live:", wf_text)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.backfill_p488_live == true", wf_text)
+        self.assertIn("--mode backfill-p488", wf_text)
+        self.assertNotIn('"${{ inputs.', wf_text)
+
 
 if __name__ == "__main__":
     unittest.main()
