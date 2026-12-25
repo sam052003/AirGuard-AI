@@ -70,6 +70,9 @@ DEFAULT_TOOL_TIMEOUT_SEC = 10.0
 DEFAULT_REQUEST_TIMEOUT_SEC = 30.0
 DEFAULT_MAX_HUNG_WORKERS = 4
 DEFAULT_GLOBAL_MAX_WORKERS = 16
+MIN_ACTIVITY_DURATION_HOURS = 1e-4
+MAX_ACTIVITY_DURATION_HOURS = 24.0
+DURATION_DECIMAL_PLACES = 6
 SAFE_KEY_LABEL_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 
 # 偵測使用者或外部工具回應中的 Prompt Injection 指令樣式（所有外部文字皆視為不可信資料）
@@ -367,8 +370,32 @@ def compare_windows_conservative(
         }
 
     if duration_hours is not None:
-        if isinstance(duration_hours, bool) or not isinstance(duration_hours, (int, float)) or not math.isfinite(float(duration_hours)) or float(duration_hours) <= 0.0:
-            raise ValueError("duration_hours 必須為有限正數")
+        if (
+            isinstance(duration_hours, bool)
+            or not isinstance(duration_hours, (int, float))
+            or not math.isfinite(float(duration_hours))
+            or float(duration_hours) < MIN_ACTIVITY_DURATION_HOURS
+            or float(duration_hours) > MAX_ACTIVITY_DURATION_HOURS
+        ):
+            raise ValueError(
+                f"duration_hours 必須為 {MIN_ACTIVITY_DURATION_HOURS:g}..{MAX_ACTIVITY_DURATION_HOURS:g} 之間的有限正數"
+            )
+
+    distinct_fc_stations = {
+        str(fc.get("station_id")).strip()
+        for fc in (forecasts or ())
+        if isinstance(fc, Mapping) and fc.get("station_id") is not None and str(fc.get("station_id")).strip()
+    }
+    if len(distinct_fc_stations) > 1:
+        return {
+            "status": "unavailable",
+            "reason": "contradictory_station_forecast_evidence",
+            "ranking_reliable": False,
+            "windows": [],
+            "limitations": [
+                f"預測證據混入多個不同測站（{sorted(distinct_fc_stations)}），依 fail-closed 原則拒絕整批矛盾證據，不進行時段比較。"
+            ],
+        }
 
     for h in candidate_horizons:
         if isinstance(h, bool) or not isinstance(h, int) or h <= 0:
@@ -447,6 +474,19 @@ def compare_windows_conservative(
             "limitations": ["模型缺少誤差參考紀錄（error_reference），依保守原則不提供精確時段排序。"],
         }
 
+    if duration_hours is not None and float(duration_hours) > 1.0:
+        dur_f = float(duration_hours)
+        return {
+            "status": "partial",
+            "reason": "insufficient_intermediate_horizon_coverage",
+            "ranking_reliable": False,
+            "windows": windows,
+            "limitations": [
+                f"活動時長為 {dur_f:g}h，但 W3 僅提供離散 1／3／6h 預測點（每點最多涵蓋 1h），"
+                "缺少中間未採樣小時之實測或模型證據，絕不插值補齊亦不強制選出最佳時段。"
+            ],
+        }
+
     if len(windows) >= 2:
         sorted_w = sorted(windows, key=lambda x: x["predicted_pm25_ug_m3"])
         diff = abs(sorted_w[1]["predicted_pm25_ug_m3"] - sorted_w[0]["predicted_pm25_ug_m3"])
@@ -478,13 +518,16 @@ def compare_windows_conservative(
             ],
         }
 
+    # 單一 horizon 缺乏對照組，不得強制排序完整活動時段
     return {
-        "status": "ok",
-        "reason": None,
-        "ranking_reliable": True,
-        "preferred_horizon_hours": windows[0]["horizon_hours"],
+        "status": "partial",
+        "reason": "single_horizon_no_comparison",
+        "ranking_reliable": False,
         "windows": windows,
-        "limitations": ["單一時段資訊僅供測站尺度參考，不等於健康安全保證。"],
+        "limitations": [
+            "僅有單一離散預測時距，缺乏多時段對照證據，不得強制排序為完整活動最佳時段；"
+            "單一時段資訊僅供測站尺度參考，不等於健康安全保證。"
+        ],
     }
 
 
@@ -549,12 +592,18 @@ def estimate_exposure_index_deterministic(
         if src not in sources_used:
             sources_used.append(src)
 
-    coverage_ratio = round(covered_dur / total_dur, 6) if total_dur > 0 else 0.0
-    missing_dur = round(total_dur - covered_dur, 6)
+    raw_missing_dur = total_dur - covered_dur
     base_disclaimer = (
         "此數值為測站尺度「濃度×時長」估算指數（單位 μg·h/m³），僅反映測站監測或短期模型濃度乘積，"
         "不是個人真實吸入劑量（未含呼吸率、室內外滲透率與微環境誤差），亦非 WHO 或官方安全額度。"
     )
+
+    total_dur_out = round(total_dur, DURATION_DECIMAL_PLACES)
+    if total_dur > 0.0 and total_dur_out <= 0.0:
+        total_dur_out = total_dur
+    covered_dur_out = round(covered_dur, DURATION_DECIMAL_PLACES)
+    if covered_dur > 0.0 and covered_dur_out <= 0.0:
+        covered_dur_out = covered_dur
 
     if covered_dur <= 0.0:
         return {
@@ -565,14 +614,20 @@ def estimate_exposure_index_deterministic(
             "unit": "μg·h/m³",
             "coverage_ratio": 0.0,
             "covered_duration_h": 0.0,
-            "missing_duration_h": round(total_dur, 6),
-            "total_duration_h": round(total_dur, 6),
+            "missing_duration_h": total_dur_out,
+            "total_duration_h": total_dur_out,
             "concentration_sources": sources_used,
             "is_personal_inhaled_dose": False,
             "limitations": [base_disclaimer, "所有活動時段皆缺少有效 PM2.5 濃度，絕不以 0 填補。"],
         }
 
-    if missing_dur > 1e-9:
+    if raw_missing_dur > 1e-12:
+        missing_dur_out = round(raw_missing_dur, DURATION_DECIMAL_PLACES)
+        if missing_dur_out <= 0.0:
+            missing_dur_out = raw_missing_dur
+            total_dur_out = total_dur
+        cov_rounded = round(covered_dur / total_dur, DURATION_DECIMAL_PLACES) if total_dur > 0 else 0.0
+        coverage_ratio = min(cov_rounded, 0.999999) if cov_rounded >= 1.0 else cov_rounded
         return {
             "status": "partial",
             "reason": "partial_concentration_coverage",
@@ -580,15 +635,15 @@ def estimate_exposure_index_deterministic(
             "exposure_index_ug_h_m3": round(exposure_sum, 4),
             "unit": "μg·h/m³",
             "coverage_ratio": coverage_ratio,
-            "covered_duration_h": round(covered_dur, 6),
-            "missing_duration_h": missing_dur,
-            "total_duration_h": round(total_dur, 6),
+            "covered_duration_h": covered_dur_out,
+            "missing_duration_h": missing_dur_out,
+            "total_duration_h": total_dur_out,
             "concentration_sources": sources_used,
             "is_personal_inhaled_dose": False,
             "limitations": [
                 base_disclaimer,
                 f"僅涵蓋 {covered_dur:.2f}h / {total_dur:.2f}h（覆蓋率 {coverage_ratio * 100:.1f}%），"
-                f"缺失 {missing_dur:.2f}h 標記為 unknown 且未補 0。",
+                f"缺失 {raw_missing_dur:.2f}h 標記為 unknown 且未補 0。",
             ],
         }
 
@@ -599,13 +654,194 @@ def estimate_exposure_index_deterministic(
         "exposure_index_ug_h_m3": round(exposure_sum, 4),
         "unit": "μg·h/m³",
         "coverage_ratio": 1.0,
-        "covered_duration_h": round(covered_dur, 6),
+        "covered_duration_h": covered_dur_out,
         "missing_duration_h": 0.0,
-        "total_duration_h": round(total_dur, 6),
+        "total_duration_h": total_dur_out,
         "concentration_sources": sources_used,
         "is_personal_inhaled_dose": False,
         "limitations": [base_disclaimer],
     }
+
+
+def _format_segment_duration_h(value: float) -> float:
+    """保留一致之 6 位小數精度；若極小正殘差四捨五入會變為 0，則保留原始正浮點值，確保不產生零長度 segment。"""
+    rounded = round(value, DURATION_DECIMAL_PLACES)
+    if value > 0.0 and rounded <= 0.0:
+        return value
+    return rounded if math.isclose(rounded, value, rel_tol=0.0, abs_tol=1e-12) else value
+
+
+def estimate_future_activity_exposure(
+    *,
+    station_id: str,
+    duration_hours: float,
+    forecasts: Sequence[Mapping[str, Any]] | None,
+    selected_horizon_hours: int | None = None,
+    forecast_unavailable_reason: str | None = None,
+    source_preference: str = "forecast",
+) -> dict[str, Any]:
+    """W4 Agent 與 W5 API 共用之未來活動暴露估算單一安全契約。
+
+    嚴格規則：
+    1. 未來時段絕不允許以當下 AQX_P_432 或歷史 AQX_P_13 觀測濃度冒充未來 PM2.5。
+    2. 單一 W3 離散時距（+1/+3/+6h）最多僅能覆蓋 1 小時；duration_hours > 1 時，
+       超過 1 小時之未採樣區間強制設為 concentration_ug_m3=None（不插值、不補 0、回傳 partial 與實際覆蓋率）。
+    3. 預測陣列若混入任何異站資料（Mixed-station 或 All-foreign-station），整批 fail-closed 拒絕（contradictory_station_forecast_evidence）。
+    4. 缺少對應時點已驗證預測時回傳 unavailable、exposure_index_ug_h_m3=None、coverage_ratio=0.0。
+    5. 永遠標記 is_personal_inhaled_dose=False、unit='μg·h/m³'，且 duration_hours 須 >= MIN_ACTIVITY_DURATION_HOURS（0.0001h）。
+    """
+    sid = validate_station_id(station_id)
+    if (
+        isinstance(duration_hours, bool)
+        or not isinstance(duration_hours, (int, float))
+        or not math.isfinite(float(duration_hours))
+        or float(duration_hours) < MIN_ACTIVITY_DURATION_HOURS
+        or float(duration_hours) > MAX_ACTIVITY_DURATION_HOURS
+    ):
+        raise ValueError(
+            f"duration_hours 必須為 {MIN_ACTIVITY_DURATION_HOURS:g}..{MAX_ACTIVITY_DURATION_HOURS:g} 之間的有限正數"
+        )
+    dur_f = float(duration_hours)
+    dur_reported = round(dur_f, DURATION_DECIMAL_PLACES)
+    src_pref = str(source_preference or "forecast").strip()
+    if src_pref not in ALLOWED_EXPOSURE_SOURCES:
+        raise ValueError(f"source_preference 不合法：{src_pref}")
+
+    if src_pref in {"official_observed_pm25", "history"}:
+        return {
+            "status": "unavailable",
+            "reason": "future_window_requires_verified_forecast",
+            "station_id": sid,
+            "exposure_index_ug_h_m3": None,
+            "unit": "μg·h/m³",
+            "coverage_ratio": 0.0,
+            "verified_future_coverage_ratio": 0.0,
+            "covered_duration_h": 0.0,
+            "missing_duration_h": dur_reported,
+            "total_duration_h": dur_reported,
+            "concentration_sources": [],
+            "is_personal_inhaled_dose": False,
+            "evaluated_horizon_hours": int(selected_horizon_hours) if selected_horizon_hours in ALLOWED_HORIZONS else None,
+            "segments": [],
+            "limitations": [
+                f"拒絕以 source_preference='{src_pref}' 將當下或歷史觀測 PM2.5 替代未來活動濃度；"
+                "未來活動暴露估算僅允許使用對應時點已驗證之 W3 模型預測。"
+            ],
+        }
+
+    if selected_horizon_hours is not None and (
+        isinstance(selected_horizon_hours, bool)
+        or not isinstance(selected_horizon_hours, int)
+        or selected_horizon_hours not in ALLOWED_HORIZONS
+    ):
+        raise ValueError(f"selected_horizon_hours 必須位於 {ALLOWED_HORIZONS}，實得 {selected_horizon_hours!r}")
+
+    # Fail-closed 測站一致性檢查：只要整批 forecasts 中出現任一異站資料（不論是否同時含本站有效預測或狀態為何），
+    # 一律拒絕整批矛盾證據，絕不靜默忽略異站並繼續估算。
+    foreign_stations: set[str] = set()
+    for fc in forecasts or ():
+        if not isinstance(fc, Mapping):
+            continue
+        fc_sid = fc.get("station_id")
+        if fc_sid is not None and str(fc_sid).strip() != sid:
+            foreign_stations.add(str(fc_sid).strip() or "<empty>")
+
+    if foreign_stations:
+        return {
+            "status": "unavailable",
+            "reason": "contradictory_station_forecast_evidence",
+            "station_id": sid,
+            "exposure_index_ug_h_m3": None,
+            "unit": "μg·h/m³",
+            "coverage_ratio": 0.0,
+            "verified_future_coverage_ratio": 0.0,
+            "covered_duration_h": 0.0,
+            "missing_duration_h": dur_reported,
+            "total_duration_h": dur_reported,
+            "concentration_sources": [],
+            "is_personal_inhaled_dose": False,
+            "evaluated_horizon_hours": int(selected_horizon_hours) if selected_horizon_hours in ALLOWED_HORIZONS else None,
+            "segments": [],
+            "limitations": [
+                f"預測證據混入異站資料（預期測站 {sid}，但偵測到異站 {sorted(foreign_stations)}），"
+                "依 fail-closed 原則拒絕整批矛盾預測證據，不計算未來暴露估算。"
+            ],
+        }
+
+    # 僅從同測站、status=ok 且有限非負之已驗證 W3 離散預測取得未來濃度
+    valid_by_horizon: dict[int, tuple[float, str]] = {}
+    for fc in forecasts or ():
+        if not isinstance(fc, Mapping) or fc.get("status", "ok") != "ok":
+            continue
+        h_raw = fc.get("horizon_h", fc.get("horizon_hours"))
+        if isinstance(h_raw, bool) or not isinstance(h_raw, int) or h_raw not in ALLOWED_HORIZONS:
+            continue
+        val_raw = fc.get("pm25_ug_m3")
+        if (
+            val_raw is None
+            or isinstance(val_raw, bool)
+            or not isinstance(val_raw, (int, float))
+            or not math.isfinite(float(val_raw))
+            or float(val_raw) < 0.0
+        ):
+            continue
+        mv = str(fc.get("model_version") or "unknown")
+        valid_by_horizon[h_raw] = (float(val_raw), f"model_pm25:{mv} (+{h_raw}h)")
+
+    evaluated_h: int | None = selected_horizon_hours
+    if evaluated_h is None and valid_by_horizon:
+        evaluated_h = min(valid_by_horizon.keys())
+
+    conc_val: float | None = None
+    conc_src = "missing_future_forecast"
+    if evaluated_h is not None and evaluated_h in valid_by_horizon:
+        conc_val, conc_src = valid_by_horizon[evaluated_h]
+
+    covered_slot_h = _format_segment_duration_h(min(dur_f, 1.0))
+    h_label = f"+{evaluated_h}h" if evaluated_h is not None else "未來"
+    segments: list[dict[str, Any]] = [
+        {
+            "segment_label": f"{h_label} 未來時段（前 {covered_slot_h:g}h）",
+            "station_id": sid,
+            "concentration_ug_m3": conc_val,
+            "duration_h": covered_slot_h,
+            "unit": "μg/m³",
+            "concentration_source": conc_src if conc_val is not None else "missing_future_forecast",
+        }
+    ]
+    if dur_f > 1.0:
+        rem_h = _format_segment_duration_h(dur_f - 1.0)
+        segments.append({
+            "segment_label": f"{h_label} 後續未覆蓋區間（{rem_h:g}h，無驗證逐時預測）",
+            "station_id": sid,
+            "concentration_ug_m3": None,
+            "duration_h": rem_h,
+            "unit": "μg/m³",
+            "concentration_source": "unknown_unmodeled_intermediate_hour",
+        })
+
+    exposure = estimate_exposure_index_deterministic(station_id=sid, segments=segments)
+    exposure["segments"] = segments
+    exposure["evaluated_horizon_hours"] = evaluated_h
+    exposure["verified_future_coverage_ratio"] = exposure["coverage_ratio"]
+
+    if conc_val is None:
+        exposure["reason"] = str(forecast_unavailable_reason or "missing_future_forecast")
+        no_fc_msg = (
+            f"{h_label} 時段缺少已驗證之 W3 模型預測，無法計算未來暴露指數（coverage_ratio=0）；"
+            "絕不以當下 AQX_P_432 或歷史 AQX_P_13 觀測濃度冒充未來數值。"
+        )
+        if no_fc_msg not in exposure.get("limitations", []):
+            exposure.setdefault("limitations", []).append(no_fc_msg)
+    elif dur_f > 1.0:
+        discrete_msg = (
+            f"活動時長為 {dur_f:g}h，單一離散預測點最多覆蓋 1h（覆蓋率 {exposure['coverage_ratio'] * 100:.0f}%）；"
+            "超過 1h 之未採樣區間不內插亦不將單點濃度乘上完整時長。"
+        )
+        if discrete_msg not in exposure.get("limitations", []):
+            exposure.setdefault("limitations", []).append(discrete_msg)
+
+    return exposure
 
 
 def verify_agent_output(
@@ -1015,6 +1251,26 @@ def verify_agent_output(
                 f"exposure_estimate.unit 必須為 μg·h/m³，實得 {exp_est.get('unit')!r}。",
                 downgrade_to="unavailable",
             )
+        exp_sources = [str(s) for s in (exp_est.get("concentration_sources") or [])]
+        if any(s in {"AQX_P_432_observed_pm25", "AQX_P_13_hourly_pm25"} for s in exp_sources):
+            _add_violation(
+                "forbidden_present_or_history_for_future_exposure",
+                "未來活動暴露估算不得以當下 AQX_P_432 或歷史 AQX_P_13 觀測濃度冒充未來 PM2.5。",
+                downgrade_to="unavailable",
+            )
+        cov_ratio = exp_est.get("coverage_ratio")
+        if (
+            response.get("status") == "ok"
+            and (
+                exp_est.get("status") in {"partial", "unavailable"}
+                or (isinstance(cov_ratio, (int, float)) and not isinstance(cov_ratio, bool) and float(cov_ratio) < 1.0 - 1e-9)
+            )
+        ):
+            _add_violation(
+                "partial_exposure_must_not_be_ok",
+                "暴露估算僅具部分覆蓋或不可用，整體回覆狀態不得為 ok。",
+                downgrade_to="partial",
+            )
         exp_val = exp_est.get("exposure_index_ug_h_m3")
         if tool_evidence and "verified_exposure_index_ug_h_m3" in tool_evidence:
             ev_exp = tool_evidence["verified_exposure_index_ug_h_m3"]
@@ -1030,6 +1286,24 @@ def verify_agent_output(
                     f"exposure_estimate（{exp_val}）與工具計算結果（{ev_exp}）不符。",
                     downgrade_to="unavailable",
                 )
+
+    if tool_evidence and tool_evidence.get("verified_ranking_reliable") is False:
+        if response.get("status") == "ok":
+            _add_violation(
+                "unreliable_ranking_must_not_be_ok",
+                "compare_windows 判定 ranking_reliable=False，整體回覆狀態不得為 ok。",
+                downgrade_to="partial",
+            )
+        interp_req = response.get("interpreted_request")
+        if isinstance(interp_req, Mapping) and (
+            interp_req.get("ranking_reliable") is True
+            or interp_req.get("preferred_horizon_hours") is not None
+        ):
+            _add_violation(
+                "contradictory_ranking_reliable_claim",
+                "工具證據顯示 ranking_reliable=False，回覆不得宣稱 ranking_reliable=True 或輸出 preferred_horizon_hours。",
+                downgrade_to="unavailable",
+            )
 
     # 5) 驗證建議文字不得含禁用宣稱（保證安全、保證減暴露、未來官方 AQI、醫療診斷、街道路線排名）
     rec_text = response.get("recommendation")
@@ -1162,6 +1436,7 @@ class ToolRegistry:
         self._verified_aqi_by_station: dict[str, dict[str, Any]] = {}
         self._verified_history_by_station: dict[str, dict[str, Any]] = {}
         self._verified_forecasts_by_station: dict[str, dict[str, Any]] = {}
+        self._verified_windows_by_station: dict[str, dict[str, Any]] = {}
         self._verified_exposure_by_station: dict[str, dict[str, Any]] = {}
 
     def get_verified_evidence_snapshot(self, station_id: str | None = None) -> dict[str, Any]:
@@ -1199,6 +1474,9 @@ class ToolRegistry:
                         snapshot["forecasts_origin_by_horizon"][h_val] = str(orig_val)
                     if tgt_val is not None:
                         snapshot["forecasts_target_by_horizon"][h_val] = str(tgt_val)
+        win_entry = self._verified_windows_by_station.get(sid)
+        if win_entry is not None and "ranking_reliable" in win_entry:
+            snapshot["verified_ranking_reliable"] = bool(win_entry["ranking_reliable"])
         exp_entry = self._verified_exposure_by_station.get(sid)
         if exp_entry is not None:
             snapshot["verified_exposure_index_ug_h_m3"] = exp_entry.get("exposure_index_ug_h_m3")
@@ -1596,9 +1874,19 @@ class ToolRegistry:
                         "forecasts": [],
                         "limitations": ["模型回傳 forecasts 格式異常，已拒絕該預測結果。"],
                     }
+                res_sid = result.get("station_id")
+                if res_sid is not None and str(res_sid).strip() != sid:
+                    return {
+                        "status": "unavailable",
+                        "reason": "station_id_mismatch",
+                        "station_id": sid,
+                        "origin_at_utc": expected_origin.isoformat(),
+                        "forecasts": [],
+                        "limitations": [f"模型回傳頂層測站代碼（{res_sid}）與請求測站（{sid}）不一致，已拒絕該預測結果。"],
+                    }
                 normalized_fcs: list[dict[str, Any]] = []
                 for fc in fcs:
-                    if not isinstance(fc, Mapping) or fc.get("status", "ok") != "ok":
+                    if not isinstance(fc, Mapping):
                         continue
                     fc_sid = fc.get("station_id")
                     if fc_sid is not None and str(fc_sid).strip() != sid:
@@ -1610,6 +1898,8 @@ class ToolRegistry:
                             "forecasts": [],
                             "limitations": [f"模型回傳測站代碼（{fc_sid}）與請求測站（{sid}）不一致，已拒絕該預測結果。"],
                         }
+                    if fc.get("status", "ok") != "ok":
+                        continue
                     h_val = fc.get("horizon_h", fc.get("horizon_hours"))
                     if isinstance(h_val, bool) or not isinstance(h_val, int) or h_val not in ALLOWED_HORIZONS:
                         return {
@@ -1759,56 +2049,6 @@ class ToolRegistry:
         _record(res_status, error_code=result.get("reason"), source_version=str(src_ver) if src_ver else None)
         return result
 
-    def _resolve_verified_exposure_concentration(
-        self,
-        sid: str,
-        source_preference: str,
-    ) -> tuple[bool, float | None, str]:
-        """僅從同請求已驗證的伺服器端工具證據解析測站 PM2.5 濃度，回傳 (has_any_evidence, conc_ug_m3, source_label)。"""
-        fc_res = self._verified_forecasts_by_station.get(sid)
-        aqi_res = self._verified_aqi_by_station.get(sid)
-        hist_res = self._verified_history_by_station.get(sid)
-
-        has_any = any(x is not None for x in (fc_res, aqi_res, hist_res))
-        if not has_any:
-            return False, None, "unknown"
-
-        def _from_forecast() -> tuple[float | None, str]:
-            if fc_res and fc_res.get("status") == "ok":
-                for fc in fc_res.get("forecasts") or []:
-                    if fc.get("status", "ok") == "ok" and fc.get("pm25_ug_m3") is not None:
-                        return float(fc["pm25_ug_m3"]), f"model_pm25:{fc.get('model_version')}"
-            return None, "unknown"
-
-        def _from_aqi_obs() -> tuple[float | None, str]:
-            if aqi_res and aqi_res.get("status") == "ok" and isinstance(aqi_res.get("record"), Mapping):
-                obs_pm = aqi_res["record"].get("observed_pm25_ug_m3")
-                if obs_pm is not None:
-                    return float(obs_pm), "AQX_P_432_observed_pm25"
-            return None, "unknown"
-
-        def _from_history() -> tuple[float | None, str]:
-            if hist_res and hist_res.get("status") == "ok":
-                ok_obs = [
-                    r for r in (hist_res.get("observations") or [])
-                    if r.get("quality_flag") == "ok" and r.get("value_ug_m3") is not None
-                ]
-                if ok_obs:
-                    return float(ok_obs[-1]["value_ug_m3"]), "AQX_P_13_hourly_pm25"
-            return None, "unknown"
-
-        order_map = {
-            "auto": (_from_forecast, _from_aqi_obs, _from_history),
-            "forecast": (_from_forecast,),
-            "official_observed_pm25": (_from_aqi_obs,),
-            "history": (_from_history,),
-        }
-        for getter in order_map[source_preference]:
-            val, src = getter()
-            if val is not None:
-                return True, val, src
-        return True, None, "unknown"
-
     def _dispatch_local(self, tool_name: str, args: Mapping[str, Any]) -> dict[str, Any]:
         if tool_name == "get_official_guidance":
             sid = validate_station_id(str(args.get("station_id") or ""))
@@ -1883,20 +2123,41 @@ class ToolRegistry:
                 duration_hours=args.get("duration_hours"),
             )
             res["station_id"] = sid
+            self._verified_windows_by_station[sid] = copy.deepcopy(res)
             return res
 
         if tool_name == "estimate_exposure_index":
             sid = validate_station_id(str(args.get("station_id") or ""))
             dur = args.get("duration_hours")
-            if isinstance(dur, bool) or not isinstance(dur, (int, float)) or not math.isfinite(float(dur)) or float(dur) <= 0.0 or float(dur) > 24.0:
-                raise ValueError("duration_hours 必須為 0..24 之間的有限正數")
+            if (
+                isinstance(dur, bool)
+                or not isinstance(dur, (int, float))
+                or not math.isfinite(float(dur))
+                or float(dur) < MIN_ACTIVITY_DURATION_HOURS
+                or float(dur) > MAX_ACTIVITY_DURATION_HOURS
+            ):
+                raise ValueError(
+                    f"duration_hours 必須為 {MIN_ACTIVITY_DURATION_HOURS:g}..{MAX_ACTIVITY_DURATION_HOURS:g} 之間的有限正數"
+                )
             dur_f = float(dur)
-            src_pref = str(args.get("source_preference") or "auto").strip()
+            src_pref = str(args.get("source_preference") or "forecast").strip()
             if src_pref not in ALLOWED_EXPOSURE_SOURCES:
                 raise ValueError(f"source_preference 不合法：{src_pref}")
 
-            has_any, conc_val, conc_src = self._resolve_verified_exposure_concentration(sid, src_pref)
-            if not has_any:
+            if src_pref in {"official_observed_pm25", "history"}:
+                res = estimate_future_activity_exposure(
+                    station_id=sid,
+                    duration_hours=dur_f,
+                    forecasts=[],
+                    source_preference=src_pref,
+                )
+                self._verified_exposure_by_station[sid] = copy.deepcopy(res)
+                return res
+
+            fc_res = self._verified_forecasts_by_station.get(sid)
+            aqi_res = self._verified_aqi_by_station.get(sid)
+            hist_res = self._verified_history_by_station.get(sid)
+            if fc_res is None and aqi_res is None and hist_res is None:
                 return {
                     "status": "unavailable",
                     "reason": "missing_verified_concentration_evidence",
@@ -1904,26 +2165,47 @@ class ToolRegistry:
                     "exposure_index_ug_h_m3": None,
                     "unit": "μg·h/m³",
                     "coverage_ratio": 0.0,
+                    "verified_future_coverage_ratio": 0.0,
                     "covered_duration_h": 0.0,
                     "missing_duration_h": round(dur_f, 6),
                     "total_duration_h": round(dur_f, 6),
                     "concentration_sources": [],
                     "is_personal_inhaled_dose": False,
                     "limitations": [
-                        f"尚未取得測站 {sid} 已驗證之官方 PM2.5 觀測、逐時歷史或模型預測資料，拒絕計算暴露估算指數。"
+                        f"尚未取得測站 {sid} 已驗證之模型預測資料，拒絕計算未來活動暴露估算指數。"
                     ],
                 }
-            res = estimate_exposure_index_deterministic(
+
+            win_res = self._verified_windows_by_station.get(sid)
+            preferred_h = (
+                int(win_res["preferred_horizon_hours"])
+                if (
+                    isinstance(win_res, Mapping)
+                    and win_res.get("ranking_reliable") is True
+                    and isinstance(win_res.get("preferred_horizon_hours"), int)
+                    and win_res["preferred_horizon_hours"] in ALLOWED_HORIZONS
+                )
+                else None
+            )
+            fc_list = (
+                fc_res.get("forecasts")
+                if (isinstance(fc_res, Mapping) and fc_res.get("status") == "ok")
+                else []
+            )
+            fc_unavail_reason = (
+                str(fc_res.get("reason") or "missing_future_forecast")
+                if isinstance(fc_res, Mapping)
+                else "missing_future_forecast"
+            )
+            # 嚴守與 W5 API 一致之未來暴露契約：僅使用已驗證 W3 預測、絕不以當下 AQX_P_432 或歷史 AQX_P_13 替代未來濃度，
+            # 且 duration_hours > 1 時強制離散 1h 覆蓋（絕不將單點濃度乘上完整時長）。
+            res = estimate_future_activity_exposure(
                 station_id=sid,
-                segments=[
-                    {
-                        "station_id": sid,
-                        "concentration_ug_m3": conc_val,
-                        "duration_h": dur_f,
-                        "unit": "μg/m³",
-                        "concentration_source": conc_src,
-                    }
-                ],
+                duration_hours=dur_f,
+                forecasts=fc_list,
+                selected_horizon_hours=preferred_h,
+                forecast_unavailable_reason=fc_unavail_reason,
+                source_preference="forecast",
             )
             self._verified_exposure_by_station[sid] = copy.deepcopy(res)
             return res

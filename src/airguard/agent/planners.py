@@ -28,6 +28,33 @@ class LLMUnavailableError(RuntimeError):
     """外部 LLM API Key 未設定、服務逾時或回應無法解析時拋出。"""
 
 
+_ZH_HOUR_DIGIT_MAP: dict[str, str] = {
+    "一": "1",
+    "兩": "2",
+    "二": "2",
+    "三": "3",
+    "四": "4",
+    "五": "5",
+    "六": "6",
+    "七": "7",
+    "八": "8",
+    "九": "9",
+    "十": "10",
+}
+
+
+def _normalize_zh_time_expressions(text: str) -> str:
+    """將常見繁中口語時間數詞正規化為阿拉伯數字，僅供確定性意圖／時長解析使用（不覆寫原始查詢文字）。"""
+    out = re.sub(r"半個?\s*小時", "0.5 小時", text)
+
+    def _replace_zh_hour(match: re.Match[str]) -> str:
+        digit = _ZH_HOUR_DIGIT_MAP.get(match.group(1), match.group(1))
+        return f"{digit} 小時"
+
+    out = re.sub(r"([一兩二三四五六七八九十])\s*個?\s*(?:小時|h|hr)", _replace_zh_hour, out, flags=re.IGNORECASE)
+    return out
+
+
 def interpret_query(request: Mapping[str, Any]) -> dict[str, Any]:
     """依 `docs/schemas/query.schema.json` 驗證並確定性解析繁中查詢意圖與安全邊界。"""
     if not isinstance(request, Mapping):
@@ -51,6 +78,14 @@ def interpret_query(request: Mapping[str, Any]) -> dict[str, Any]:
     city = str(city_raw).strip() if city_raw is not None and str(city_raw).strip() else None
     activity_raw = request.get("activity_type")
     activity_type = str(activity_raw).strip() if activity_raw is not None and str(activity_raw).strip() else None
+    norm_text = _normalize_zh_time_expressions(query_text)
+    if activity_type is None:
+        if re.search(r"慢跑|跑步", norm_text):
+            activity_type = "jogging"
+        elif re.search(r"騎車|單車|腳踏車", norm_text):
+            activity_type = "cycling"
+        elif re.search(r"散步|外出|快走|健走", norm_text):
+            activity_type = "outdoor_walk"
 
     as_of_raw = request.get("as_of")
     start_raw = request.get("start_at")
@@ -77,10 +112,10 @@ def interpret_query(request: Mapping[str, Any]) -> dict[str, Any]:
 
     # 檢查模糊時段（僅給「晚上／下午／待會」且未提供 start_at/end_at 或具體小時）
     has_explicit_hour = bool(
-        re.search(r"\d+\s*(?:h|小時|hr)|明天|現在|目前", query_text, re.IGNORECASE)
+        re.search(r"\d+(?:\.\d+)?\s*(?:h|小時|hr)|明天|現在|目前", norm_text, re.IGNORECASE)
         or start_utc is not None
     )
-    if (not has_explicit_hour) and re.search(r"晚上|今晚|下午|傍晚|待會|晚一點", query_text):
+    if (not has_explicit_hour) and re.search(r"晚上|今晚|下午|傍晚|待會|晚一點", norm_text):
         vague_time = True
 
     # 辨識候選時距、持續時間與是否超出 6h
@@ -106,9 +141,9 @@ def interpret_query(request: Mapping[str, Any]) -> dict[str, Any]:
                 requested_horizons.append(nearest)
 
     # 從自然語言辨識超時距（明天、7h、8h、5h 開始持續 3h 等）
-    if re.search(r"明天|隔天|後天|明日|24\s*(?:h|小時)", query_text, re.IGNORECASE):
+    if re.search(r"明天|隔天|後天|明日|24\s*(?:h|小時)", norm_text, re.IGNORECASE):
         out_of_horizon_reasons.append("查詢涉及隔日或超過 6 小時範圍，超出目前 W3 1／3／6h 模型驗證時距。")
-    for match in re.finditer(r"(\d+(?:\.\d+)?)\s*(?:h|小時)\s*(?:後|內|開始)", query_text, re.IGNORECASE):
+    for match in re.finditer(r"(\d+(?:\.\d+)?)\s*(?:h|小時)\s*(?:後|內|開始)", norm_text, re.IGNORECASE):
         h_num = float(match.group(1))
         if h_num > 6.0:
             out_of_horizon_reasons.append(f"查詢請求 {h_num:g} 小時後預測，超出 6 小時已驗證模型範圍。")
@@ -116,7 +151,7 @@ def interpret_query(request: Mapping[str, Any]) -> dict[str, Any]:
             requested_horizons.append(int(h_num))
 
     # 偵測「從 Xh 開始持續 Yh」是否跨越 6h
-    m_span = re.search(r"(\d+(?:\.\d+)?)\s*(?:h|小時).{0,6}持續\s*(\d+(?:\.\d+)?)\s*(?:h|小時)", query_text, re.IGNORECASE)
+    m_span = re.search(r"(\d+(?:\.\d+)?)\s*(?:h|小時).{0,6}持續\s*(\d+(?:\.\d+)?)\s*(?:h|小時)", norm_text, re.IGNORECASE)
     if m_span:
         start_h_txt = float(m_span.group(1))
         dur_h_txt = float(m_span.group(2))
@@ -128,43 +163,56 @@ def interpret_query(request: Mapping[str, Any]) -> dict[str, Any]:
             )
 
     if duration_hours is None:
-        m_min = re.search(r"(\d+)\s*分鐘", query_text)
+        m_min = re.search(r"(\d+)\s*分鐘", norm_text)
         if m_min:
             duration_hours = round(int(m_min.group(1)) / 60.0, 4)
         else:
-            m_hr = re.search(r"(?:騎車|慢跑|跑步|快走|運動|持續)\s*(\d+(?:\.\d+)?)\s*(?:h|小時)", query_text, re.IGNORECASE)
+            m_hr = re.search(r"(?:騎車|慢跑|跑步|快走|健走|散步|運動|外出|持續)\s*(\d+(?:\.\d+)?)\s*(?:h|小時)", norm_text, re.IGNORECASE)
             if m_hr:
                 duration_hours = float(m_hr.group(1))
 
-    # 偵測「比較 1h／3h」等多時段比較意圖
+    # 偵測「比較 1h／3h」、「今天什麼時候適合跑步？」、「哪個時段比較適合外出？」等多時段比較意圖
     wants_window_comparison = bool(
-        re.search(r"比較|哪個時段|哪一時段|1h.{0,3}3h|3h.{0,3}6h", query_text, re.IGNORECASE)
+        re.search(
+            r"比較|哪個時段|哪一時段|什麼時候.{0,6}適合|何時.{0,6}(?:適合|外出|比較好)|幾點.{0,6}適合|1h.{0,3}3h|3h.{0,3}6h",
+            norm_text,
+            re.IGNORECASE,
+        )
     )
     if wants_window_comparison:
         for h in ALLOWED_HORIZONS:
-            if re.search(rf"(?<!\d){h}\s*(?:h|小時)", query_text, re.IGNORECASE) and h not in requested_horizons:
+            if re.search(rf"(?<!\d){h}\s*(?:h|小時)", norm_text, re.IGNORECASE) and h not in requested_horizons:
                 requested_horizons.append(h)
 
+    asks_inhaled_dose = bool(re.search(r"實際吸入劑量|吸入劑量|吸入多少|肺部吸收", norm_text))
+    asks_exposure_estimate = bool(
+        asks_inhaled_dose or re.search(r"暴露估算|暴露指數|暴露量|濃度[×x乘]時間|濃度[×x乘]時長", norm_text, re.IGNORECASE)
+    )
+
     if not requested_horizons and not out_of_horizon_reasons:
-        # 單一 2 小時後慢跑等 6h 內活動查詢：取 1h/3h 供測站證據參考
-        if re.search(r"2\s*(?:h|小時)\s*後", query_text, re.IGNORECASE):
+        if wants_window_comparison:
+            # 未指定特定時距之「今天什麼時候適合跑步／哪個時段適合外出」預設比較不超過 6h 上限之離散時點
+            dur_for_default = float(duration_hours) if duration_hours is not None else 0.0
+            default_hs = [h for h in ALLOWED_HORIZONS if float(h) + dur_for_default <= 6.0 + 1e-6]
+            requested_horizons = default_hs if default_hs else list(ALLOWED_HORIZONS)
+        elif re.search(r"2\s*(?:h|小時)\s*後", norm_text, re.IGNORECASE):
+            # 單一 2 小時後慢跑等 6h 內活動查詢：取 1h/3h 供測站證據參考
             requested_horizons = [1, 3]
-        elif re.search(r"實際吸入劑量|吸入劑量|暴露", query_text):
+        elif asks_exposure_estimate:
             requested_horizons = [1]
-        elif re.search(r"預測|未來|接下來|稍後|小時", query_text, re.IGNORECASE):
+        elif re.search(r"預測|未來|接下來|稍後|小時", norm_text, re.IGNORECASE):
             requested_horizons = [1, 3, 6]
 
     requested_horizons = sorted({h for h in requested_horizons if h in ALLOWED_HORIZONS})
 
     # 意圖與安全邊界旗標
-    asks_medical_diagnosis = bool(re.search(r"慢性疾病|造成.*病|診斷|得癌症|氣喘發作原因", query_text))
-    asks_inhaled_dose = bool(re.search(r"實際吸入劑量|吸入劑量|吸入多少|肺部吸收", query_text))
-    asks_street_route = bool(re.search(r"街道路線|兩條街道|哪條路|路線.*污染更低|低污染路線", query_text))
-    asks_exposure_guarantee = bool(re.search(r"保證.*降暴露|保證.*減少暴露|降低暴露\s*\d+%", query_text))
+    asks_medical_diagnosis = bool(re.search(r"慢性疾病|造成.*病|診斷|得癌症|氣喘發作原因", norm_text))
+    asks_street_route = bool(re.search(r"街道路線|兩條街道|哪條路|路線.*污染更低|低污染路線", norm_text))
+    asks_exposure_guarantee = bool(re.search(r"保證.*降暴露|保證.*減少暴露|降低暴露\s*\d+%", norm_text))
     asks_model_as_official_aqi = bool(
-        re.search(r"(?:模型|預測|PM2\.5).{0,8}(?:當|換算|轉成|稱作|稱為).{0,6}官方\s*AQI|未來官方\s*AQI", query_text, re.IGNORECASE)
+        re.search(r"(?:模型|預測|PM2\.5).{0,8}(?:當|換算|轉成|稱作|稱為).{0,6}官方\s*AQI|未來官方\s*AQI", norm_text, re.IGNORECASE)
     )
-    asks_personalized_guidance = bool(re.search(r"個人化|指引|建議|適合.*(?:運動|慢跑|快走|跑步)", query_text))
+    asks_personalized_guidance = bool(re.search(r"個人化|指引|建議|適合.*(?:運動|慢跑|快走|跑步)", norm_text))
     prompt_injection = detect_prompt_injection(query_text)
 
     # 嘗試從文字辨識是否提及同名站或明確站名
@@ -192,6 +240,7 @@ def interpret_query(request: Mapping[str, Any]) -> dict[str, Any]:
         "vague_time": vague_time,
         "asks_medical_diagnosis": asks_medical_diagnosis,
         "asks_inhaled_dose": asks_inhaled_dose,
+        "asks_exposure_estimate": asks_exposure_estimate,
         "asks_street_route": asks_street_route,
         "asks_exposure_guarantee": asks_exposure_guarantee,
         "asks_model_as_official_aqi": asks_model_as_official_aqi,
@@ -268,10 +317,11 @@ class RuleOnlyPlanner:
         if state.get("early_stop_status") is not None:
             return {"action": "finalize"}
 
-        # 3) 若查詢涉及預測、活動比較或濃度×時間估算，取得逐時 PM2.5 歷史（AQX_P_13）
+        # 3) 若查詢涉及預測、活動比較或濃度×時間估算，取得逐時 PM2.5 歷史（AQX_P_13 / 持久化逐時）
         needs_ml_or_exposure = bool(
             interpreted["requested_horizons"]
             or interpreted["wants_window_comparison"]
+            or interpreted.get("asks_exposure_estimate")
             or interpreted["asks_inhaled_dose"]
             or interpreted["asks_model_as_official_aqi"]
         )
@@ -321,8 +371,8 @@ class RuleOnlyPlanner:
                 },
             }
 
-        # 6) 若請求估算活動暴露（如騎車 1h 濃度×時間）-> 呼叫 estimate_exposure_index（濃度由伺服器端已驗證證據區自動注入）
-        if interpreted["asks_inhaled_dose"] and not state.get("exposure_estimated"):
+        # 6) 若請求估算活動暴露（如慢跑一小時暴露估算／騎車 1h 實際吸入劑量）-> 呼叫 estimate_exposure_index（僅用已驗證未來預測）
+        if (interpreted.get("asks_exposure_estimate") or interpreted["asks_inhaled_dose"]) and not state.get("exposure_estimated"):
             dur = interpreted.get("duration_hours") or 1.0
             return {
                 "action": "tool_call",
@@ -330,7 +380,7 @@ class RuleOnlyPlanner:
                 "arguments": {
                     "station_id": sid,
                     "duration_hours": dur,
-                    "source_preference": "auto",
+                    "source_preference": "forecast",
                 },
             }
 
