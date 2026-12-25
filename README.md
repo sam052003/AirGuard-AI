@@ -51,7 +51,7 @@
 | **臺中六站地圖與測站清單（`AQX_P_07`）** | ✅ 預設 Live 即時載入臺中 6 站（`28/29/30/31/32/88`）TWD97 座標 | ✅ 合成示範與缺座標保護 | — |
 | **官方即時 AQI 與活動指引（`AQX_P_432`）** | ✅ 預設 Live 即時 AQI、當小時 PM2.5、移動平均 PM2.5 與官方指引（`moenv-aqi-rules-2025.1`） | ✅ 8 種合成情境（含過期／快取／503 降級） | — |
 | **逐時 PM2.5 歷史趨勢（`AQX_P_13`）** | ✅ Live 查詢官方日更逐時歷史（缺值保留 `null` 不補 0） | ✅ Neon Free G3 Collector 已接入並累積至 `3/6` 筆（`freshness=0.497h`） | ⏸️ G3 暖機待達 `valid_history_24h >= 6` ＋ Owner 交付 Canary 唯讀 `airguard_api_reader` Pooled TLS DSN |
-| **W3 1／3／6h PM2.5 ML 預測** | ⚠️ 安全降級 `HTTP 503`（明示 `官方監測正常、真實 ML 預測仍未部署`） | ✅ G1 Linux Py3.12 Parity `18/18` PASS；G4 隔離 Canary 經 Hobby Private Blob 雲端 Linux 18/18 推論 PASS（`0 MiB CUDA`） | ⏸️ 隔離 Canary 雲端 7-Case Live ML Smoke（`ml_live_verified=false`）、Production Cutover（HOLD）、W3 Test 持續密封（`sealed_not_evaluated`） |
+| **W3 1／3／6h PM2.5 ML 預測** | ⚠️ 安全降級 `HTTP 503`（明示 `官方監測正常、真實 ML 預測仍未部署`） | ✅ G1 Linux Py3.12 Parity `18/18` PASS；G4 隔離 Canary 經 Hobby Private Blob 雲端 Linux 18/18 推論 PASS（`0 MiB CUDA`） | ⏸️ 隔離 Canary 雲端 7-Case Live ML Smoke（`ml_live_verified=not_run`，API 實測 `ml_live_verified=false`）、Production Cutover（HOLD）、W3 Test 持續密封（`sealed_not_evaluated`） |
 | **6h 活動時段比較與暴露估算（FR-06／08）** | ⚠️ 無已驗證未來預測時誠實回傳 `503 unavailable`、`0%` 覆蓋（不以現況／歷史冒充未來） | ✅ PR #56 統一 W3/W4/W5 離散覆蓋契約；手動 Synthetic Demo 展示誤差內保守不硬排與 2h `50%` 覆蓋（單位 `μg·h/m³`，非個人吸入劑量） | ⏸️ 待隔離 Canary 7-Case Smoke 通過且 Owner 核准切流後啟用 |
 | **W4 受控 Domain Agent（FR-05）** | ✅ Agent-first 三分頁（AI 決策／空品地圖／分析依據）＋ Live **Rule-only** 確定性編排（`verify_output`＋去敏 Tool Trace） | ✅ Track B 30 題（A01–F05）於 Rule-only 與 Mock LLM 均達 `30/30` | ⏸️ 真實外部 LLM API（`external_llm_verified=not_run`）、P1 SHAP 可解釋性與跨日活動紀錄 |
 
