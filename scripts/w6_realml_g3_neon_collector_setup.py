@@ -10,8 +10,9 @@
 3. 強制 Neon 身分與端點鎖定（全部必填，不可省略）：
    - 僅接受透過遮罩輸入（`getpass.getpass`）提供之 Neon Direct TLS `neondb_owner` 連線字串。
    - 強制鎖定核准專案 ID（`frosty-brook-48819243`）、核准分支 ID（`br-wispy-mud-blqmvv4e`）、核准 Compute Endpoint ID
-     （`ep-icy-credit-blhqoaeb`）與資料庫 `neondb`；拒絕無 TLS、不安全 `sslmode`、`-pooler`、非 Neon 主機、別名主機、
-     缺漏或空字串 `neon.project_id`／`neon.branch_id` GUC。
+     （`ep-icy-credit-blhqoaeb`）、核准 Direct Host（`ep-icy-credit-blhqoaeb.c-17.us-east-1.aws.neon.tech`，含官方 `c-17`
+     路由標籤與 `us-east-1.aws` 區域／雲端）與資料庫 `neondb`；拒絕無 TLS、不安全 `sslmode`、`-pooler`、非 Neon 主機、
+     別名主機、其他路由標籤／區域／雲端、缺漏或空字串 `neon.project_id`／`neon.branch_id` GUC。
    - 唯讀驗證三張資料表存在且均由 `neondb_owner` 擁有、Migration `0001_w6c2_hourly_store_v1` 已套用、三角色存在且符合
      最小權限契約；**絕不重建資料表或更改所有權**。
 4. 角色密碼輪替硬鎖定於 `airguard_collector`（`secrets.token_urlsafe(32)`，256-bit 熵、43 字元 URL-safe）：
@@ -59,6 +60,11 @@ EXPECTED_OWNER_ROLE = "neondb_owner"
 APPROVED_NEON_PROJECT_ID = "frosty-brook-48819243"
 APPROVED_NEON_BRANCH_ID = "br-wispy-mud-blqmvv4e"
 APPROVED_NEON_ENDPOINT_ID = "ep-icy-credit-blhqoaeb"
+APPROVED_NEON_ROUTING_LABEL = "c-17"
+APPROVED_NEON_REGION_CLOUD = "us-east-1.aws"
+APPROVED_NEON_DIRECT_HOST = (
+    f"{APPROVED_NEON_ENDPOINT_ID}.{APPROVED_NEON_ROUTING_LABEL}.{APPROVED_NEON_REGION_CLOUD}.neon.tech"
+)
 APPROVED_NEON_DATABASE = "neondb"
 EXPECTED_TABLES: tuple[str, ...] = (
     "hourly_pm25_observations",
@@ -74,7 +80,10 @@ MIN_COLLECTOR_PASSWORD_LEN = 32
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _SAFE_ENDPOINT_ID_RE = re.compile(r"^ep-[a-z0-9-]{4,80}$")
-_NEON_DIRECT_HOST_RE = re.compile(r"^(ep-[a-z0-9-]{4,80})\.[a-z0-9-]+\.[a-z0-9-]+\.neon\.tech$")
+# Neon 官方 Direct Host 結構（支援 optional c-<n> 路由標籤），但正式核准仍額外強制精確比對 APPROVED_NEON_DIRECT_HOST
+_NEON_DIRECT_HOST_RE = re.compile(
+    r"^(ep-[a-z0-9-]{4,80})(?:\.(c-[0-9]{1,6}))?\.([a-z0-9-]+)\.([a-z0-9-]+)\.neon\.tech$"
+)
 _FORBIDDEN_OUTPUT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"postgres(?:ql)?://", re.IGNORECASE),
     re.compile(r"\bnpg_[A-Za-z0-9_-]{6,}"),
@@ -147,12 +156,14 @@ def _validate_approved_target_ids(
     expected_project_id: str,
     expected_branch_id: str,
     expected_endpoint_id: str,
+    expected_direct_host: str,
     expected_database: str,
     github_repo: str,
-) -> tuple[str, str, str, str, str]:
+) -> tuple[str, str, str, str, str, str]:
     pid = (expected_project_id or "").strip()
     bid = (expected_branch_id or "").strip()
     eid = (expected_endpoint_id or "").strip().lower()
+    ehost = (expected_direct_host or "").strip().lower()
     db = (expected_database or "").strip()
     repo = (github_repo or "").strip()
 
@@ -166,10 +177,20 @@ def _validate_approved_target_ids(
     if bid != APPROVED_NEON_BRANCH_ID:
         raise NeonSetupValidationError("unapproved_neon_branch_id")
 
-    if not eid or not _SAFE_ENDPOINT_ID_RE.fullmatch(eid):
+    if not eid or not _SAFE_ENDPOINT_ID_RE.fullmatch(eid) or "-pooler" in eid:
         raise NeonSetupValidationError("expected_endpoint_id_required")
     if eid != APPROVED_NEON_ENDPOINT_ID:
         raise NeonSetupValidationError("unapproved_neon_endpoint_id")
+
+    if not ehost or "-pooler." in ehost or "-pooler" in ehost.split(".")[0]:
+        raise NeonSetupValidationError("expected_direct_host_required")
+    m_ehost = _NEON_DIRECT_HOST_RE.fullmatch(ehost)
+    if m_ehost is None:
+        raise NeonSetupValidationError("expected_direct_host_required")
+    if m_ehost.group(1) != eid:
+        raise NeonSetupValidationError("expected_direct_host_endpoint_mismatch")
+    if ehost != APPROVED_NEON_DIRECT_HOST:
+        raise NeonSetupValidationError("unapproved_neon_direct_host")
 
     if db != APPROVED_NEON_DATABASE:
         raise NeonSetupValidationError("unexpected_database_name")
@@ -177,7 +198,49 @@ def _validate_approved_target_ids(
     if repo != APPROVED_GITHUB_REPO:
         raise NeonSetupValidationError("disallowed_github_repo")
 
-    return pid, bid, eid, db, repo
+    return pid, bid, eid, ehost, db, repo
+
+
+def _validate_neon_direct_host_exact(
+    host: str,
+    *,
+    expected_endpoint_id: str,
+    expected_direct_host: str,
+) -> dict[str, Any]:
+    """精確比對 Neon Direct Host（含 c-<n> 路由標籤與 region/cloud），拒絕 Pooler、別名、錯端點、錯路由標籤或錯區域／雲端。"""
+    exp_ep = (expected_endpoint_id or "").strip().lower()
+    if not exp_ep or not _SAFE_ENDPOINT_ID_RE.fullmatch(exp_ep) or "-pooler" in exp_ep:
+        raise NeonSetupValidationError("expected_endpoint_id_required")
+
+    exp_host = (expected_direct_host or "").strip().lower()
+    if not exp_host or "-pooler." in exp_host or "-pooler" in exp_host.split(".")[0]:
+        raise NeonSetupValidationError("expected_direct_host_required")
+    m_exp = _NEON_DIRECT_HOST_RE.fullmatch(exp_host)
+    if m_exp is None:
+        raise NeonSetupValidationError("expected_direct_host_required")
+    if m_exp.group(1) != exp_ep:
+        raise NeonSetupValidationError("expected_direct_host_endpoint_mismatch")
+
+    actual_host = (host or "").strip().lower()
+    if not actual_host or not actual_host.endswith(".neon.tech"):
+        raise NeonSetupValidationError("non_neon_host_rejected")
+    if "-pooler." in actual_host or "-pooler" in actual_host.split(".")[0]:
+        raise NeonSetupValidationError("neon_pooler_disallowed_require_direct_tls")
+
+    m_host = _NEON_DIRECT_HOST_RE.fullmatch(actual_host)
+    if m_host is None:
+        raise NeonSetupValidationError("unexpected_neon_direct_host")
+    if m_host.group(1) != exp_ep:
+        raise NeonSetupValidationError("unexpected_neon_endpoint_id")
+    if actual_host != exp_host:
+        raise NeonSetupValidationError("unexpected_neon_direct_host")
+
+    return {
+        "endpoint_id_verified": exp_ep,
+        "routing_label_verified": m_host.group(2),
+        "region_cloud_verified": f"{m_host.group(3)}.{m_host.group(4)}",
+        "direct_host_exact_match": True,
+    }
 
 
 def validate_neon_owner_direct_dsn(
@@ -186,11 +249,20 @@ def validate_neon_owner_direct_dsn(
     expected_database: str = APPROVED_NEON_DATABASE,
     expected_owner_role: str = EXPECTED_OWNER_ROLE,
     expected_endpoint_id: str = APPROVED_NEON_ENDPOINT_ID,
+    expected_direct_host: str = APPROVED_NEON_DIRECT_HOST,
 ) -> tuple[str, dict[str, Any]]:
-    """嚴格驗證 Neon Owner Direct TLS 連線字串：強制鎖定 Compute Endpoint ID、TLS、非 Pooler、資料庫與擁有者角色。"""
+    """嚴格驗證 Neon Owner Direct TLS 連線字串：強制精確鎖定核准 Direct Host（含 c-17）、Compute Endpoint ID、TLS、非 Pooler、資料庫與擁有者角色。"""
     exp_ep = (expected_endpoint_id or "").strip().lower()
-    if not exp_ep or not _SAFE_ENDPOINT_ID_RE.fullmatch(exp_ep):
+    if not exp_ep or not _SAFE_ENDPOINT_ID_RE.fullmatch(exp_ep) or "-pooler" in exp_ep:
         raise NeonSetupValidationError("expected_endpoint_id_required")
+    exp_host = (expected_direct_host or "").strip().lower()
+    if not exp_host or "-pooler." in exp_host or "-pooler" in exp_host.split(".")[0]:
+        raise NeonSetupValidationError("expected_direct_host_required")
+    m_exp = _NEON_DIRECT_HOST_RE.fullmatch(exp_host)
+    if m_exp is None:
+        raise NeonSetupValidationError("expected_direct_host_required")
+    if m_exp.group(1) != exp_ep:
+        raise NeonSetupValidationError("expected_direct_host_endpoint_mismatch")
 
     if not isinstance(raw_dsn, str) or not raw_dsn.strip():
         raise NeonSetupValidationError("empty_dsn")
@@ -216,17 +288,18 @@ def validate_neon_owner_direct_dsn(
         raise NeonSetupValidationError(exc.reason) from None
 
     ep = classify_postgres_endpoint(hardened)
-    if not ep.get("valid") or ep.get("is_local") or not ep.get("is_neon_host"):
+    if not ep.get("valid") or ep.get("is_local") or not ep.get("is_neon_host") or not host.endswith(".neon.tech"):
         raise NeonSetupValidationError("non_neon_host_rejected")
     if ep.get("is_neon_pooler"):
         raise NeonSetupValidationError("neon_pooler_disallowed_require_direct_tls")
     if ep.get("connection_mode") != "neon_direct_tls" or not ep.get("tls_required"):
         raise NeonSetupValidationError("neon_direct_tls_required")
 
-    # 拒絕別名主機與未核准 Compute Endpoint（必須精確為 <expected_endpoint_id>.<region>.<cloud>.neon.tech）
-    m_host = _NEON_DIRECT_HOST_RE.fullmatch(host)
-    if m_host is None or m_host.group(1) != exp_ep:
-        raise NeonSetupValidationError("unexpected_neon_endpoint_id")
+    host_meta = _validate_neon_direct_host_exact(
+        host,
+        expected_endpoint_id=exp_ep,
+        expected_direct_host=exp_host,
+    )
 
     db_name = parsed.path.lstrip("/")
     if db_name != expected_database:
@@ -244,7 +317,7 @@ def validate_neon_owner_direct_dsn(
         "tls_required": True,
         "is_neon_host": True,
         "is_neon_pooler": False,
-        "endpoint_id_verified": exp_ep,
+        **host_meta,
         "database": db_name,
         "owner_role": user_name,
     }
@@ -257,8 +330,9 @@ def build_collector_direct_dsn(
     target_role: str = TARGET_COLLECTOR_ROLE,
     expected_database: str = APPROVED_NEON_DATABASE,
     expected_endpoint_id: str = APPROVED_NEON_ENDPOINT_ID,
+    expected_direct_host: str = APPROVED_NEON_DIRECT_HOST,
 ) -> str:
-    """由已驗證的 Direct TLS Owner DSN 建立 `airguard_collector` Direct TLS DSN（拒絕他角、Pooler、無 TLS 與錯端點）。"""
+    """由已驗證的 Direct TLS Owner DSN 建立 `airguard_collector` Direct TLS DSN（精確鎖定核准 Direct Host，拒絕他角、Pooler、無 TLS 與錯端點）。"""
     if target_role != TARGET_COLLECTOR_ROLE:
         raise NeonSetupValidationError("only_airguard_collector_role_allowed")
     if (
@@ -267,10 +341,6 @@ def build_collector_direct_dsn(
         or any(ch.isspace() or ch in "'\";@:/?#[]%" for ch in collector_password)
     ):
         raise NeonSetupValidationError("invalid_collector_password_format")
-
-    exp_ep = (expected_endpoint_id or "").strip().lower()
-    if not exp_ep or not _SAFE_ENDPOINT_ID_RE.fullmatch(exp_ep):
-        raise NeonSetupValidationError("expected_endpoint_id_required")
 
     try:
         parsed = urlsplit(owner_dsn.strip())
@@ -282,13 +352,11 @@ def build_collector_direct_dsn(
 
     if str(q.get("sslmode") or "").strip().lower() not in SECURE_SSLMODES:
         raise NeonSetupValidationError("insecure_tls_rejected")
-    if not host.endswith(".neon.tech"):
-        raise NeonSetupValidationError("non_neon_host_rejected")
-    if "-pooler." in host or "-pooler" in host.split(".")[0]:
-        raise NeonSetupValidationError("neon_pooler_disallowed_require_direct_tls")
-    m_host = _NEON_DIRECT_HOST_RE.fullmatch(host)
-    if m_host is None or m_host.group(1) != exp_ep:
-        raise NeonSetupValidationError("unexpected_neon_endpoint_id")
+    _validate_neon_direct_host_exact(
+        host,
+        expected_endpoint_id=expected_endpoint_id,
+        expected_direct_host=expected_direct_host,
+    )
     if parsed.path.lstrip("/") != expected_database:
         raise NeonSetupValidationError("unexpected_database_name")
 
@@ -699,6 +767,7 @@ def run_neon_collector_setup(
     expected_database: str = APPROVED_NEON_DATABASE,
     expected_owner_role: str = EXPECTED_OWNER_ROLE,
     expected_endpoint_id: str = APPROVED_NEON_ENDPOINT_ID,
+    expected_direct_host: str = APPROVED_NEON_DIRECT_HOST,
     github_repo: str = APPROVED_GITHUB_REPO,
     dry_run_audit_only: bool = False,
     rollback_on_failure: bool = True,
@@ -708,10 +777,11 @@ def run_neon_collector_setup(
     github_http_fn: Callable[..., tuple[int, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """端到端安全編排：PyNaCl／GitHub 公鑰與目標鎖定預檢 → 唯讀稽核 → 僅改 `airguard_collector` 密碼 → 驗證＋加密上傳（失敗安全回滾）。"""
-    pid, bid, eid, db, repo = _validate_approved_target_ids(
+    pid, bid, eid, ehost, db, repo = _validate_approved_target_ids(
         expected_project_id=expected_project_id,
         expected_branch_id=expected_branch_id,
         expected_endpoint_id=expected_endpoint_id,
+        expected_direct_host=expected_direct_host,
         expected_database=expected_database,
         github_repo=github_repo,
     )
@@ -723,6 +793,7 @@ def run_neon_collector_setup(
         expected_database=db,
         expected_owner_role=expected_owner_role,
         expected_endpoint_id=eid,
+        expected_direct_host=ehost,
     )
     parsed_owner = urlsplit(owner_dsn)
     forbidden_vals: list[str] = [
@@ -785,6 +856,7 @@ def run_neon_collector_setup(
             target_role=TARGET_COLLECTOR_ROLE,
             expected_database=db,
             expected_endpoint_id=eid,
+            expected_direct_host=ehost,
         )
         forbidden_vals.append(collector_dsn)
         collector_verify = verify_collector_connection_and_ddl_blocked(collector_dsn, connect_fn=connector)
@@ -848,6 +920,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-project-id", default=APPROVED_NEON_PROJECT_ID, help="核准 Neon Project ID")
     parser.add_argument("--expected-branch-id", default=APPROVED_NEON_BRANCH_ID, help="核准 Neon Branch ID")
     parser.add_argument("--expected-endpoint-id", default=APPROVED_NEON_ENDPOINT_ID, help="核准 Neon Direct Compute Endpoint ID（必填）")
+    parser.add_argument("--expected-direct-host", default=APPROVED_NEON_DIRECT_HOST, help="核准 Neon Direct Host（精確比對，含 c-17 路由標籤）")
     parser.add_argument("--expected-database", default=APPROVED_NEON_DATABASE, help="預期資料庫名稱（預設 neondb）")
     parser.add_argument(
         "--dry-run-audit-only",
@@ -864,7 +937,8 @@ def main(argv: list[str] | None = None) -> int:
     print("AirGuard AI W6-RealML-G3｜Neon Collector 安全設定工具（PyNaCl SealedBox、遮罩輸入、零密碼輸出）")
     print(
         f"Approved Target: Project={args.expected_project_id} / Branch={args.expected_branch_id} "
-        f"/ Endpoint={args.expected_endpoint_id} / DB={args.expected_database} / Repo={APPROVED_GITHUB_REPO}"
+        f"/ Endpoint={args.expected_endpoint_id} / Routing={APPROVED_NEON_ROUTING_LABEL} "
+        f"/ RegionCloud={APPROVED_NEON_REGION_CLOUD} / DB={args.expected_database} / Repo={APPROVED_GITHUB_REPO}"
     )
     print("Policy: Only airguard_collector password may be updated; NO table recreation or ownership change.\n")
 
@@ -878,6 +952,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_branch_id=args.expected_branch_id,
             expected_database=args.expected_database,
             expected_endpoint_id=args.expected_endpoint_id,
+            expected_direct_host=args.expected_direct_host,
             github_repo=APPROVED_GITHUB_REPO,
             dry_run_audit_only=bool(args.dry_run_audit_only),
             rollback_on_failure=not bool(args.no_rollback_on_failure),

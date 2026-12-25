@@ -120,8 +120,8 @@
    ```powershell
    py -m pip install -r requirements-g3-setup.txt
    ```
-   並於 Neon Console 確認 Compute Endpoint ID（路徑：**Project `frosty-brook-48819243` → Branches → `br-wispy-mud-blqmvv4e` → Overview／Compute → Endpoint ID**，例如 `ep-icy-credit-blhqoaeb`；僅核對端點 ID，**切勿**將含密碼之連線字串貼入聊天或公開文件）。
-2. 使用經公開審查的安全遮罩工具 [`scripts/w6_realml_g3_neon_collector_setup.py`](../scripts/w6_realml_g3_neon_collector_setup.py)（不接受 `--dsn`/`--password` 參數、強制驗證 `neon.project_id`／`neon.branch_id`／Endpoint ID、僅改 `airguard_collector` 密碼、僅使用官方 PyNaCl `SealedBox` 加密上傳至硬鎖定倉庫 `sam052003/AirGuard-AI`）：
+   並於 Neon Console 確認 Compute Endpoint ID 與 Direct Host（路徑：**Project `frosty-brook-48819243` → Branches → `br-wispy-mud-blqmvv4e` → Overview／Compute**；已核准端點 ID 為 `ep-icy-credit-blhqoaeb`、正式 Direct Host 為 `ep-icy-credit-blhqoaeb.c-17.us-east-1.aws.neon.tech`；僅核對公開端點元資料，**切勿**將含密碼之連線字串貼入聊天或公開文件）。
+2. 使用經公開審查的安全遮罩工具 [`scripts/w6_realml_g3_neon_collector_setup.py`](../scripts/w6_realml_g3_neon_collector_setup.py)（不接受 `--dsn`/`--password` 參數、強制驗證 `neon.project_id`／`neon.branch_id`／Endpoint ID 與精確 Direct Host、僅改 `airguard_collector` 密碼、僅使用官方 PyNaCl `SealedBox` 加密上傳至硬鎖定倉庫 `sam052003/AirGuard-AI`）：
    ```powershell
    # 先執行唯讀檢查（不改密碼、不上傳 Secret）
    py scripts/w6_realml_g3_neon_collector_setup.py --dry-run-audit-only
@@ -129,7 +129,7 @@
    # 確認無誤後執行正式設定（遮罩貼入 neondb_owner Direct TLS DSN，自動加密上傳 AIRGUARD_COLLECTOR_DATABASE_URL）
    py scripts/w6_realml_g3_neon_collector_setup.py
    ```
-   - **失敗恢復協議**：若密碼輪替後發生驗證或 GitHub Secret 上傳失敗，工具預設自動執行安全回滾（`ALTER ROLE airguard_collector WITH PASSWORD NULL`），輸出脫敏恢復狀態（`remote_secret_confirmed=false`、`rollback_succeeded=true`），確認網路與 GitHub 權限後可冪等重跑。
+   - **失敗恢復協議與不確定 PUT 對帳**：若密碼輪替後發生驗證或 GitHub Secret 上傳失敗，工具預設自動執行安全回滾（`ALTER ROLE airguard_collector WITH PASSWORD NULL`），輸出脫敏恢復狀態（`remote_secret_confirmed=false`、`rollback_succeeded=true`）。若屬網路逾時等不確定狀態（遠端 GitHub Secret 可能已寫入但本機未收到回應），回滾後請先於 GitHub Repository Secrets 核對／停用可能過期的 `AIRGUARD_COLLECTOR_DATABASE_URL`，確認網路與權限無誤後再冪等重跑；若日後已存在正式運行中之 Collector 密碼，請審慎確認後才輪替。
    - 完成後確認 GitHub Repository Secrets 已具備：
      - `MOENV_API_KEY`
      - `AIRGUARD_COLLECTOR_DATABASE_URL`（`airguard_collector` 的 **Direct TLS** 連線字串，`sslmode=require`）

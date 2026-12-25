@@ -24,8 +24,11 @@ from scripts.w6_realml_g3_neon_collector_setup import (  # noqa: E402
     APPROVED_GITHUB_REPO,
     APPROVED_NEON_BRANCH_ID,
     APPROVED_NEON_DATABASE,
+    APPROVED_NEON_DIRECT_HOST,
     APPROVED_NEON_ENDPOINT_ID,
     APPROVED_NEON_PROJECT_ID,
+    APPROVED_NEON_REGION_CLOUD,
+    APPROVED_NEON_ROUTING_LABEL,
     EXPECTED_OWNER_ROLE,
     EXPECTED_ROLES,
     EXPECTED_TABLES,
@@ -55,10 +58,17 @@ HAS_REAL_PYNACL = (
 )
 
 FAKE_OWNER_PW = "TestOwnerPassOnly_NotReal_99887766"
-FAKE_DIRECT_HOST = f"{APPROVED_NEON_ENDPOINT_ID}.us-east-1.aws.neon.tech"
-FAKE_POOLER_HOST = f"{APPROVED_NEON_ENDPOINT_ID}-pooler.us-east-1.aws.neon.tech"
-FAKE_WRONG_EP_HOST = "ep-other-compute-999999.us-east-1.aws.neon.tech"
+FAKE_DIRECT_HOST = APPROVED_NEON_DIRECT_HOST  # ep-icy-credit-blhqoaeb.c-17.us-east-1.aws.neon.tech（僅公開元資料，非憑證）
+FAKE_POOLER_HOST = f"{APPROVED_NEON_ENDPOINT_ID}-pooler.{APPROVED_NEON_ROUTING_LABEL}.{APPROVED_NEON_REGION_CLOUD}.neon.tech"
+FAKE_POOLER_NO_ROUTING_HOST = f"{APPROVED_NEON_ENDPOINT_ID}-pooler.{APPROVED_NEON_REGION_CLOUD}.neon.tech"
+FAKE_NO_ROUTING_HOST = f"{APPROVED_NEON_ENDPOINT_ID}.{APPROVED_NEON_REGION_CLOUD}.neon.tech"
+FAKE_WRONG_ROUTING_HOST = f"{APPROVED_NEON_ENDPOINT_ID}.c-18.{APPROVED_NEON_REGION_CLOUD}.neon.tech"
+FAKE_MALFORMED_ROUTING_HOST = f"{APPROVED_NEON_ENDPOINT_ID}.c-abc.{APPROVED_NEON_REGION_CLOUD}.neon.tech"
+FAKE_WRONG_REGION_HOST = f"{APPROVED_NEON_ENDPOINT_ID}.{APPROVED_NEON_ROUTING_LABEL}.eu-central-1.aws.neon.tech"
+FAKE_WRONG_CLOUD_HOST = f"{APPROVED_NEON_ENDPOINT_ID}.{APPROVED_NEON_ROUTING_LABEL}.us-east-1.azure.neon.tech"
+FAKE_WRONG_EP_HOST = f"ep-other-compute-999999.{APPROVED_NEON_ROUTING_LABEL}.{APPROVED_NEON_REGION_CLOUD}.neon.tech"
 FAKE_ALIAS_HOST = "custom-alias.neon.tech"
+FAKE_SUFFIX_SPOOF_HOST = f"{APPROVED_NEON_DIRECT_HOST}.evil.example.com"
 FAKE_OWNER_DIRECT_DSN = f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=require"
 FAKE_32B_PK_B64 = base64.b64encode(bytes(range(32))).decode("ascii")
 
@@ -322,44 +332,90 @@ class TestW6RealMLG3NeonCollectorSetupNegativeMatrix(unittest.TestCase):
         """P1 BLOCKER 2：強制鎖定核准 Endpoint ID，拒絕缺端點、錯端點、別名主機、Pooler、無 TLS、非 Neon、錯資料庫與錯角色。"""
         cases = [
             # 缺／空白 expected_endpoint_id 不可略過
-            (FAKE_OWNER_DIRECT_DSN, "expected_endpoint_id_required", ""),
-            (FAKE_OWNER_DIRECT_DSN, "expected_endpoint_id_required", "   "),
+            (FAKE_OWNER_DIRECT_DSN, "expected_endpoint_id_required", "", APPROVED_NEON_DIRECT_HOST),
+            (FAKE_OWNER_DIRECT_DSN, "expected_endpoint_id_required", "   ", APPROVED_NEON_DIRECT_HOST),
             # 無 sslmode（未明確啟用 TLS）與不安全 sslmode
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb", "insecure_tls_rejected", APPROVED_NEON_ENDPOINT_ID),
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=disable", "insecure_tls_rejected", APPROVED_NEON_ENDPOINT_ID),
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=prefer", "insecure_tls_rejected", APPROVED_NEON_ENDPOINT_ID),
-            # Neon Pooler 必須拒絕
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_POOLER_HOST}/neondb?sslmode=require", "neon_pooler_disallowed_require_direct_tls", APPROVED_NEON_ENDPOINT_ID),
-            # 非 Neon 主機與本機
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@db.example.com:5432/neondb?sslmode=require", "non_neon_host_rejected", APPROVED_NEON_ENDPOINT_ID),
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@127.0.0.1:5432/neondb?sslmode=require", "non_neon_host_rejected", APPROVED_NEON_ENDPOINT_ID),
-            # 錯誤 Compute Endpoint ID 與別名 URL
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_WRONG_EP_HOST}/neondb?sslmode=require", "unexpected_neon_endpoint_id", APPROVED_NEON_ENDPOINT_ID),
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_ALIAS_HOST}/neondb?sslmode=require", "unexpected_neon_endpoint_id", APPROVED_NEON_ENDPOINT_ID),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb", "insecure_tls_rejected", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=disable", "insecure_tls_rejected", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=allow", "insecure_tls_rejected", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=prefer", "insecure_tls_rejected", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            # Neon Pooler（含 c-17 與不含 c-17）皆必須拒絕
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_POOLER_HOST}/neondb?sslmode=require", "neon_pooler_disallowed_require_direct_tls", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_POOLER_NO_ROUTING_HOST}/neondb?sslmode=require", "neon_pooler_disallowed_require_direct_tls", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            # 非 Neon 主機、尾碼偽造與本機
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@db.example.com:5432/neondb?sslmode=require", "non_neon_host_rejected", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@127.0.0.1:5432/neondb?sslmode=require", "non_neon_host_rejected", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_SUFFIX_SPOOF_HOST}/neondb?sslmode=require", "non_neon_host_rejected", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            # 錯誤 Compute Endpoint ID
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_WRONG_EP_HOST}/neondb?sslmode=require", "unexpected_neon_endpoint_id", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            # 其他路由標籤（c-18／非數字 c-abc／缺 c-17）、其他 Region／Cloud 與別名主機皆拒絕
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_WRONG_ROUTING_HOST}/neondb?sslmode=require", "unexpected_neon_direct_host", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_MALFORMED_ROUTING_HOST}/neondb?sslmode=require", "unexpected_neon_direct_host", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_NO_ROUTING_HOST}/neondb?sslmode=require", "unexpected_neon_direct_host", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_WRONG_REGION_HOST}/neondb?sslmode=require", "unexpected_neon_direct_host", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_WRONG_CLOUD_HOST}/neondb?sslmode=require", "unexpected_neon_direct_host", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_ALIAS_HOST}/neondb?sslmode=require", "unexpected_neon_direct_host", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            # 缺漏或不匹配 expected_direct_host
+            (FAKE_OWNER_DIRECT_DSN, "expected_direct_host_required", APPROVED_NEON_ENDPOINT_ID, ""),
+            (FAKE_OWNER_DIRECT_DSN, "expected_direct_host_required", APPROVED_NEON_ENDPOINT_ID, FAKE_POOLER_HOST),
+            (FAKE_OWNER_DIRECT_DSN, "expected_direct_host_endpoint_mismatch", APPROVED_NEON_ENDPOINT_ID, FAKE_WRONG_EP_HOST),
             # 錯誤資料庫名稱與擁有者角色
-            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/wrong_db?sslmode=require", "unexpected_database_name", APPROVED_NEON_ENDPOINT_ID),
-            (f"postgresql://airguard_collector:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=require", "unexpected_owner_role", APPROVED_NEON_ENDPOINT_ID),
-            (f"postgresql://postgres:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=require", "unexpected_owner_role", APPROVED_NEON_ENDPOINT_ID),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/wrong_db?sslmode=require", "unexpected_database_name", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            (f"postgresql://airguard_collector:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=require", "unexpected_owner_role", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
+            (f"postgresql://postgres:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=require", "unexpected_owner_role", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
             # 缺密碼
-            (f"postgresql://neondb_owner@{FAKE_DIRECT_HOST}/neondb?sslmode=require", "missing_owner_password", APPROVED_NEON_ENDPOINT_ID),
+            (f"postgresql://neondb_owner@{FAKE_DIRECT_HOST}/neondb?sslmode=require", "missing_owner_password", APPROVED_NEON_ENDPOINT_ID, APPROVED_NEON_DIRECT_HOST),
         ]
-        for dsn, expected_code, ep_id in cases:
-            with self.subTest(expected_code=expected_code, ep_id=ep_id):
+        for dsn, expected_code, ep_id, exp_host in cases:
+            with self.subTest(expected_code=expected_code, ep_id=ep_id, exp_host=exp_host):
                 with self.assertRaises(NeonSetupValidationError) as cm:
-                    validate_neon_owner_direct_dsn(dsn, expected_endpoint_id=ep_id)
+                    validate_neon_owner_direct_dsn(
+                        dsn,
+                        expected_endpoint_id=ep_id,
+                        expected_direct_host=exp_host,
+                    )
                 self.assertEqual(cm.exception.code, expected_code)
                 self.assertNotIn(FAKE_OWNER_PW, str(cm.exception))
                 self.assertNotIn(FAKE_DIRECT_HOST, str(cm.exception))
 
-        # 正例：核准 Compute Endpoint + Direct TLS + neondb_owner + neondb
+        # 正例：核准真實 Neon c-17 Direct Host + Direct TLS + neondb_owner + neondb
+        self.assertEqual(APPROVED_NEON_DIRECT_HOST, "ep-icy-credit-blhqoaeb.c-17.us-east-1.aws.neon.tech")
         hardened, meta = validate_neon_owner_direct_dsn(
             FAKE_OWNER_DIRECT_DSN,
             expected_endpoint_id=APPROVED_NEON_ENDPOINT_ID,
+            expected_direct_host=APPROVED_NEON_DIRECT_HOST,
         )
         self.assertEqual(meta["connection_mode"], "neon_direct_tls")
         self.assertEqual(meta["endpoint_id_verified"], APPROVED_NEON_ENDPOINT_ID)
+        self.assertEqual(meta["routing_label_verified"], "c-17")
+        self.assertEqual(meta["region_cloud_verified"], "us-east-1.aws")
+        self.assertTrue(meta["direct_host_exact_match"])
         self.assertTrue(meta["tls_required"])
         self.assertIn("sslmode=require", hardened)
+
+        # build_collector_direct_dsn 同樣對真實 c-17 Direct Host 放行、對異常主機／Pooler／無 TLS 拒絕
+        pw = generate_collector_password()
+        coll_dsn = build_collector_direct_dsn(
+            FAKE_OWNER_DIRECT_DSN,
+            pw,
+            expected_endpoint_id=APPROVED_NEON_ENDPOINT_ID,
+            expected_direct_host=APPROVED_NEON_DIRECT_HOST,
+        )
+        self.assertIn(f"postgresql://airguard_collector:{pw}@{APPROVED_NEON_DIRECT_HOST}/neondb", coll_dsn)
+        self.assertIn("sslmode=require", coll_dsn)
+        for bad_dsn, exp_code in (
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_POOLER_HOST}/neondb?sslmode=require", "neon_pooler_disallowed_require_direct_tls"),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_WRONG_EP_HOST}/neondb?sslmode=require", "unexpected_neon_endpoint_id"),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_WRONG_ROUTING_HOST}/neondb?sslmode=require", "unexpected_neon_direct_host"),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_WRONG_REGION_HOST}/neondb?sslmode=require", "unexpected_neon_direct_host"),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_WRONG_CLOUD_HOST}/neondb?sslmode=require", "unexpected_neon_direct_host"),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_ALIAS_HOST}/neondb?sslmode=require", "unexpected_neon_direct_host"),
+            (f"postgresql://neondb_owner:{FAKE_OWNER_PW}@{FAKE_DIRECT_HOST}/neondb?sslmode=disable", "insecure_tls_rejected"),
+        ):
+            with self.subTest(builder_bad=exp_code):
+                with self.assertRaises(NeonSetupValidationError) as cm_b:
+                    build_collector_direct_dsn(bad_dsn, pw)
+                self.assertEqual(cm_b.exception.code, exp_code)
 
     def test_mandatory_neon_project_and_branch_gucs_reject_null_empty_and_mismatch(self) -> None:
         """P1 BLOCKER 2：neon.project_id 與 neon.branch_id GUC 缺失（NULL）、空字串、空白或不符時一律 Fail-Closed。"""
@@ -392,6 +448,9 @@ class TestW6RealMLG3NeonCollectorSetupNegativeMatrix(unittest.TestCase):
             ({"expected_branch_id": "br-other-branch-123"}, "unapproved_neon_branch_id"),
             ({"expected_endpoint_id": ""}, "expected_endpoint_id_required"),
             ({"expected_endpoint_id": "ep-other-compute-999"}, "unapproved_neon_endpoint_id"),
+            ({"expected_direct_host": ""}, "expected_direct_host_required"),
+            ({"expected_direct_host": FAKE_WRONG_ROUTING_HOST}, "unapproved_neon_direct_host"),
+            ({"expected_direct_host": FAKE_NO_ROUTING_HOST}, "unapproved_neon_direct_host"),
             ({"github_repo": "attacker/evil-repo"}, "disallowed_github_repo"),
             ({"confirmed_project_id": "wrong-confirm-000"}, "project_id_confirmation_mismatch"),
         ):
@@ -631,7 +690,7 @@ class TestW6RealMLG3NeonCollectorSetupNegativeMatrix(unittest.TestCase):
                     setup_cli_main(bad_args)
                 self.assertEqual(cm_exit.exception.code, 2)
 
-        # 靜態稽核：已徹底移除自製密碼學實作，且無任何真實憑證
+        # 靜態稽核：已徹底移除自製密碼學實作，且無任何真實憑證／連線字串
         script_text = (REPO_ROOT / "scripts" / "w6_realml_g3_neon_collector_setup.py").read_text(encoding="utf-8")
         for forbidden_crypto in ("_x25519_scalar_mult_pure", "_poly1305_mac_pure", "_salsa20_core", "_hsalsa20"):
             self.assertNotIn(forbidden_crypto, script_text)
@@ -640,7 +699,6 @@ class TestW6RealMLG3NeonCollectorSetupNegativeMatrix(unittest.TestCase):
             r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{10,}",
             r"\bgithub_pat_[A-Za-z0-9_]{10,}",
             r"postgresql://",
-            r"ep-[a-z0-9-]+\.[a-z0-9-]+\.aws\.neon\.tech",
         ):
             self.assertNotRegex(script_text, pat)
 
