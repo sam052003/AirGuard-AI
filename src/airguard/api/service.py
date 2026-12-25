@@ -468,10 +468,11 @@ class AirGuardAPIService:
             hourly_history_fresh_verified, hourly_store_status, _feat_overall = self._check_hourly_history_freshness()
             linux_abi_verified = bool(
                 trusted_svc is not None
+                and self._private_model_runtime is not None
                 and not self._model_is_synthetic_test
                 and manifest_pinned
                 and sys.platform.startswith("linux")
-                and (self._model_nvidia_cuda_mib is None or self._model_nvidia_cuda_mib == 0.0)
+                and self._model_nvidia_cuda_mib == 0.0
             )
             ml_live_verified = bool(
                 moenv_ready
