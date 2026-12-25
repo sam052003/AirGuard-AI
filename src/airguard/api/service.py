@@ -625,7 +625,7 @@ class AirGuardAPIService:
             moenv_ready = True
         elif self._live_provider_override is None:
             moenv_ready = self._has_moenv_api_key()
-        elif isinstance(self._live_provider_override, LiveW1W3ToolProvider):
+        elif bool(getattr(self._live_provider_override, "requires_moenv_api_key", False)):
             moenv_ready = (
                 getattr(self._live_provider_override, "_client", None) is not None
                 or self._has_moenv_api_key()
