@@ -676,6 +676,49 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
         self.assertNotIn("npg_", wf_text)
         self.assertNotIn("postgresql://", wf_text)
 
+    def test_evaluate_collector_readiness_handles_moenv_12_record_multi_hour_window_and_rejects_partial(self) -> None:
+        """G3 實測回歸（Run 51814708443）：MOENV AQX_P_432 回傳 2 小時 12 筆（6 新插入 + 6 冪等去重、零衝突且 6/6 站皆新鮮）應判 ingestion_status=passed；若缺站或有衝突仍必降級為 degraded。"""
+        from airguard.hourly_collector import evaluate_collector_readiness
+
+        sli_all_fresh = {
+            sid: {
+                "valid_count": 3,
+                "freshness_lag_hours": 0.496,
+                "origin_observation_age_hours": 0,
+                "wall_clock_fresh": True,
+                "origin_slot_fresh": True,
+                "eligible_for_w3_ml": False,
+            }
+            for sid in ("28", "29", "30", "31", "32", "88")
+        }
+        report_12_ok = {
+            "accepted_for_upsert": 12,
+            "rejected_pre_store_count": 0,
+            "upsert": {"total_input": 12, "inserted": 6, "deduplicated": 6, "conflicting_redeliveries": 0, "rejected": 0},
+            "per_station_freshness_sli": sli_all_fresh,
+        }
+        verdict_ok = evaluate_collector_readiness(report_12_ok)
+        self.assertEqual(verdict_ok["ingestion_status"], "passed")
+        self.assertTrue(verdict_ok["ingestion_success"])
+        self.assertEqual(verdict_ok["ml_readiness_status"], "blocked_warmup")
+        self.assertFalse(verdict_ok["ml_history_ready"])
+
+        # 負向 1：即使有 12 筆，若缺少任一測站仍必判 degraded（絕不放鬆六站檢查）
+        sli_missing_88 = {k: v for k, v in sli_all_fresh.items() if k != "88"}
+        verdict_missing = evaluate_collector_readiness({**report_12_ok, "per_station_freshness_sli": sli_missing_88})
+        self.assertEqual(verdict_missing["ingestion_status"], "degraded")
+        self.assertFalse(verdict_missing["ingestion_success"])
+
+        # 負向 2：若有異值衝突仍必判 degraded
+        verdict_conflict = evaluate_collector_readiness(
+            {
+                **report_12_ok,
+                "upsert": {"total_input": 12, "inserted": 5, "deduplicated": 6, "conflicting_redeliveries": 1, "rejected": 0},
+            }
+        )
+        self.assertEqual(verdict_conflict["ingestion_status"], "degraded")
+        self.assertFalse(verdict_conflict["ingestion_success"])
+
 
 if __name__ == "__main__":
     unittest.main()

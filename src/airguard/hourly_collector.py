@@ -514,12 +514,9 @@ def evaluate_collector_readiness(
 
     accepted = int(report.get("accepted_for_upsert") or 0)
     rejected = int(report.get("rejected_pre_store_count") or 0)
-    if accepted == len(targets) and rejected == 0:
-        ingestion_status = "passed"
-    elif accepted > 0:
-        ingestion_status = "degraded"
-    else:
-        ingestion_status = "failed"
+    upsert_meta = report.get("upsert") if isinstance(report.get("upsert"), Mapping) else {}
+    store_rejected = int(upsert_meta.get("rejected") or 0)
+    store_conflicts = int(upsert_meta.get("conflicting_redeliveries") or 0)
 
     per_station_verdicts: dict[str, dict[str, Any]] = {}
     ready_stations: list[str] = []
@@ -602,6 +599,19 @@ def evaluate_collector_readiness(
                 "origin_observation_age_hours": origin_age,
                 "eligible_for_w3_ml": False,
             }
+
+    if (
+        accepted >= len(targets)
+        and rejected == 0
+        and store_rejected == 0
+        and store_conflicts == 0
+        and not failing_stations
+    ):
+        ingestion_status = "passed"
+    elif accepted > 0:
+        ingestion_status = "degraded"
+    else:
+        ingestion_status = "failed"
 
     if len(ready_stations) == len(targets) and not failing_stations and not warmup_stations:
         ml_readiness_status = "passed"
