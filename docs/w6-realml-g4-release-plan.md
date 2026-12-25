@@ -14,7 +14,7 @@
 | **G2｜隔離 Vercel ML Canary（18/18）** | **`accepted`** | `airguard-w3-ml-canary`（`prj_pEg3Da7EuTTFwWIhxHFXbNM014Ll`、`dpl_C5JwY72G3Gp9FtkkJkr3998Ekc1J` READY，最佳化前 `244.11 MB` / Lambda `47.10 MiB`、`18/18` 推論 PASS）。 |
 | **Phase A（G3）｜Neon 逐時資料與 42 維特徵** | **`in_progress_warmup`** | PR #57（`afaeed19bdb9f8f49fbd20b7e6178cdb55cae411`）已合併啟用每小時 `:20 UTC` 排程；首次真實收集 Run `51778009920`（`2026-12-25 11:29 UTC`）`6/6` 站插入成功、`freshness_lag_hours=0.501h`、`blocked_warmup`（`1/6` 筆）。預計再經 **5 次 `:20 UTC` 排程（約 5 小時）** 累積滿 `valid_history_24h >= 6` 並達成 `ready_with_missing_long_lags`（滿 7 天達 `ready_full_lags`）。 |
 | **Phase B｜G4 永久私有模型交付** | **`code_ready_pending_owner_storage_auth`** | `AirGuardAPIService` 已整合 `CanaryModelRuntime`（支援 `vercel_private_blob` 與 `github_private_release`，先驗三組 SHA256＋18 檔＋42 維特徵＋0 MiB CUDA 後載入）。待 Owner 核准永久私有儲存方案並完成 Vercel CLI 重新登入後上傳 `w3_taichung6_selected18.tar.gz`。 |
-| **Phase C｜Neon `airguard_api_reader` Pooled TLS 整合** | **`code_ready_pending_owner_reader_setup`** | `canary/` 已新增 `psycopg[binary]==3.3.6` 並接入 `create_hourly_store_from_env(default_auto_migrate=False)`；新增 [scripts/w6_realml_g4_neon_reader_setup.py](../scripts/w6_realml_g4_neon_reader_setup.py) 專責安全輪替 `airguard_api_reader` 密碼並驗證 Pooled TLS（`-pooler`）唯讀最小權限（INSERT/DELETE/DDL/讀稽核表全數遭拒）。 |
+| **Phase C｜Neon `airguard_api_reader` Pooled TLS 整合** | **`code_ready_pending_owner_reader_setup`** | `canary/` 已新增 `psycopg[binary]==3.3.6` 並接入 `create_hourly_store_from_env(default_auto_migrate=False)`；新增 [scripts/w6_realml_g4_neon_reader_setup.py](../scripts/w6_realml_g4_neon_reader_setup.py) 專責首次安全建立隔離 Canary `airguard_api_reader` Pooled TLS（`-pooler`）Sensitive Env（唯讀四項探針全拒、既有 `AIRGUARD_DATABASE_URL` 預檢 Fail-Closed、非破壞性歸屬清理）。 |
 | **Phase D｜6 站端到端＋7-Case Live ML Smoke** | **`offline_verified_cloud_pending`** | 離線完整 6 站端到端測試＋7-Case `w6c_live_ml_smoke.py` 全數通過；雲端隔離 Canary 實測待 Phase A 暖機達 6 筆＋Phase B/C 憑證配置後執行。 |
 | **Phase E / F｜Production 切流與最終驗收** | **`HOLD`（待 Owner 核准）** | 既有 Lite Production（`air-guard-ai`、`air-guard-ai-pm7m`）目前零異動；須於隔離 Canary 通過 7-Case Live ML Smoke 後，由 Owner 獨立授權切流。 |
 
@@ -40,7 +40,26 @@
 
 ---
 
-## 4. Production Cutover 與快速回滾至 Lite API 程序（Phase E）
+## 4. Phase C：`airguard_api_reader` 安全交付與非破壞性回滾契約
+
+[scripts/w6_realml_g4_neon_reader_setup.py](../scripts/w6_realml_g4_neon_reader_setup.py) 專責**首次在隔離 G4 Canary（`airguard-w3-ml-canary` / `prj_pEg3Da7EuTTFwWIhxHFXbNM014Ll`）建立唯讀 Neon Pooled TLS Sensitive Env**，並強制遵守以下非破壞性安全契約：
+
+1. **目標硬白名單與輪替前預檢（Fail-Closed）**：
+   - 明文禁止寫入任何正式 Production 專案（`prj_XnmE7Qp5Vao5KxlFcRO8DuEVSVsn`、`prj_h2b6ASOYVkoZ9nC20t5w9WwJgi95`）。
+   - 在連線 Neon 或執行 `ALTER ROLE` 之前，先驗證本機 Vercel 登入 Token、目標 Canary 專案身分與 `/v10/projects/{id}/env` 權限；若無登入或權限不足，直接中止且**不更動資料庫密碼**。
+2. **既有 `AIRGUARD_DATABASE_URL` 保護（預設 Fail-Closed）**：
+   - 若 Preflight 偵測到隔離 Canary 已存在 `AIRGUARD_DATABASE_URL`，工具直接回傳 `existing_canary_database_url_requires_controlled_rotation` 並中止，絕不輪替資料庫密碼、不覆寫也不刪除既有 Secret。
+   - 本階段不實作覆寫式線上輪替；若日後需要零中斷受控輪替，須另以明確模式實作並確保可精確還原原 Secret 與資料庫登入狀態。
+3. **非覆寫建立與歸屬確認**：
+   - `AIRGUARD_DATABASE_URL` 採用非覆寫 `POST`（不使用 `upsert=true`）且型別鎖定 `sensitive`，必須取得本次 `POST` 回應之確切 `created.id` 並於寫後 `GET /env` 驗證該確切 ID 為 `sensitive`，始判定交付成功。
+4. **非破壞性歸屬清理與不確定狀態保護**：
+   - 失敗時僅允許刪除「本次執行建立且已確認歸屬」的 `AIRGUARD_DATABASE_URL` Env ID，**絕不查詢清單盲刪所有同名 Secret，亦絕不刪除 Preflight 之前存在的 Secret**。
+   - 若 `POST AIRGUARD_DATABASE_URL` 發生 API 逾時、網路錯誤、HTTP 5xx 或缺少 `created.id`（遠端建立狀態不明或歸屬未確認），工具採 Fail-Closed：不發出任何 `DELETE`，僅將 Neon `airguard_api_reader` 密碼復原為 `PASSWORD NULL`，並輸出 `partial_state_manual_action_required=true` 與脫敏人工復原指示（嚴禁包含密碼、DSN、主機或 Token）。
+   - 人工復原步驟：登入 Vercel Dashboard 檢查 `airguard-w3-ml-canary` 是否留有本次產生的孤兒 `AIRGUARD_DATABASE_URL`，必要時僅手動移除該孤兒項，並確認 Neon `airguard_api_reader` 為 `PASSWORD NULL` 後再重新執行。
+
+---
+
+## 5. Production Cutover 與快速回滾至 Lite API 程序（Phase E）
 
 ### 進入 Production Cutover 必備條件（缺一不可）
 1. G3 排程已累積滿 6 小時以上，六站達成 `ml_history_ready=true` 且 `verify-42-features` 回 `ready_with_missing_long_lags` 或 `ready_full_lags`。

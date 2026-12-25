@@ -5,9 +5,9 @@
 1. 不含任何真實密碼、DSN、API Key 或 Token，且不提供 `--dsn`/`--password`/`--token` 命令列參數。
 2. 強制 Vercel 目標白名單（僅允許隔離 G4 Canary `prj_pEg3Da7EuTTFwWIhxHFXbNM014Ll` / Team `team_CUfQ9qW8KQWHBigVq8RBHbxJ`；
    明文禁止寫入正式前端 `prj_XnmE7Qp5Vao5KxlFcRO8DuEVSVsn` 與正式 Lite 後端 `prj_h2b6ASOYVkoZ9nC20t5w9WwJgi95`）。
-3. **輪替前強制預檢（Fail-Closed）**：在連線 Neon 或執行任何 `ALTER ROLE` 之前，先驗證本機 Vercel 登入 Token、
-   目標專案身分（`id` 與 `name == airguard-w3-ml-canary`）與專案環境變數權限；無登入或權限不足一律提前中止，
-   絕不先輪替資料庫密碼再要求人工補救。
+3. **輪替前強制預檢與既有 Secret 保護（Fail-Closed）**：在連線 Neon 或執行任何 `ALTER ROLE` 之前，先驗證本機 Vercel 登入 Token、
+   目標專案身分（`id` 與 `name == airguard-w3-ml-canary`）與專案環境變數權限；若 Canary 專案已存在既有 `AIRGUARD_DATABASE_URL`，
+   本工具預設直接 Fail-Closed 中止（不輪替資料庫密碼、不覆寫也不刪除既有 Secret）。未來若需支援受控線上輪替，須另設明確模式並確保可精確恢復原 Secret 與資料庫登入狀態。
 4. 強制 Neon 身分與端點鎖定（全部必填，不可省略）：
    - 僅接受透過遮罩輸入（`getpass.getpass`）提供之 `neondb_owner` Direct TLS 連線字串。
    - 強制核對核准 Project（`frosty-brook-48819243`）、Branch（`br-wispy-mud-blqmvv4e`）、
@@ -16,10 +16,11 @@
 5. 密碼輪替硬鎖定於 **`airguard_api_reader`**（256-bit 隨機密碼），嚴格拒絕修改 `airguard_collector`、`airguard_migrator` 或 `neondb_owner`。
 6. 為無伺服器 API 查詢產生 **Neon Pooled TLS（`-pooler`）**連線字串（`ep-icy-credit-blhqoaeb-pooler.c-17.us-east-1.aws.neon.tech`、`sslmode=require`），
    主動實測驗證 `airguard_api_reader` 唯讀最小權限（SELECT 通過；INSERT／DELETE／CREATE TABLE／讀 `hourly_ingest_audit` 全數遭拒），
-   並安全寫入隔離 Canary 的 `AIRGUARD_POSTGRES_AUTO_MIGRATE=false`（`plain`）與 `AIRGUARD_DATABASE_URL`（`sensitive`），
-   寫入後複查確認 `AIRGUARD_DATABASE_URL` 確實以 `sensitive` 落地。
-7. 若交付或複查發生部分成功／失敗，自動同時清理 Canary 上的 `AIRGUARD_DATABASE_URL` 並將 Neon `airguard_api_reader`
-   回滾為 `PASSWORD NULL`，絕不留下與實際密碼不一致之部署設定；所有 stdout/stderr 均經防洩漏二次掃描。
+   並安全寫入隔離 Canary 的 `AIRGUARD_POSTGRES_AUTO_MIGRATE=false`（`plain`）與非覆寫建立 `AIRGUARD_DATABASE_URL`（`sensitive`），
+   寫入後複查確認本次建立之確切 Env ID 確實以 `sensitive` 落地。
+7. **非破壞性歸屬清理契約**：清理流程僅允許刪除「本次操作建立且已確認歸屬」的 `AIRGUARD_DATABASE_URL` ID，絕不查詢掃描刪除所有同名變數，
+   亦絕不刪除 Preflight 之前存在的 Secret；當 Vercel API 逾時、5xx、寫入狀態不明或無法確認建立 ID 歸屬時，採 Fail-Closed（零盲刪）
+   並將 Neon `airguard_api_reader` 回滾為 `PASSWORD NULL`，同時輸出脫敏人工復原指示；所有 stdout/stderr 均經防洩漏二次掃描。
 """
 from __future__ import annotations
 
@@ -236,7 +237,7 @@ def preflight_vercel_canary_env_access(
     if str(d_p.get("id") or "") != pid or str(d_p.get("name") or "") != APPROVED_CANARY_VERCEL_PROJECT_NAME:
         raise NeonSetupValidationError("vercel_project_identity_mismatch")
 
-    # 3) 驗證目標專案環境變數查詢／管理權限並記錄既有變數 ID（供安全回滾清理使用）
+    # 3) 驗證目標專案環境變數查詢／管理權限；若 Canary 已存在 AIRGUARD_DATABASE_URL，預設 Fail-Closed 保護既有 Secret
     c_e, d_e = caller(
         "GET",
         f"https://api.vercel.com/v10/projects/{quote(pid, safe='')}/env?teamId={quote(tid, safe='')}",
@@ -250,6 +251,7 @@ def preflight_vercel_canary_env_access(
     if c_e != 200 or not isinstance(d_e, Mapping) or not isinstance(d_e.get("envs"), list):
         raise NeonSetupValidationError("vercel_env_preflight_failed")
 
+    existing_db_env_count = 0
     existing_db_env_ids: list[str] = []
     existing_auto_mig_ids: list[str] = []
     for item in d_e.get("envs") or []:
@@ -257,10 +259,24 @@ def preflight_vercel_canary_env_access(
             continue
         k = str(item.get("key") or "")
         eid = str(item.get("id") or "").strip()
-        if k == "AIRGUARD_DATABASE_URL" and eid:
-            existing_db_env_ids.append(eid)
+        if k == "AIRGUARD_DATABASE_URL":
+            existing_db_env_count += 1
+            if eid:
+                existing_db_env_ids.append(eid)
         elif k == "AIRGUARD_POSTGRES_AUTO_MIGRATE" and eid:
             existing_auto_mig_ids.append(eid)
+
+    if existing_db_env_count > 0:
+        raise NeonSetupValidationError(
+            "existing_canary_database_url_requires_controlled_rotation",
+            recovery={
+                "password_rotated_before_failure": False,
+                "existing_database_url_detected_count": existing_db_env_count,
+                "preexisting_secret_untouched": True,
+                "partial_state_manual_action_required": False,
+                "next_action": "do_not_overwrite_existing_secret_use_future_controlled_rotation_or_manual_decommission_first",
+            },
+        )
 
     return {
         "vercel_preflight_passed": True,
@@ -273,7 +289,7 @@ def preflight_vercel_canary_env_access(
     }
 
 
-def _upsert_single_vercel_env(
+def _write_single_vercel_env(
     *,
     project_id: str,
     team_id: str,
@@ -283,13 +299,17 @@ def _upsert_single_vercel_env(
     targets: Sequence[str],
     vercel_token: str,
     http_fn: Callable[..., tuple[int, dict[str, Any]]],
-) -> str | None:
+    allow_upsert: bool,
+) -> tuple[int, dict[str, Any], str | None]:
     if key not in ALLOWED_VERCEL_ENV_NAMES:
         raise NeonSetupValidationError("disallowed_vercel_env_name")
     if env_type not in {"sensitive", "plain"}:
         raise NeonSetupValidationError("disallowed_vercel_env_type")
-    if key == "AIRGUARD_DATABASE_URL" and env_type != "sensitive":
-        raise NeonSetupValidationError("database_url_must_be_sensitive")
+    if key == "AIRGUARD_DATABASE_URL":
+        if env_type != "sensitive":
+            raise NeonSetupValidationError("database_url_must_be_sensitive")
+        if allow_upsert:
+            raise NeonSetupValidationError("database_url_upsert_forbidden_use_non_destructive_create")
 
     hdr = _vercel_headers(vercel_token)
     payload = json.dumps(
@@ -301,21 +321,17 @@ def _upsert_single_vercel_env(
         },
         ensure_ascii=False,
     ).encode("utf-8")
-    url = f"https://api.vercel.com/v10/projects/{quote(project_id, safe='')}/env?upsert=true&teamId={quote(team_id, safe='')}"
+    qs = f"upsert=true&teamId={quote(team_id, safe='')}" if allow_upsert else f"teamId={quote(team_id, safe='')}"
+    url = f"https://api.vercel.com/v10/projects/{quote(project_id, safe='')}/env?{qs}"
     code, resp = http_fn("POST", url, headers=hdr, body=payload)
-    if code == 401:
-        raise NeonSetupValidationError("vercel_auth_failed")
-    if code == 403:
-        raise NeonSetupValidationError("vercel_env_write_permission_denied")
-    if code not in (200, 201):
-        raise NeonSetupValidationError(f"vercel_env_upsert_failed:{key}")
 
+    created_id: str | None = None
     created = resp.get("created") if isinstance(resp, Mapping) else None
-    if isinstance(created, Mapping) and created.get("id"):
-        return str(created["id"])
-    if isinstance(resp, Mapping) and resp.get("id"):
-        return str(resp["id"])
-    return None
+    if isinstance(created, Mapping) and str(created.get("id") or "").strip():
+        created_id = str(created["id"]).strip()
+    elif isinstance(resp, Mapping) and str(resp.get("id") or "").strip():
+        created_id = str(resp["id"]).strip()
+    return code, (resp if isinstance(resp, dict) else {}), created_id
 
 
 def cleanup_vercel_canary_database_url(
@@ -323,38 +339,35 @@ def cleanup_vercel_canary_database_url(
     project_id: str,
     team_id: str,
     vercel_token: str,
-    known_env_ids: Sequence[str] = (),
+    created_env_ids: Sequence[str] = (),
+    preexisting_env_ids: Sequence[str] = (),
     http_fn: Callable[..., tuple[int, dict[str, Any]]] | None = None,
 ) -> tuple[bool, int]:
-    """於交付部分成功／失敗時，主動移除 Canary 專案上的 `AIRGUARD_DATABASE_URL` 避免留下與回滾後密碼不一致的失效設定。"""
+    """非破壞性清理：僅刪除本次操作建立且已確認歸屬之 `created_env_ids`，絕不透過 GET 掃描刪除所有同名變數，亦絕不刪除既有 Secret。"""
     caller = http_fn or _default_vercel_http
     hdr = _vercel_headers(vercel_token)
-    ids_to_delete: list[str] = [str(i).strip() for i in known_env_ids if str(i).strip()]
+    preexisting_set = {str(i).strip() for i in preexisting_env_ids if str(i).strip()}
 
-    # 主動查詢最新 env 清單以補抓不確定狀態下已建立的 AIRGUARD_DATABASE_URL ID
-    try:
-        c_list, d_list = caller(
-            "GET",
-            f"https://api.vercel.com/v10/projects/{quote(project_id, safe='')}/env?teamId={quote(team_id, safe='')}",
-            headers=hdr,
-            body=None,
-        )
-        if c_list == 200 and isinstance(d_list, Mapping):
-            for item in d_list.get("envs") or []:
-                if isinstance(item, Mapping) and str(item.get("key") or "") == "AIRGUARD_DATABASE_URL":
-                    eid = str(item.get("id") or "").strip()
-                    if eid and eid not in ids_to_delete:
-                        ids_to_delete.append(eid)
-    except Exception:
-        if not ids_to_delete:
-            return False, 0
+    owned_ids: list[str] = []
+    refused_preexisting = False
+    for raw_id in created_env_ids:
+        eid = str(raw_id or "").strip()
+        if not eid:
+            continue
+        if eid in preexisting_set:
+            refused_preexisting = True
+            continue
+        if eid not in owned_ids:
+            owned_ids.append(eid)
 
-    if not ids_to_delete:
+    if refused_preexisting:
+        return False, 0
+    if not owned_ids:
         return True, 0
 
     deleted = 0
     all_ok = True
-    for eid in ids_to_delete:
+    for eid in owned_ids:
         try:
             c_del, _ = caller(
                 "DELETE",
@@ -378,10 +391,11 @@ def deliver_reader_env_to_vercel_canary(
     targets: Sequence[str],
     reader_pooled_dsn: str,
     vercel_token: str,
+    preexisting_database_url_env_ids: Sequence[str] = (),
     http_fn: Callable[..., tuple[int, dict[str, Any]]] | None = None,
     state_tracker: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """安全寫入 `AIRGUARD_POSTGRES_AUTO_MIGRATE=false` 與 `AIRGUARD_DATABASE_URL`（Sensitive）並執行寫後驗證。"""
+    """安全寫入 `AIRGUARD_POSTGRES_AUTO_MIGRATE=false` 與非覆寫建立 `AIRGUARD_DATABASE_URL`（Sensitive），並嚴格驗證歸屬 ID 與寫後型別。"""
     pid, tid, norm_targets = validate_vercel_canary_delivery_target(
         project_id=project_id,
         team_id=team_id,
@@ -393,9 +407,10 @@ def deliver_reader_env_to_vercel_canary(
 
     caller = http_fn or _default_vercel_http
     tracker = state_tracker if state_tracker is not None else {}
+    preexisting_set = {str(i).strip() for i in preexisting_database_url_env_ids if str(i).strip()}
 
-    # 1) 先寫入 AIRGUARD_POSTGRES_AUTO_MIGRATE=false（確保絕不於唯讀角色觸發 DDL）
-    auto_mig_id = _upsert_single_vercel_env(
+    # 1) 先寫入 AIRGUARD_POSTGRES_AUTO_MIGRATE=false（非敏感冪等開關，確保絕不於唯讀角色觸發 DDL）
+    c_am, _r_am, auto_mig_id = _write_single_vercel_env(
         project_id=pid,
         team_id=tid,
         key="AIRGUARD_POSTGRES_AUTO_MIGRATE",
@@ -404,27 +419,64 @@ def deliver_reader_env_to_vercel_canary(
         targets=norm_targets,
         vercel_token=vercel_token,
         http_fn=caller,
+        allow_upsert=True,
     )
+    if c_am == 401:
+        raise NeonSetupValidationError("vercel_auth_failed")
+    if c_am == 403:
+        raise NeonSetupValidationError("vercel_env_write_permission_denied")
+    if c_am not in (200, 201):
+        raise NeonSetupValidationError("vercel_env_upsert_failed:AIRGUARD_POSTGRES_AUTO_MIGRATE")
     tracker["vercel_auto_migrate_written"] = True
     if auto_mig_id:
         tracker["written_auto_migrate_id"] = auto_mig_id
 
-    # 2) 再寫入 Sensitive AIRGUARD_DATABASE_URL（Pooled TLS）
-    db_env_id = _upsert_single_vercel_env(
-        project_id=pid,
-        team_id=tid,
-        key="AIRGUARD_DATABASE_URL",
-        value=reader_pooled_dsn,
-        env_type="sensitive",
-        targets=norm_targets,
-        vercel_token=vercel_token,
-        http_fn=caller,
-    )
-    tracker["vercel_database_url_written"] = True
-    if db_env_id:
-        tracker.setdefault("written_database_url_ids", []).append(db_env_id)
+    # 2) 再以非覆寫（no upsert）建立 Sensitive AIRGUARD_DATABASE_URL（Pooled TLS），精確判別確定拒收與狀態不明（逾時／5xx／無歸屬 ID）
+    try:
+        c_db, r_db, db_env_id = _write_single_vercel_env(
+            project_id=pid,
+            team_id=tid,
+            key="AIRGUARD_DATABASE_URL",
+            value=reader_pooled_dsn,
+            env_type="sensitive",
+            targets=norm_targets,
+            vercel_token=vercel_token,
+            http_fn=caller,
+            allow_upsert=False,
+        )
+    except (NeonSetupValidationError, TimeoutError, OSError) as exc:
+        if isinstance(exc, NeonSetupValidationError) and exc.code not in {"vercel_api_network_error"}:
+            raise
+        tracker["vercel_database_url_write_indeterminate"] = True
+        tracker["vercel_database_url_ownership_confirmed"] = False
+        raise NeonSetupValidationError("vercel_database_url_write_timeout_or_network_error") from None
 
-    # 3) 寫後唯讀複查：確認兩變數皆存在且 AIRGUARD_DATABASE_URL 型別確為 sensitive（不可為 plain）
+    if c_db == 401:
+        raise NeonSetupValidationError("vercel_auth_failed")
+    if c_db == 403:
+        raise NeonSetupValidationError("vercel_env_write_permission_denied")
+    if c_db in (400, 409, 422):
+        err_obj = r_db.get("error") if isinstance(r_db.get("error"), Mapping) else {}
+        err_code_api = str(err_obj.get("code") or "").upper()
+        if c_db == 409 or "EXIST" in err_code_api:
+            raise NeonSetupValidationError("canary_database_url_already_exists_concurrent")
+        raise NeonSetupValidationError("vercel_env_create_rejected:AIRGUARD_DATABASE_URL")
+    if c_db not in (200, 201):
+        # 5xx 或非預期狀態：遠端是否實際建立 Secret 狀態不明，不可盲刪同名變數，須交由脫敏人工復原
+        tracker["vercel_database_url_write_indeterminate"] = True
+        tracker["vercel_database_url_ownership_confirmed"] = False
+        raise NeonSetupValidationError("vercel_database_url_write_indeterminate_http_error")
+
+    if not db_env_id or db_env_id in preexisting_set:
+        tracker["vercel_database_url_write_indeterminate"] = True
+        tracker["vercel_database_url_ownership_confirmed"] = False
+        raise NeonSetupValidationError("vercel_database_url_created_id_unconfirmed")
+
+    tracker["vercel_database_url_written"] = True
+    tracker["vercel_database_url_ownership_confirmed"] = True
+    tracker.setdefault("created_database_url_env_ids", []).append(db_env_id)
+
+    # 3) 寫後唯讀複查：精確核對本次建立之 db_env_id 存在且型別確為 sensitive，絕不將 GET 回傳之其他 ID 納入清理清單
     hdr = _vercel_headers(vercel_token)
     c_ver, d_ver = caller(
         "GET",
@@ -435,7 +487,7 @@ def deliver_reader_env_to_vercel_canary(
     if c_ver != 200 or not isinstance(d_ver, Mapping) or not isinstance(d_ver.get("envs"), list):
         raise NeonSetupValidationError("vercel_env_post_write_verification_failed")
 
-    found_db_sensitive = False
+    found_owned_db_sensitive = False
     found_auto_mig = False
     for item in d_ver.get("envs") or []:
         if not isinstance(item, Mapping):
@@ -443,17 +495,15 @@ def deliver_reader_env_to_vercel_canary(
         k = str(item.get("key") or "")
         t = str(item.get("type") or "").lower()
         eid = str(item.get("id") or "").strip()
-        if k == "AIRGUARD_DATABASE_URL":
-            if eid:
-                tracker.setdefault("written_database_url_ids", []).append(eid)
+        if k == "AIRGUARD_DATABASE_URL" and eid == db_env_id:
             if t == "sensitive":
-                found_db_sensitive = True
+                found_owned_db_sensitive = True
         elif k == "AIRGUARD_POSTGRES_AUTO_MIGRATE":
             val = item.get("value")
             if val is None or str(val).strip().lower() == "false":
                 found_auto_mig = True
 
-    if not found_db_sensitive:
+    if not found_owned_db_sensitive:
         raise NeonSetupValidationError("vercel_database_url_not_confirmed_sensitive")
     if not found_auto_mig:
         raise NeonSetupValidationError("vercel_auto_migrate_not_confirmed")
@@ -463,6 +513,7 @@ def deliver_reader_env_to_vercel_canary(
         "vercel_project_name": APPROVED_CANARY_VERCEL_PROJECT_NAME,
         "vercel_team_id": tid,
         "vercel_targets": list(norm_targets),
+        "created_database_url_env_ownership_confirmed": True,
         "database_url_delivered_as_sensitive": True,
         "postgres_auto_migrate_set_false": True,
         "post_write_verified": True,
@@ -772,8 +823,15 @@ def run_neon_reader_setup(
     delivery_tracker: dict[str, Any] = {
         "vercel_auto_migrate_written": False,
         "vercel_database_url_written": False,
-        "written_database_url_ids": [],
+        "vercel_database_url_ownership_confirmed": False,
+        "vercel_database_url_write_indeterminate": False,
+        "created_database_url_env_ids": [],
     }
+    preexisting_db_ids = tuple(
+        str(i).strip()
+        for i in ((vercel_preflight or {}).get("existing_database_url_env_ids") or [])
+        if str(i).strip()
+    )
     try:
         reader_dsn = build_reader_pooled_dsn(
             owner_dsn,
@@ -797,6 +855,7 @@ def run_neon_reader_setup(
                 targets=v_targets,
                 reader_pooled_dsn=reader_dsn,
                 vercel_token=vercel_tok,
+                preexisting_database_url_env_ids=preexisting_db_ids,
                 http_fn=vercel_http_fn,
                 state_tracker=delivery_tracker,
             )
@@ -806,28 +865,39 @@ def run_neon_reader_setup(
         db_rollback_succeeded = False
         vercel_cleanup_attempted = False
         vercel_cleanup_succeeded = True
+        vercel_cleanup_skipped_reason: str | None = None
         vercel_cleaned_count = 0
+        write_indeterminate = bool(delivery_tracker.get("vercel_database_url_write_indeterminate"))
+        owned_created_ids = [
+            str(eid).strip()
+            for eid in (delivery_tracker.get("created_database_url_env_ids") or [])
+            if str(eid).strip() and str(eid).strip() not in preexisting_db_ids
+        ]
+        ownership_confirmed = bool(delivery_tracker.get("vercel_database_url_ownership_confirmed")) and bool(owned_created_ids)
 
         if rollback_on_failure:
-            # 1) 若可能已對 Canary 寫入或存在舊 AIRGUARD_DATABASE_URL，先清理避免留下與 DB 不一致的失效連線設定
-            if use_vercel_delivery and (
-                delivery_tracker.get("vercel_database_url_written")
-                or delivery_tracker.get("vercel_auto_migrate_written")
-                or (vercel_preflight and vercel_preflight.get("existing_database_url_env_ids"))
-            ):
-                vercel_cleanup_attempted = True
-                known_ids = list(delivery_tracker.get("written_database_url_ids") or [])
-                if vercel_preflight:
-                    known_ids.extend(vercel_preflight.get("existing_database_url_env_ids") or [])
-                vercel_cleanup_succeeded, vercel_cleaned_count = cleanup_vercel_canary_database_url(
-                    project_id=v_pid,
-                    team_id=v_tid,
-                    vercel_token=vercel_tok,
-                    known_env_ids=known_ids,
-                    http_fn=vercel_http_fn,
-                )
+            # 1) 非破壞性歸屬清理：僅刪除本次操作建立且已確認歸屬之 Secret ID；狀態不明或歸屬未確認時絕不盲刪同名變數
+            if use_vercel_delivery:
+                if write_indeterminate:
+                    vercel_cleanup_attempted = False
+                    vercel_cleanup_succeeded = False
+                    vercel_cleanup_skipped_reason = "indeterminate_write_or_unconfirmed_ownership"
+                elif ownership_confirmed:
+                    vercel_cleanup_attempted = True
+                    vercel_cleanup_succeeded, vercel_cleaned_count = cleanup_vercel_canary_database_url(
+                        project_id=v_pid,
+                        team_id=v_tid,
+                        vercel_token=vercel_tok,
+                        created_env_ids=owned_created_ids,
+                        preexisting_env_ids=preexisting_db_ids,
+                        http_fn=vercel_http_fn,
+                    )
+                else:
+                    vercel_cleanup_attempted = False
+                    vercel_cleanup_succeeded = True
+                    vercel_cleanup_skipped_reason = "no_created_database_url_owned_by_this_run"
 
-            # 2) 將 Neon airguard_api_reader 密碼安全復原為 PASSWORD NULL
+            # 2) 將 Neon airguard_api_reader 密碼安全復原為 PASSWORD NULL（避免輪替後的資料庫密碼留存）
             db_rollback_attempted = True
             try:
                 with connector(owner_dsn) as rb_conn:
@@ -836,26 +906,46 @@ def run_neon_reader_setup(
             except Exception:
                 db_rollback_succeeded = False
 
-        partial_manual_required = (not db_rollback_succeeded) or (
-            vercel_cleanup_attempted and not vercel_cleanup_succeeded
+        partial_manual_required = (
+            write_indeterminate
+            or (not db_rollback_succeeded)
+            or (vercel_cleanup_attempted and not vercel_cleanup_succeeded)
         )
+        if write_indeterminate:
+            next_action = "manual_verify_canary_database_url_and_reconcile_required"
+            manual_guidance = (
+                "Vercel API write outcome was indeterminate or ownership was unconfirmed; "
+                "no blind DELETE was issued. Inspect Canary project env AIRGUARD_DATABASE_URL in Vercel Dashboard, "
+                "remove only any orphan entry created during this run, and verify Neon role airguard_api_reader has PASSWORD NULL."
+            )
+        elif partial_manual_required:
+            next_action = "manual_reconcile_neon_role_and_canary_env_required"
+            manual_guidance = (
+                "Automated rollback did not fully complete. Verify Canary project env AIRGUARD_DATABASE_URL "
+                "and Neon role airguard_api_reader PASSWORD NULL before retrying."
+            )
+        else:
+            next_action = "verify_vercel_and_neon_then_rerun"
+            manual_guidance = None
+
         recovery = {
             "password_rotated_before_failure": True,
             "vercel_auto_migrate_written": bool(delivery_tracker.get("vercel_auto_migrate_written")),
             "vercel_database_url_written": bool(delivery_tracker.get("vercel_database_url_written")),
+            "vercel_database_url_ownership_confirmed": ownership_confirmed,
+            "vercel_write_state_indeterminate": write_indeterminate,
             "vercel_cleanup_attempted": vercel_cleanup_attempted,
             "vercel_cleanup_succeeded": vercel_cleanup_succeeded,
+            "vercel_cleanup_skipped_reason": vercel_cleanup_skipped_reason,
             "vercel_database_url_env_deleted_count": vercel_cleaned_count,
+            "preexisting_secrets_untouched": True,
             "rollback_attempted": db_rollback_attempted,
             "rollback_succeeded": db_rollback_succeeded,
             "db_rollback_attempted": db_rollback_attempted,
             "db_rollback_succeeded": db_rollback_succeeded,
             "partial_state_manual_action_required": partial_manual_required,
-            "next_action": (
-                "manual_reconcile_neon_role_and_canary_env_required"
-                if partial_manual_required
-                else "verify_vercel_and_neon_then_rerun"
-            ),
+            "next_action": next_action,
+            "manual_recovery_guidance": manual_guidance,
         }
         raise NeonSetupValidationError(err_code, recovery=recovery) from None
 

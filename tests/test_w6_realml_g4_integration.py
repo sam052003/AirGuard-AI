@@ -55,6 +55,7 @@ from scripts.w6_realml_g4_neon_reader_setup import (  # noqa: E402
     FORBIDDEN_PRODUCTION_PROJECT_IDS,
     TARGET_READER_ROLE,
     build_reader_pooled_dsn,
+    cleanup_vercel_canary_database_url,
     run_neon_reader_setup,
 )
 from scripts.w6c_live_ml_smoke import HttpResponseData, run_w6c_live_ml_smoke  # noqa: E402
@@ -342,6 +343,8 @@ class _StubVercelAPI:
         env_get_status: int = 200,
         fail_post_key: str | None = None,
         fail_post_status: int = 500,
+        fail_post_exception: Exception | None = None,
+        omit_created_id_for_key: str | None = None,
         downgrade_db_env_type_on_read: str | None = None,
         fail_post_write_get: bool = False,
         fail_delete: bool = False,
@@ -353,6 +356,8 @@ class _StubVercelAPI:
         self.env_get_status = env_get_status
         self.fail_post_key = fail_post_key
         self.fail_post_status = fail_post_status
+        self.fail_post_exception = fail_post_exception
+        self.omit_created_id_for_key = omit_created_id_for_key
         self.downgrade_db_env_type_on_read = downgrade_db_env_type_on_read
         self.fail_post_write_get = fail_post_write_get
         self.fail_delete = fail_delete
@@ -400,11 +405,17 @@ class _StubVercelAPI:
                 out_envs.append(rec)
             return 200, {"envs": out_envs}
 
-        if method == "POST" and f"/v10/projects/{APPROVED_CANARY_VERCEL_PROJECT_ID}/env?upsert=true" in url:
+        if method == "POST" and f"/v10/projects/{APPROVED_CANARY_VERCEL_PROJECT_ID}/env?" in url:
             assert isinstance(parsed_body, dict)
             key = str(parsed_body["key"])
             if self.fail_post_key == key:
-                return self.fail_post_status, {"error": {"code": "upsert_failed"}}
+                if self.fail_post_exception is not None:
+                    raise self.fail_post_exception
+                return self.fail_post_status, {"error": {"code": "ENV_ALREADY_EXISTS" if self.fail_post_status == 409 else "upsert_failed"}}
+            # 模擬非 upsert 時若已有同 key 拒絕覆寫
+            is_upsert = "upsert=true" in url
+            if not is_upsert and any(v.get("key") == key for v in self.envs.values()):
+                return 409, {"error": {"code": "ENV_ALREADY_EXISTS"}}
             self._post_written_any = True
             eid = f"env_{self._id_seq}"
             self._id_seq += 1
@@ -416,10 +427,12 @@ class _StubVercelAPI:
             }
             if rec["type"] == "plain":
                 rec["value"] = str(parsed_body["value"])
-            # 若已有同 key 則覆寫（模擬 upsert=true）
-            for old_id in [k for k, v in self.envs.items() if v.get("key") == key]:
-                del self.envs[old_id]
+            if is_upsert:
+                for old_id in [k for k, v in self.envs.items() if v.get("key") == key]:
+                    del self.envs[old_id]
             self.envs[eid] = rec
+            if self.omit_created_id_for_key == key:
+                return 200, {"created": {"key": key, "type": rec["type"]}}
             return 200, {"created": {"id": eid, "key": key, "type": rec["type"]}}
 
         if method == "DELETE" and f"/v10/projects/{APPROVED_CANARY_VERCEL_PROJECT_ID}/env/" in url:
@@ -828,21 +841,89 @@ class TestW6RealMLG4Integration(unittest.TestCase):
         self.assertTrue(vd["postgres_auto_migrate_set_false"])
         self.assertTrue(vd["post_write_verified"])
 
-        # 驗證實際 POST 給 Vercel 的內容（AIRGUARD_POSTGRES_AUTO_MIGRATE=false + Sensitive Pooled TLS AIRGUARD_DATABASE_URL）
-        post_calls = [body for m, _u, body in vercel_api.calls if m == "POST"]
+        # 驗證實際 POST 給 Vercel 的內容（AUTO_MIGRATE=false 允許 upsert；AIRGUARD_DATABASE_URL 嚴格非 upsert 建立且為 sensitive）
+        post_calls = [(u, body) for m, u, body in vercel_api.calls if m == "POST"]
         self.assertEqual(len(post_calls), 2)
-        self.assertEqual(post_calls[0]["key"], "AIRGUARD_POSTGRES_AUTO_MIGRATE")
-        self.assertEqual(post_calls[0]["value"], "false")
-        self.assertEqual(post_calls[0]["type"], "plain")
-        self.assertEqual(post_calls[1]["key"], "AIRGUARD_DATABASE_URL")
-        self.assertEqual(post_calls[1]["type"], "sensitive")
-        self.assertIn(APPROVED_NEON_POOLED_HOST, post_calls[1]["value"])
-        self.assertIn(reader_pw, post_calls[1]["value"])
+        self.assertIn("upsert=true", post_calls[0][0])
+        self.assertEqual(post_calls[0][1]["key"], "AIRGUARD_POSTGRES_AUTO_MIGRATE")
+        self.assertEqual(post_calls[0][1]["value"], "false")
+        self.assertEqual(post_calls[0][1]["type"], "plain")
+        self.assertNotIn("upsert=true", post_calls[1][0])
+        self.assertEqual(post_calls[1][1]["key"], "AIRGUARD_DATABASE_URL")
+        self.assertEqual(post_calls[1][1]["type"], "sensitive")
+        self.assertIn(APPROVED_NEON_POOLED_HOST, post_calls[1][1]["value"])
+        self.assertIn(reader_pw, post_calls[1][1]["value"])
+        self.assertTrue(vd["created_database_url_env_ownership_confirmed"])
 
         # 報表嚴格不含任何密碼、DSN、主機或 Vercel Token
         raw_rep = json.dumps(rep, ensure_ascii=False)
         for secret in (reader_pw, "owner_secret_pw", ".neon.tech", TEST_VERCEL_TOKEN):
             self.assertNotIn(secret, raw_rep)
+
+    def test_phase_c_round2_existing_secret_fail_closed_and_ownership_only_cleanup(self) -> None:
+        """Round 2 P1：Preflight 偵測既有 AIRGUARD_DATABASE_URL 必須 Fail-closed（零輪替、零覆寫、零刪除）；清理函式絕不刪除既有 Secret 或掃描同名變數。"""
+        owner_dsn = f"postgresql://{EXPECTED_OWNER_ROLE}:owner_secret_pw_32chars_valid_01@{APPROVED_NEON_DIRECT_HOST}/{APPROVED_NEON_DATABASE}?sslmode=require"
+        reader_pw = "R" * 43
+
+        def _forbid_db_connect(dsn: str) -> Any:
+            raise AssertionError("既有 AIRGUARD_DATABASE_URL 存在時，必須於 Preflight 即刻中止，絕不可連線 Neon 或輪替密碼！")
+
+        api_existing = _StubVercelAPI(
+            initial_envs=[
+                {"id": "env_preexisting_db_001", "key": "AIRGUARD_DATABASE_URL", "type": "sensitive", "target": ["preview", "production"]},
+            ]
+        )
+        with self.assertRaises(NeonSetupValidationError) as ctx_exist:
+            run_neon_reader_setup(
+                owner_dsn_raw=owner_dsn,
+                confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                connect_fn=_forbid_db_connect,
+                password_generator=lambda: reader_pw,
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_existing,
+            )
+        self.assertEqual(ctx_exist.exception.code, "existing_canary_database_url_requires_controlled_rotation")
+        self.assertIsNotNone(ctx_exist.exception.recovery)
+        self.assertFalse(ctx_exist.exception.recovery["password_rotated_before_failure"])
+        self.assertTrue(ctx_exist.exception.recovery["preexisting_secret_untouched"])
+        # 驗證既有 Secret 完全未被覆寫或刪除（零 POST、零 DELETE）
+        self.assertEqual([m for m, _u, _b in api_existing.calls if m in ("POST", "DELETE")], [])
+        self.assertIn("env_preexisting_db_001", api_existing.envs)
+
+        # 直接單元測試 cleanup_vercel_canary_database_url：拒絕刪除 preexisting ID 且絕不發送 GET /env 掃描
+        api_cleanup = _StubVercelAPI(
+            initial_envs=[
+                {"id": "env_preexisting_db_001", "key": "AIRGUARD_DATABASE_URL", "type": "sensitive", "target": ["preview"]},
+                {"id": "env_this_run_002", "key": "AIRGUARD_DATABASE_URL", "type": "sensitive", "target": ["preview"]},
+            ]
+        )
+        ok_refused, del_cnt_refused = cleanup_vercel_canary_database_url(
+            project_id=APPROVED_CANARY_VERCEL_PROJECT_ID,
+            team_id=APPROVED_VERCEL_TEAM_ID,
+            vercel_token=TEST_VERCEL_TOKEN,
+            created_env_ids=["env_preexisting_db_001"],
+            preexisting_env_ids=["env_preexisting_db_001"],
+            http_fn=api_cleanup,
+        )
+        self.assertFalse(ok_refused)
+        self.assertEqual(del_cnt_refused, 0)
+        self.assertEqual(api_cleanup.calls, [])
+        self.assertIn("env_preexisting_db_001", api_cleanup.envs)
+
+        # 僅刪除本次建立且已確認歸屬之 env_this_run_002，完全不碰 env_preexisting_db_001 且零 GET 掃描
+        ok_owned, del_cnt_owned = cleanup_vercel_canary_database_url(
+            project_id=APPROVED_CANARY_VERCEL_PROJECT_ID,
+            team_id=APPROVED_VERCEL_TEAM_ID,
+            vercel_token=TEST_VERCEL_TOKEN,
+            created_env_ids=["env_this_run_002"],
+            preexisting_env_ids=["env_preexisting_db_001"],
+            http_fn=api_cleanup,
+        )
+        self.assertTrue(ok_owned)
+        self.assertEqual(del_cnt_owned, 1)
+        self.assertEqual([m for m, _u, _b in api_cleanup.calls], ["DELETE"])
+        self.assertIn("env_preexisting_db_001", api_cleanup.envs)
+        self.assertNotIn("env_this_run_002", api_cleanup.envs)
 
     def test_phase_c_preflight_allowlist_and_auth_fail_closed_before_neon_rotation(self) -> None:
         """P0：正式 Production ID、非法 Team／Target、缺少 Vercel 登入或 401/403 權限不足，一律在碰觸 Neon 之前 Fail-Closed！"""
@@ -936,40 +1017,90 @@ class TestW6RealMLG4Integration(unittest.TestCase):
         self.assertEqual(ctx_403.exception.code, "vercel_env_permission_denied")
 
     def test_phase_c_partial_delivery_failure_and_rollback_and_rollback_failure_modes(self) -> None:
-        """P0：涵蓋 Vercel API 寫入失敗、部分成功（寫後驗證未確認 sensitive）、唯讀探針違規與回滾失敗等安全補償情境。"""
+        """P0 + Round 2 P1：涵蓋確定拒收（409）、API Timeout、HTTP 500 狀態不明、缺歸屬 ID、寫後驗證失敗與雙重回滾失敗之非破壞性契約。"""
         owner_dsn = f"postgresql://{EXPECTED_OWNER_ROLE}:owner_secret_pw_32chars_valid_01@{APPROVED_NEON_DIRECT_HOST}/{APPROVED_NEON_DATABASE}?sslmode=require"
         reader_pw = "R" * 43
 
-        # 情境 A：AIRGUARD_POSTGRES_AUTO_MIGRATE 寫入成功，但 AIRGUARD_DATABASE_URL POST 500（且既有舊 env 需清理）
-        conns_a: list[_FakeNeonConn] = []
-        api_a = _StubVercelAPI(
-            fail_post_key="AIRGUARD_DATABASE_URL",
-            fail_post_status=500,
-            initial_envs=[{"id": "env_old_db", "key": "AIRGUARD_DATABASE_URL", "type": "sensitive", "target": ["preview"]}],
-        )
-        with self.assertRaises(NeonSetupValidationError) as ctx_a:
+        # 情境 A1：確定性部分寫入失敗（AUTO_MIGRATE 成功，但 AIRGUARD_DATABASE_URL 遇並發衝突 409）-> 零 DELETE、安全回滾 Neon PASSWORD NULL
+        conns_a1: list[_FakeNeonConn] = []
+        api_a1 = _StubVercelAPI(fail_post_key="AIRGUARD_DATABASE_URL", fail_post_status=409)
+        with self.assertRaises(NeonSetupValidationError) as ctx_a1:
             run_neon_reader_setup(
                 owner_dsn_raw=owner_dsn,
                 confirmed_project_id=APPROVED_NEON_PROJECT_ID,
-                connect_fn=lambda dsn: (conns_a.append(_FakeNeonConn(dsn)) or conns_a[-1]),
+                connect_fn=lambda dsn: (conns_a1.append(_FakeNeonConn(dsn)) or conns_a1[-1]),
                 password_generator=lambda: reader_pw,
                 vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
-                vercel_http_fn=api_a,
+                vercel_http_fn=api_a1,
             )
-        self.assertEqual(ctx_a.exception.code, "vercel_env_upsert_failed:AIRGUARD_DATABASE_URL")
-        rec_a = ctx_a.exception.recovery
-        self.assertIsNotNone(rec_a)
-        self.assertTrue(rec_a["vercel_auto_migrate_written"])
-        self.assertFalse(rec_a["vercel_database_url_written"])
-        self.assertTrue(rec_a["vercel_cleanup_attempted"])
-        self.assertTrue(rec_a["vercel_cleanup_succeeded"])
-        self.assertEqual(rec_a["vercel_database_url_env_deleted_count"], 1)
-        self.assertTrue(rec_a["db_rollback_succeeded"])
-        self.assertFalse(rec_a["partial_state_manual_action_required"])
-        self.assertTrue(any("PASSWORD NULL" in stmt for stmt in conns_a[-1].executed))
-        self.assertFalse(any(v["key"] == "AIRGUARD_DATABASE_URL" for v in api_a.envs.values()))
+        self.assertEqual(ctx_a1.exception.code, "canary_database_url_already_exists_concurrent")
+        rec_a1 = ctx_a1.exception.recovery
+        self.assertTrue(rec_a1["vercel_auto_migrate_written"])
+        self.assertFalse(rec_a1["vercel_database_url_written"])
+        self.assertFalse(rec_a1["vercel_write_state_indeterminate"])
+        self.assertFalse(rec_a1["vercel_cleanup_attempted"])
+        self.assertEqual(rec_a1["vercel_cleanup_skipped_reason"], "no_created_database_url_owned_by_this_run")
+        self.assertEqual([m for m, _u, _b in api_a1.calls if m == "DELETE"], [])
+        self.assertTrue(rec_a1["db_rollback_succeeded"])
+        self.assertFalse(rec_a1["partial_state_manual_action_required"])
+        self.assertTrue(any("PASSWORD NULL" in stmt for stmt in conns_a1[-1].executed))
 
-        # 情境 B：AIRGUARD_DATABASE_URL 寫入但寫後複查發現被降級為 plain -> 必須刪除 Canary AIRGUARD_DATABASE_URL 並回滾 Neon PASSWORD NULL
+        # 情境 A2（Round 2 P1）：Vercel API Timeout -> 寫入狀態不明，嚴禁盲刪任何同名 Secret，回滾 Neon 並提供脫敏人工復原指示
+        conns_to: list[_FakeNeonConn] = []
+        api_to = _StubVercelAPI(
+            fail_post_key="AIRGUARD_DATABASE_URL",
+            fail_post_exception=TimeoutError("simulated_vercel_post_timeout"),
+        )
+        with self.assertRaises(NeonSetupValidationError) as ctx_to:
+            run_neon_reader_setup(
+                owner_dsn_raw=owner_dsn,
+                confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                connect_fn=lambda dsn: (conns_to.append(_FakeNeonConn(dsn)) or conns_to[-1]),
+                password_generator=lambda: reader_pw,
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_to,
+            )
+        self.assertEqual(ctx_to.exception.code, "vercel_database_url_write_timeout_or_network_error")
+        rec_to = ctx_to.exception.recovery
+        self.assertTrue(rec_to["vercel_write_state_indeterminate"])
+        self.assertFalse(rec_to["vercel_database_url_ownership_confirmed"])
+        self.assertFalse(rec_to["vercel_cleanup_attempted"])
+        self.assertEqual(rec_to["vercel_cleanup_skipped_reason"], "indeterminate_write_or_unconfirmed_ownership")
+        self.assertEqual([m for m, _u, _b in api_to.calls if m == "DELETE"], [])
+        self.assertTrue(rec_to["db_rollback_succeeded"])
+        self.assertTrue(rec_to["partial_state_manual_action_required"])
+        self.assertEqual(rec_to["next_action"], "manual_verify_canary_database_url_and_reconcile_required")
+        self.assertTrue(bool(rec_to.get("manual_recovery_guidance")))
+        raw_rec_to = json.dumps(rec_to, ensure_ascii=False)
+        for secret in (reader_pw, "owner_secret_pw", ".neon.tech", TEST_VERCEL_TOKEN):
+            self.assertNotIn(secret, raw_rec_to)
+
+        # 情境 A3（Round 2 P1）：POST HTTP 500 與 200 但缺 created.id（無法確認資源歸屬）-> 皆為不確定狀態、零盲刪、要求脫敏人工復原
+        for label, api_uncertain, expected_code in (
+            ("http_500", _StubVercelAPI(fail_post_key="AIRGUARD_DATABASE_URL", fail_post_status=500), "vercel_database_url_write_indeterminate_http_error"),
+            ("missing_created_id", _StubVercelAPI(omit_created_id_for_key="AIRGUARD_DATABASE_URL"), "vercel_database_url_created_id_unconfirmed"),
+        ):
+            with self.subTest(indeterminate_case=label):
+                conns_u: list[_FakeNeonConn] = []
+                with self.assertRaises(NeonSetupValidationError) as ctx_u:
+                    run_neon_reader_setup(
+                        owner_dsn_raw=owner_dsn,
+                        confirmed_project_id=APPROVED_NEON_PROJECT_ID,
+                        connect_fn=lambda dsn, bag=conns_u: (bag.append(_FakeNeonConn(dsn)) or bag[-1]),
+                        password_generator=lambda: reader_pw,
+                        vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                        vercel_http_fn=api_uncertain,
+                    )
+                self.assertEqual(ctx_u.exception.code, expected_code)
+                rec_u = ctx_u.exception.recovery
+                self.assertTrue(rec_u["vercel_write_state_indeterminate"])
+                self.assertFalse(rec_u["vercel_cleanup_attempted"])
+                self.assertEqual([m for m, _u, _b in api_uncertain.calls if m == "DELETE"], [])
+                self.assertTrue(rec_u["db_rollback_succeeded"])
+                self.assertTrue(rec_u["partial_state_manual_action_required"])
+                self.assertEqual(rec_u["next_action"], "manual_verify_canary_database_url_and_reconcile_required")
+
+        # 情境 B：AIRGUARD_DATABASE_URL 寫入並確認本次建立 ID，但寫後複查發現被降級為 plain -> 僅刪除本次確切 ID（無 GET 掃描）並回滾 Neon PASSWORD NULL
         conns_b: list[_FakeNeonConn] = []
         api_b = _StubVercelAPI(downgrade_db_env_type_on_read="plain")
         with self.assertRaises(NeonSetupValidationError) as ctx_b:
@@ -984,14 +1115,18 @@ class TestW6RealMLG4Integration(unittest.TestCase):
         self.assertEqual(ctx_b.exception.code, "vercel_database_url_not_confirmed_sensitive")
         rec_b = ctx_b.exception.recovery
         self.assertTrue(rec_b["vercel_database_url_written"])
+        self.assertTrue(rec_b["vercel_database_url_ownership_confirmed"])
         self.assertTrue(rec_b["vercel_cleanup_attempted"])
         self.assertTrue(rec_b["vercel_cleanup_succeeded"])
-        self.assertGreaterEqual(rec_b["vercel_database_url_env_deleted_count"], 1)
+        self.assertEqual(rec_b["vercel_database_url_env_deleted_count"], 1)
         self.assertTrue(rec_b["db_rollback_succeeded"])
         self.assertFalse(rec_b["partial_state_manual_action_required"])
+        # 驗證清理期僅直接發送 1 次精確 DELETE，未額外掃描 GET /env
+        get_env_calls_b = [u for m, u, _b in api_b.calls if m == "GET" and "/env?" in u]
+        self.assertEqual(len(get_env_calls_b), 2)  # 僅 Preflight 1 次 + 寫後複查 1 次
         self.assertFalse(any(v["key"] == "AIRGUARD_DATABASE_URL" for v in api_b.envs.values()))
 
-        # 情境 C：雙重失敗（Vercel 刪除清理 500 + Neon 回滾拋錯）-> 必須明確回報 partial_state_manual_action_required=True 且零秘密洩漏
+        # 情境 C：雙重回滾失敗（已確認歸屬 ID 之刪除回 500 + Neon 回滾拋錯）-> 明確回報 partial_state_manual_action_required=True 且零秘密洩漏
         conns_c: list[_FakeNeonConn] = []
         api_c = _StubVercelAPI(fail_post_write_get=True, fail_delete=True)
         with self.assertRaises(NeonSetupValidationError) as ctx_c:
@@ -1005,6 +1140,7 @@ class TestW6RealMLG4Integration(unittest.TestCase):
             )
         self.assertEqual(ctx_c.exception.code, "vercel_env_post_write_verification_failed")
         rec_c = ctx_c.exception.recovery
+        self.assertTrue(rec_c["vercel_database_url_ownership_confirmed"])
         self.assertTrue(rec_c["vercel_cleanup_attempted"])
         self.assertFalse(rec_c["vercel_cleanup_succeeded"])
         self.assertTrue(rec_c["db_rollback_attempted"])
@@ -1015,7 +1151,7 @@ class TestW6RealMLG4Integration(unittest.TestCase):
         for secret in (reader_pw, "owner_secret_pw", ".neon.tech", TEST_VERCEL_TOKEN):
             self.assertNotIn(secret, raw_rec_c)
 
-        # 情境 D：唯讀探針發現 reader 意外允許 INSERT -> 必須於寫入 Vercel 之前 fail-closed 並回滾 Neon PASSWORD NULL
+        # 情境 D：唯讀探針發現 reader 意外允許 INSERT -> 必須於寫入 Vercel 之前 fail-closed、零 DELETE 並回滾 Neon PASSWORD NULL
         conns_d: list[_FakeNeonConn] = []
         api_d = _StubVercelAPI()
         with self.assertRaises(NeonSetupValidationError) as ctx_d:
@@ -1031,7 +1167,7 @@ class TestW6RealMLG4Integration(unittest.TestCase):
             )
         self.assertEqual(ctx_d.exception.code, "reader_unexpectedly_allowed_insert")
         self.assertTrue(ctx_d.exception.recovery["db_rollback_succeeded"])
-        self.assertEqual([m for m, _u, _b in api_d.calls if m == "POST"], [])
+        self.assertEqual([m for m, _u, _b in api_d.calls if m in ("POST", "DELETE")], [])
 
     def test_phase_c_cli_main_wires_vercel_canary_delivery_and_rejects_secret_cli_flags(self) -> None:
         """P0：驗證 CLI main() 實際串接 Vercel Canary Sensitive Env 交付，並拒絕 --dsn/--password/--token 命令列參數。"""
