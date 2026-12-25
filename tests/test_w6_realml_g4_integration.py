@@ -1205,6 +1205,87 @@ class TestW6RealMLG4Integration(unittest.TestCase):
                     reader_setup_mod.main([bad_flag, "should_not_be_accepted"])
                 self.assertEqual(se.exception.code, 2)
 
+    def test_mission_c_moenv_canary_masked_setup_validation_allowlist_and_zero_leak(self) -> None:
+        """Mission C：驗證隔離 Canary MOENV_API_KEY 遮罩設定工具（三資料集實測、Production ID 禁止、失效金鑰拒寫與零密鑰洩漏）。"""
+        from scripts import w6_realml_g4_moenv_canary_setup as moenv_setup_mod
+
+        fake_valid_key = "11111111-2222-3333-4444-555555555555"
+        anchor = datetime(2026, 12, 25, 16, 0, 0, tzinfo=UTC)
+
+        class _GoodMOENVClient(_StubLiveMOENVClient):
+            def fetch(self, dataset_id: str, *, limit: int = 1000, offset: int = 0, timeout: float | None = None) -> dict[str, Any]:
+                if dataset_id == "AQX_P_13":
+                    return {
+                        "records": [
+                            {
+                                "siteid": "32",
+                                "sitename": "西屯",
+                                "county": "臺中市",
+                                "itemengname": "PM2.5",
+                                "itemunit": "μg/m3",
+                                "monitordate": "2026-12-24",
+                                "monitorvalue00": "15",
+                                "monitorvalue01": "16",
+                            }
+                        ]
+                    }
+                return super().fetch(dataset_id, limit=limit, offset=offset, timeout=timeout)
+
+        class _RevokedMOENVClient:
+            def fetch(self, dataset_id: str, *, limit: int = 1000, offset: int = 0, timeout: float | None = None) -> dict[str, Any]:
+                from airguard.moenv import FetchError
+
+                raise FetchError("該 API KEY 不存在或已失效。")
+
+        # 1) 成功路徑：三資料集驗證通過 -> 寫入隔離 Canary Sensitive Env 並寫後複查，零金鑰洩漏
+        api_ok = _StubVercelAPI()
+        rep = moenv_setup_mod.run_canary_moenv_key_setup(
+            moenv_api_key_raw=fake_valid_key,
+            client_factory=lambda _k: _GoodMOENVClient(anchor_utc=anchor),
+            vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+            vercel_http_fn=api_ok,
+        )
+        self.assertTrue(rep["ok"])
+        self.assertTrue(rep["moenv_key_delivered_as_sensitive"])
+        self.assertTrue(rep["post_write_verified"])
+        self.assertEqual(rep["moenv_verification"]["aqx_p07_taichung_station_count"], 6)
+        self.assertGreaterEqual(rep["moenv_verification"]["aqx_p13_records_parsed"], 1)
+        raw_rep = json.dumps(rep, ensure_ascii=False)
+        self.assertNotIn(fake_valid_key, raw_rep)
+        self.assertNotIn(TEST_VERCEL_TOKEN, raw_rep)
+        self.assertTrue(any(v["key"] == "MOENV_API_KEY" and v["type"] == "sensitive" for v in api_ok.envs.values()))
+
+        # 2) 負向：禁止寫入正式 Production 專案 ID
+        for prod_pid in sorted(FORBIDDEN_PRODUCTION_PROJECT_IDS):
+            with self.assertRaises(NeonSetupValidationError) as ctx_p:
+                moenv_setup_mod.run_canary_moenv_key_setup(
+                    moenv_api_key_raw=fake_valid_key,
+                    vercel_project_id=prod_pid,
+                    client_factory=lambda _k: _GoodMOENVClient(anchor_utc=anchor),
+                    vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                    vercel_http_fn=_StubVercelAPI(),
+                )
+            self.assertEqual(ctx_p.exception.code, "production_vercel_project_forbidden")
+
+        # 3) 負向：過期／撤銷 MOENV Key 必於寫入 Vercel 前 Fail-Closed（零 POST）
+        api_rev = _StubVercelAPI()
+        with self.assertRaises(NeonSetupValidationError) as ctx_r:
+            moenv_setup_mod.run_canary_moenv_key_setup(
+                moenv_api_key_raw=fake_valid_key,
+                client_factory=lambda _k: _RevokedMOENVClient(),
+                vercel_token_fn=lambda: TEST_VERCEL_TOKEN,
+                vercel_http_fn=api_rev,
+            )
+        self.assertEqual(ctx_r.exception.code, "moenv_api_key_upstream_verification_failed")
+        self.assertEqual([m for m, _u, _b in api_rev.calls if m == "POST"], [])
+
+        # 4) CLI 拒絕明文參數
+        for bad_flag in ("--api-key", "--token"):
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as se:
+                    moenv_setup_mod.main([bad_flag, "nope"])
+                self.assertEqual(se.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

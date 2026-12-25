@@ -2,7 +2,7 @@
 
 **物聯網數據分析與應用（AIoT-DA）｜三人團體期末專題**  
 **第二組｜組長：林宏陽（7115056179）｜組員：蔡明憲（7115056013）、許鈵昆（8114056002）**  
-**研究與設計版本：v3（測站尺度可實作範圍）｜最後更新：2026-12-22（截至 PR #42 合併 `c0b91ef`）**
+**研究與設計版本：v3（測站尺度可實作範圍）｜最後更新：2026-12-25（截至 PR #61 合併 `0f83ce3`）**
 
 ---
 
@@ -37,18 +37,23 @@
 
 ---
 
-## 目前功能狀態對照（截至 2026-12-22，PR #42 合併 `c0b91ef`）
+## 目前功能狀態對照（截至 2026-12-25，PR #61 合併 `0f83ce3`）
 
-- **自動化測試與 CI 總數（最新）**：Python **150 項離線測試** ＋ CI 暫時性 PostgreSQL 16 `[ml-cpu,postgres]` 整合測試 **5 項**（合計 **155 項**）、前端 **Vitest 30 項**、**Playwright E2E 6 組**、Linux x86_64 Python 3.12 CPU-only（`0.00 MiB` NVIDIA CUDA）公開合成 Parity CI 全數通過。
+- **自動化測試與 CI 總數（最新）**：Python **207+ 項離線測試** ＋ CI 暫時性 PostgreSQL 16 `[ml-cpu,postgres]` 整合測試 **6 項**、前端 **Vitest 36 項**、**Playwright E2E 7 組**、Track B Agent **30/30**、Linux x86_64 Python 3.12 CPU-only（`0.00 MiB` NVIDIA CUDA）全數通過。
+- **G1–G4 真實雲端 ML 上線關卡實測進度（誠實狀態）**：
+  - **G1 真實 18 檔模型 Linux Py3.12 Parity**：**`PASSED`**（Private Run `51063903844`，`18/18`、`max_abs_diff_ug_m3=0.0`、`nvidia_cuda_mib=0.0`）。
+  - **G2 / G4 隔離 Vercel Canary（`airguard-w3-ml-canary`）**：**`PASSED`（18/18 Private Blob 雲端推論）** — 最新隔離部署 `dpl_23EyuWvi8L2JVWo4Ed9nPgRNYviN`（`0f83ce3`）已由 Vercel Hobby `$0` Private Blob（`store_6rjozj7KUJf091XU`、`access=private`、`iad1`、`13,175,415 bytes`）冷下載（`135.48 ms`）並通過三組 Manifest SHA256、`w3.features.v1` 42 維特徵、`18/18` 真實推論、`peak_rss=229.08 MiB`、`nvidia_cuda_mib=0.0`（受 Vercel SSO ＋ `X-AirGuard-Canary-Token` 保護）。
+  - **G3 Neon Free PostgreSQL 逐時收集**：**`in_progress_warmup`（`3/6` 筆）** — 臺中六站 `28,29,30,31,32,88` 已實測寫入 3 個真實整點時槽（`freshness_lag_hours=0.497h`），仍須累積達 `valid_history_24h >= 6` 且驗證 `:23 UTC` 自動排程。
+  - **G4 雲端 7-Case Live ML Smoke & Production Cutover**：**`HOLD / blocked`** — 待 G3 達 `6/6`、Owner 本機遮罩設定 Neon `airguard_api_reader` Pooled TLS DSN 與有效 Canary `MOENV_API_KEY` 後執行雲端 7/7 Smoke 並簽發部署綁定 HMAC 憑證；**正式 Production Lite（`https://air-guard-ai-mu.vercel.app/`）目前維持零異動，W3 Test 持續密封（`sealed_not_evaluated`）**。
 
-| 功能模組 | 已上線（Production Live） | 離線驗證／手動合成展示 | 未部署／待授權（Issue #40 HOLD） |
+| 功能模組 | 已上線（Production Live） | 隔離 Canary／離線驗證／合成展示 | 尚未啟用／待授權（Issue #40 HOLD） |
 |---|---|---|---|
 | **臺中六站地圖與測站清單（`AQX_P_07`）** | ✅ 預設 Live 即時載入臺中 6 站（`28/29/30/31/32/88`）TWD97 座標 | ✅ 合成示範與缺座標保護 | — |
 | **官方即時 AQI 與活動指引（`AQX_P_432`）** | ✅ 預設 Live 即時 AQI、當小時 PM2.5、移動平均 PM2.5 與官方指引（`moenv-aqi-rules-2025.1`） | ✅ 8 種合成情境（含過期／快取／503 降級） | — |
-| **逐時 PM2.5 歷史趨勢（`AQX_P_13`）** | ✅ Live 查詢官方日更逐時歷史（缺值保留 `null` 不補 0） | ✅ 24h 缺值斷點圖表與 168h 區間測試 | ⏸️ 雲端持久化 PostgreSQL（`cloud_postgres=not_configured`）與每小時 `AQX_P_432` 收集排程（`hourly_collector_schedule=disabled`） |
-| **W3 1／3／6h PM2.5 ML 預測** | ⚠️ 安全降級 `HTTP 503`（明示 `官方監測正常、真實 ML 預測仍未部署`） | ✅ 本機 6 站 × 18 組 5 折 Validation（`Skill_MAE` `+3.35%`～`+14.79%`）；手動切換 Synthetic Demo 可檢視 1／3／6h 離散卡片 | ⏸️ 真實 18 檔 Linux Py3.12 ABI（`real_w3_linux_py312_abi_parity=blocked`）、私有模型交付（`private_model_delivery=not_run`）、Vercel ML Canary 容量實測（`vercel_real_ml_function_size=not_run`）、雲端 Live ML（`ml_live_verified=not_run`）、W3 Test 持續密封（`w3_test_split=sealed_not_evaluated`） |
-| **6h 活動時段比較與暴露估算（FR-06／08）** | ⚠️ 無已驗證未來預測時誠實回傳 `503 unavailable`、`0%` 覆蓋（不以現況／歷史冒充未來） | ✅ 手動 Synthetic Demo 展示誤差內保守不硬排與 2h `50%` 離散覆蓋（單位 `μg·h/m³`，非個人吸入劑量） | ⏸️ 待雲端 W3 模型與每小時收集上線後啟用 |
-| **W4 受控 Domain Agent（FR-05）** | ✅ Live **Rule-only** 確定性編排（`verify_output`＋去敏 Tool Trace；誠實降級為 `partial`） | ✅ Track B 30 題（A01–F05）於 Rule-only 與 Mock LLM 均達 `30/30` | ⏸️ 真實外部 LLM API（`external_llm_verified=not_run`）、P1 SHAP 可解釋性與跨日活動紀錄 |
+| **逐時 PM2.5 歷史趨勢（`AQX_P_13`）** | ✅ Live 查詢官方日更逐時歷史（缺值保留 `null` 不補 0） | ✅ Neon Free G3 Collector 已接入並累積至 `3/6` 筆（`freshness=0.497h`） | ⏸️ G3 暖機待達 `valid_history_24h >= 6` ＋ Owner 交付 Canary 唯讀 `airguard_api_reader` Pooled TLS DSN |
+| **W3 1／3／6h PM2.5 ML 預測** | ⚠️ 安全降級 `HTTP 503`（明示 `官方監測正常、真實 ML 預測仍未部署`） | ✅ G1 Linux Py3.12 Parity `18/18` PASS；G4 隔離 Canary 經 Hobby Private Blob 雲端 Linux 18/18 推論 PASS（`0 MiB CUDA`） | ⏸️ 隔離 Canary 雲端 7-Case Live ML Smoke（`ml_live_verified=false`）、Production Cutover（HOLD）、W3 Test 持續密封（`sealed_not_evaluated`） |
+| **6h 活動時段比較與暴露估算（FR-06／08）** | ⚠️ 無已驗證未來預測時誠實回傳 `503 unavailable`、`0%` 覆蓋（不以現況／歷史冒充未來） | ✅ PR #56 統一 W3/W4/W5 離散覆蓋契約；手動 Synthetic Demo 展示誤差內保守不硬排與 2h `50%` 覆蓋（單位 `μg·h/m³`，非個人吸入劑量） | ⏸️ 待隔離 Canary 7-Case Smoke 通過且 Owner 核准切流後啟用 |
+| **W4 受控 Domain Agent（FR-05）** | ✅ Agent-first 三分頁（AI 決策／空品地圖／分析依據）＋ Live **Rule-only** 確定性編排（`verify_output`＋去敏 Tool Trace） | ✅ Track B 30 題（A01–F05）於 Rule-only 與 Mock LLM 均達 `30/30` | ⏸️ 真實外部 LLM API（`external_llm_verified=not_run`）、P1 SHAP 可解釋性與跨日活動紀錄 |
 
 ---
 
