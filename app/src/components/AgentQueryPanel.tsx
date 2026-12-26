@@ -93,6 +93,11 @@ export const AGENT_TASK_SHORTCUTS: readonly TaskShortcut[] = [
 
 const STATELESS_FOLLOWUPS: ReadonlyArray<{ label: string; query: string; activityType: string }> = [
   {
+    label: "比較 1h 與 3h 並估算慢跑暴露",
+    query: "請問未來 1 小時和 3 小時哪個時段比較適合一般民眾慢跑 1 小時？請一併提供活動暴露估算。",
+    activityType: "jogging",
+  },
+  {
     label: "比較 1h 與 3h 哪個時段較佳？",
     query: "比較未來 1h 與 3h 哪個時段較值得考慮？",
     activityType: "outdoor_walk",
@@ -111,8 +116,8 @@ const STATELESS_FOLLOWUPS: ReadonlyArray<{ label: string; query: string; activit
 
 interface PendingTaskQuery {
   query: string;
-  activityType: string;
-  taskId: string;
+  activityType: string | null;
+  taskId: string | null;
   expectedContextKey: string;
 }
 
@@ -146,7 +151,7 @@ export function AgentQueryPanel({
   const runQuery = async (
     textToRun: string,
     opts?: {
-      activityType?: string;
+      activityType?: string | null;
       populationOverride?: PopulationGroup;
       taskId?: string | null;
       contextKeyOverride?: string;
@@ -169,7 +174,7 @@ export function AgentQueryPanel({
         query_text: trimmed,
         station_id: stationId,
         city: "臺中市",
-        activity_type: opts?.activityType ?? "jogging",
+        activity_type: opts?.activityType !== undefined ? opts.activityType : null,
         population_group: effectivePop,
         mode,
         scenario,
@@ -187,8 +192,20 @@ export function AgentQueryPanel({
       return;
     }
     if (res.data) {
-      const respStation = res.data.official_aqi?.station_id;
-      if (respStation && respStation !== stationId) {
+      if (
+        res.dataModeHeader &&
+        (res.dataModeHeader === "live" || res.dataModeHeader === "synthetic_demo") &&
+        res.dataModeHeader !== mode
+      ) {
+        setErrorMsg("後端回覆之資料模式標頭與目前模式不一致，已拒絕顯示以防跨模式污染。");
+        return;
+      }
+      const mismatchedStations = [
+        res.data.official_aqi?.station_id,
+        res.data.exposure_estimate?.station_id,
+        ...(res.data.forecasts || []).map((f) => f.station_id),
+      ].filter((sid): sid is string => Boolean(sid) && sid !== stationId);
+      if (mismatchedStations.length > 0) {
         setErrorMsg("後端回覆之測站與目前選取測站不一致，已拒絕顯示。");
         return;
       }
@@ -256,14 +273,49 @@ export function AgentQueryPanel({
 
   const safeResponse = responseContextKey === currentContextKey ? response : null;
   const respAqi = safeResponse?.official_aqi ?? aqiResponse?.official_aqi ?? null;
+  const respGuidance = safeResponse?.official_guidance ?? null;
   const respFreshness = getFreshnessBadge(respAqi?.freshness_status, respAqi?.is_cached);
   const respForecasts = safeResponse?.forecasts ?? [];
+  const respWindows = safeResponse?.considered_windows ?? [];
+  const respExposure = safeResponse?.exposure_estimate ?? null;
   const hasForecasts = respForecasts.length > 0;
-  const showLiveMlUnavailableCallout =
+
+  const interp = (safeResponse?.interpreted_request ?? {}) as Record<string, unknown>;
+  const requestedHorizons = Array.isArray(interp.requested_horizons)
+    ? interp.requested_horizons.filter((h): h is number => typeof h === "number")
+    : undefined;
+  const rankingReliable = typeof interp.ranking_reliable === "boolean" ? interp.ranking_reliable : null;
+  const preferredHorizonHours =
+    typeof interp.preferred_horizon_hours === "number" ? interp.preferred_horizon_hours : null;
+  const forecastFreshnessStatus =
+    typeof interp.forecast_freshness_status === "string" ? interp.forecast_freshness_status : null;
+  const missingLongLags = Array.isArray(interp.missing_long_lags)
+    ? interp.missing_long_lags.filter((x): x is string => typeof x === "string")
+    : [];
+  const freshnessWarnings = Array.isArray(interp.freshness_warnings)
+    ? interp.freshness_warnings.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    : [];
+  const forecastTraceEntry = safeResponse?.tool_trace?.find((t) => t.tool_name === "forecast_pm25");
+  const forecastErrorCode = forecastTraceEntry?.error_code || forecastResponse?.reason || null;
+  const queryRequestedFuture =
+    requestedHorizons !== undefined
+      ? requestedHorizons.length > 0
+      : Boolean(forecastTraceEntry) || (activeTaskId !== "air" && activeTaskId !== "sensitive");
+
+  const liveMlCalloutKind: "model_not_deployed" | "runtime_or_data_unavailable" | null =
     safeResponse !== null &&
     mode === "live" &&
     safeResponse.status !== "out_of_horizon" &&
-    (modelBundleReady === false || !hasForecasts);
+    safeResponse.status !== "needs_input" &&
+    !hasForecasts
+      ? modelBundleReady === false
+        ? "model_not_deployed"
+        : queryRequestedFuture
+          ? modelBundleReady === true
+            ? "runtime_or_data_unavailable"
+            : "model_not_deployed"
+          : null
+      : null;
 
   const compactAqiLabel =
     aqiResponse?.official_aqi?.official_aqi != null
@@ -515,10 +567,30 @@ export function AgentQueryPanel({
                 <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600">
                   <ShieldCheck className="h-3.5 w-3.5 text-teal-600" aria-hidden="true" />
                   verify_output：{safeResponse.verification.passed ? "通過" : "已攔截降級"}
+                  {safeResponse.verification.checks_run?.length
+                    ? `（${safeResponse.verification.checks_run.length} 項檢核）`
+                    : ""}
                 </span>
               </div>
               <span className="tabular-nums text-[11px] text-slate-500">trace_id：{safeResponse.trace_id}</span>
             </div>
+
+            {safeResponse.verification.violations && safeResponse.verification.violations.length > 0 && (
+              <div
+                role="alert"
+                data-testid="agent-verification-violations"
+                className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900"
+              >
+                <p className="font-semibold">輸出安全檢核攔截項目：</p>
+                <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                  {safeResponse.verification.violations.map((v, idx) => (
+                    <li key={`${v.code}-${idx}`}>
+                      <span className="font-mono text-[11px]">{v.code}</span>：{v.message}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             {safeResponse.recommendation && (
               <div
@@ -534,35 +606,77 @@ export function AgentQueryPanel({
               </div>
             )}
 
-            {showLiveMlUnavailableCallout && (
+            {liveMlCalloutKind !== null && (
               <div
                 role="status"
                 data-testid="agent-live-ml-honesty-note"
                 className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950"
               >
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
-                <p>
-                  <strong className="font-semibold">
-                    目前僅能根據官方即時觀測評估，無法可靠推薦未來最佳時段。
-                  </strong>
-                  {" "}
-                  真實 W3 1／3／6h 模型或即時逐時持久化尚未啟用，絕不以合成資料或現況濃度編造未來預測、道路路線或醫療診斷。
-                </p>
+                {liveMlCalloutKind === "model_not_deployed" ? (
+                  <p>
+                    <strong className="font-semibold">
+                      目前僅能根據官方即時觀測評估，無法可靠推薦未來最佳時段。
+                    </strong>
+                    {" "}
+                    真實 W3 1／3／6h 模型或即時逐時持久化尚未啟用，絕不以合成資料或現況濃度編造未來預測、道路路線或醫療診斷。
+                  </p>
+                ) : (
+                  <p>
+                    <strong className="font-semibold">
+                      模型已載入，但本次查詢無法產出可靠未來預測
+                      {forecastErrorCode ? `（${forecastErrorCode}）` : ""}。
+                    </strong>
+                    {" "}
+                    系統已依新鮮度與資料完整性規則安全降級，絕不以現況或過期觀測冒充未來濃度。
+                  </p>
+                )}
               </div>
             )}
 
             {safeResponse.clarification_prompts && safeResponse.clarification_prompts.length > 0 && (
-              <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+              <div
+                data-testid="agent-clarification-box"
+                className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950"
+              >
                 <p className="font-semibold">需要補充條件：</p>
                 <ul className="mt-1 list-disc space-y-0.5 pl-4">
                   {safeResponse.clarification_prompts.map((p, i) => (
                     <li key={i}>{p}</li>
                   ))}
                 </ul>
+                {safeResponse.status === "needs_input" && populationGroup === "unspecified" && onPopulationChange && (
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    {(
+                      [
+                        { group: "general", label: "以一般民眾重新查詢" },
+                        { group: "sensitive", label: "以敏感族群重新查詢" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.group}
+                        type="button"
+                        data-testid={`agent-clarify-${opt.group}`}
+                        onClick={() => {
+                          pendingTaskRef.current = {
+                            query: queryText,
+                            activityType: null,
+                            taskId: activeTaskId,
+                            expectedContextKey: `${mode}|${scenario}|${stationId}|${opt.group}`,
+                          };
+                          onPopulationChange(opt.group);
+                        }}
+                        className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-950 transition hover:bg-amber-100"
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
-            {/* Layer 2：再給理由、新鮮度與官方來源 */}
+            {/* Layer 2：結構化工具證據（官方即時 AQI、官方活動指引、W3 離散預測、時段比較、暴露估算） */}
             <div
               data-testid="agent-reasoning-strip"
               className="grid grid-cols-1 gap-2 sm:grid-cols-2"
@@ -592,27 +706,150 @@ export function AgentQueryPanel({
               </div>
 
               <div className="rounded-xl border border-slate-200 bg-white p-3 text-xs">
-                <span className="font-semibold text-slate-700">未來 1／3／6h 離散預測</span>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="font-semibold text-slate-700">未來 1／3／6h 離散預測</span>
+                  {hasForecasts && (
+                    <span className="rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                      非官方 AQI
+                    </span>
+                  )}
+                </div>
                 {hasForecasts ? (
-                  <div className="mt-1 flex flex-wrap gap-1.5 tabular-nums text-slate-800">
-                    {respForecasts.map((fc) => (
-                      <span
-                        key={fc.horizon_hours}
-                        className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-900"
-                      >
-                        +{fc.horizon_hours}h：{fc.pm25_ug_m3.toFixed(1)} μg/m³
-                      </span>
-                    ))}
+                  <div className="mt-1 space-y-1">
+                    <div className="flex flex-wrap gap-1.5 tabular-nums text-slate-800">
+                      {respForecasts.map((fc) => (
+                        <span
+                          key={fc.horizon_hours}
+                          className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-900"
+                        >
+                          +{fc.horizon_hours}h：{fc.pm25_ug_m3.toFixed(1)} μg/m³
+                          {fc.error_reference?.mae_ug_m3 != null
+                            ? `（MAE ${fc.error_reference.mae_ug_m3.toFixed(1)}）`
+                            : ""}
+                        </span>
+                      ))}
+                    </div>
+                    <p className="text-[10px] text-slate-500">
+                      模型：{respForecasts[0].model_version} · MAE 為離線 Validation 參考，非預測信賴區間
+                    </p>
+                    {(forecastFreshnessStatus === "delayed_missing_lag_0h" || missingLongLags.length > 0 || freshnessWarnings.length > 0) && (
+                      <p data-testid="agent-forecast-freshness-disclosure" className="text-[10px] font-medium text-amber-800">
+                        {forecastFreshnessStatus === "delayed_missing_lag_0h" ? "缺少當小時 lag_0h（延遲推論）；" : ""}
+                        {missingLongLags.length > 0 ? `缺少長時距 ${missingLongLags.join("、")}（保留 NaN，不補 0）` : ""}
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <p className="mt-1 text-amber-800">
-                    {forecastResponse?.reason
-                      ? `預測不可用（${forecastResponse.reason}）`
-                      : "未產出未來預測（不以現況替代）"}
+                    {!queryRequestedFuture
+                      ? "本次為官方即時現況查詢，未請求未來模型預測"
+                      : forecastErrorCode
+                        ? `預測不可用（${forecastErrorCode}）`
+                        : "未產出未來預測（不以現況替代）"}
                   </p>
                 )}
               </div>
             </div>
+
+            {respGuidance && respGuidance.guidance_text && (
+              <div
+                data-testid="agent-official-guidance-card"
+                className="rounded-xl border border-emerald-200/80 bg-white p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="font-semibold text-emerald-900">
+                    環境部官方活動指引（{respGuidance.population_group === "sensitive" ? "敏感族群" : "一般民眾"}）
+                  </span>
+                  <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-800">
+                    {respGuidance.rule_version} · 生效 {respGuidance.effective_date}
+                  </span>
+                </div>
+                <p className="mt-1 text-slate-800">{respGuidance.guidance_text}</p>
+                {respGuidance.health_impact && (
+                  <p className="mt-0.5 text-[11px] text-slate-500">{respGuidance.health_impact}</p>
+                )}
+              </div>
+            )}
+
+            {(respWindows.length > 0 || respExposure !== null) && (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {respWindows.length > 0 && (
+                  <div
+                    data-testid="agent-window-comparison-card"
+                    className="rounded-xl border border-slate-200 bg-white p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <span className="font-semibold text-slate-800">候選時段保守比較</span>
+                      <span
+                        data-testid="agent-ranking-badge"
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          rankingReliable === true
+                            ? "bg-teal-50 text-teal-800"
+                            : "bg-amber-50 text-amber-900"
+                        }`}
+                      >
+                        {rankingReliable === true && preferredHorizonHours != null
+                          ? `優先參考 +${preferredHorizonHours}h（非健康保證）`
+                          : "誤差範圍內／證據不足，不強制排序"}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 space-y-1 tabular-nums">
+                      {respWindows.map((w) => (
+                        <div
+                          key={w.horizon_hours}
+                          className="flex items-center justify-between rounded-md bg-slate-50 px-2 py-1 text-[11px]"
+                        >
+                          <span className="font-medium text-slate-700">+{w.horizon_hours}h 預測 PM2.5</span>
+                          <span className="text-slate-900">
+                            <strong>{w.predicted_pm25_ug_m3.toFixed(1)}</strong> μg/m³
+                            {w.mae_ug_m3 != null ? `（MAE ${w.mae_ug_m3.toFixed(1)}）` : ""}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {respExposure && (
+                  <div
+                    data-testid="agent-exposure-card"
+                    className="rounded-xl border border-slate-200 bg-white p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <span className="font-semibold text-slate-800">測站尺度暴露估算</span>
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+                        非個人真實吸入劑量
+                      </span>
+                    </div>
+                    {respExposure.exposure_index_ug_h_m3 != null ? (
+                      <p className="mt-1 tabular-nums text-slate-900">
+                        <strong className="text-sm">{respExposure.exposure_index_ug_h_m3.toFixed(2)}</strong>{" "}
+                        {respExposure.unit}
+                        <span className="ml-1.5 text-[11px] text-slate-600">
+                          （覆蓋率 {Math.round(respExposure.coverage_ratio * 100)}%，{respExposure.covered_duration_h}h／{respExposure.total_duration_h}h）
+                        </span>
+                      </p>
+                    ) : (
+                      <p className="mt-1 text-amber-800">
+                        未來暴露估算不可用（覆蓋率 0%，不以當下或歷史觀測替代）
+                      </p>
+                    )}
+                    {respExposure.segments && respExposure.segments.length > 0 && (
+                      <ul className="mt-1.5 space-y-0.5 text-[11px] text-slate-600 tabular-nums">
+                        {respExposure.segments.map((seg, idx) => (
+                          <li key={idx}>
+                            {seg.segment_label || `區間 ${idx + 1}`}：
+                            {seg.concentration_ug_m3 != null
+                              ? `${seg.concentration_ug_m3.toFixed(1)} μg/m³ × ${seg.duration_h}h`
+                              : `缺值（${seg.duration_h}h，不補 0／不插值）`}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             {safeResponse.limitations && safeResponse.limitations.length > 0 && (
               <div className="rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-700">

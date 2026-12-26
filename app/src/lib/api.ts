@@ -17,6 +17,7 @@ export interface ApiResult<T> {
   httpStatus: number;
   offline: boolean;
   aborted?: boolean;
+  dataModeHeader?: string | null;
   data: T | null;
   errorMessage: string | null;
 }
@@ -45,6 +46,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<ApiResu
       httpStatus: resp.status,
       offline: false,
       aborted: false,
+      dataModeHeader: resp.headers.get("x-airguard-data-mode"),
       data: parsed,
       errorMessage: resp.ok ? null : `HTTP ${resp.status}`,
     };
