@@ -42,7 +42,7 @@ from airguard.canary_model_delivery import (  # noqa: E402
 )
 from airguard.features import FEATURE_NAMES, FEATURE_SCHEMA_VERSION  # noqa: E402
 from airguard.ml import evaluate_station_ml, export_selected_model_bundle, save_model_bundle  # noqa: E402
-from canary.api.index import create_canary_app  # noqa: E402
+from canary.api.index import _resolve_canary_rate_limit, create_canary_app  # noqa: E402
 from scripts.w6_realml_g2_canary_probe import (  # noqa: E402
     audit_canary_configuration,
     probe_remote_canary,
@@ -835,6 +835,21 @@ class TestW6RealMLG2Canary(unittest.TestCase):
                     self.assertFalse(body["readiness"]["moenv_ready"])
                     self.assertFalse(body["readiness"]["ml_runtime_ready"])
                     self.assertFalse(body["readiness"]["ml_live_verified"])
+
+    def test_canary_rate_limit_default_and_bounded_env_override(self) -> None:
+        """Isolated Web Preview 多站切換＋Agent 查詢需預設 60 req/min，且環境變數覆寫受 [10, 180] 上下界保護。"""
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AIRGUARD_CANARY_RATE_LIMIT_PER_MIN", None)
+            self.assertEqual(_resolve_canary_rate_limit(None), 60)
+        with patch.dict(os.environ, {"AIRGUARD_CANARY_RATE_LIMIT_PER_MIN": "90"}, clear=False):
+            self.assertEqual(_resolve_canary_rate_limit(None), 90)
+        with patch.dict(os.environ, {"AIRGUARD_CANARY_RATE_LIMIT_PER_MIN": "9999"}, clear=False):
+            self.assertEqual(_resolve_canary_rate_limit(None), 180)
+        with patch.dict(os.environ, {"AIRGUARD_CANARY_RATE_LIMIT_PER_MIN": "1"}, clear=False):
+            self.assertEqual(_resolve_canary_rate_limit(None), 10)
+        with patch.dict(os.environ, {"AIRGUARD_CANARY_RATE_LIMIT_PER_MIN": "not-a-number"}, clear=False):
+            self.assertEqual(_resolve_canary_rate_limit(None), 60)
+        self.assertEqual(_resolve_canary_rate_limit(120), 120)
 
 
 if __name__ == "__main__":

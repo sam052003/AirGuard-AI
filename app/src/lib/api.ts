@@ -18,6 +18,7 @@ export interface ApiResult<T> {
   offline: boolean;
   aborted?: boolean;
   dataModeHeader?: string | null;
+  canaryHeader?: string | null;
   data: T | null;
   errorMessage: string | null;
 }
@@ -47,6 +48,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<ApiResu
       offline: false,
       aborted: false,
       dataModeHeader: resp.headers.get("x-airguard-data-mode"),
+      canaryHeader: resp.headers.get("x-airguard-canary"),
       data: parsed,
       errorMessage: resp.ok ? null : `HTTP ${resp.status}`,
     };

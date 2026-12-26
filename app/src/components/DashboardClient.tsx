@@ -80,6 +80,10 @@ const BACKEND_CONFIG_ERROR_REASONS = new Set([
   "backend_not_configured",
   "invalid_production_api_base_url",
   "invalid_api_base_url",
+  "invalid_upstream_auth_config",
+  "disallowed_canary_upstream_host",
+  "upstream_auth_failed",
+  "upstream_auth_redirect_blocked",
 ]);
 
 function extractBackendConfigError(
@@ -109,6 +113,7 @@ export function DashboardClient() {
   const navVariant: "desktop" | "mobile" = isDesktopViewport ? "desktop" : "mobile";
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [isIsolatedCanary, setIsIsolatedCanary] = useState<boolean>(false);
   const [offline, setOffline] = useState<boolean>(false);
   const [backendConfigError, setBackendConfigError] = useState<BackendConfigErrorNotice | null>(null);
 
@@ -160,6 +165,7 @@ export function DashboardClient() {
     setStationsLoading(true);
     setStationsError(null);
     setHealth(null);
+    setIsIsolatedCanary(false);
     setStations([]);
 
     const run = async () => {
@@ -199,6 +205,9 @@ export function DashboardClient() {
       setOffline(false);
       const validHealth = matchesMode(healthRes.data, mode);
       setHealth(validHealth);
+      setIsIsolatedCanary(
+        Boolean(healthRes.canaryHeader === "g4-isolated" || stationsRes.canaryHeader === "g4-isolated"),
+      );
 
       const validStations = matchesMode(stationsRes.data, mode);
       if (validStations && validStations.stations.length > 0) {
@@ -329,6 +338,7 @@ export function DashboardClient() {
         mode={mode}
         scenario={scenario}
         health={safeHealth}
+        isIsolatedCanary={isIsolatedCanary}
         offline={offline}
         backendConfigError={backendConfigError}
         liveDataStatus={liveDataStatus}
