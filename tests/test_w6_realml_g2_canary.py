@@ -851,6 +851,93 @@ class TestW6RealMLG2Canary(unittest.TestCase):
             self.assertEqual(_resolve_canary_rate_limit(None), 60)
         self.assertEqual(_resolve_canary_rate_limit(120), 120)
 
+    def test_production_api_service_supports_prod_blob_env_names_transient_recovery_and_readonly_postgres_default(self) -> None:
+        """正式後端整合回歸（Phase 2/5）：
+        1) AirGuardAPIService 透過 AIRGUARD_MODEL_DELIVERY_SOURCE + AIRGUARD_MODEL_BLOB_URL + AIRGUARD_MODEL_BLOB_READ_TOKEN
+           直接接通既有 CanaryModelRuntime（免建第二套 Serving）；
+        2) 首次暫時性 Private Blob 下載逾時不永久毒化 _live_provider_instance，冷卻後同一實例可自動復原；
+        3) 預設 create_hourly_store_from_env(default_auto_migrate=False) 保護最小權限唯讀角色 airguard_api_reader。
+        """
+        from airguard.api import AirGuardAPIService, create_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            bundle = _build_real_runnable_synthetic_bundle_tar(tmp_p / "src_bundle")
+            blob_url = "https://store6rjozj.private.blob.vercel-storage.com/models/w3_taichung6_selected18.tar.gz"
+            prod_ro_token = "prod_private_blob_readonly_secret_token_32chars"
+
+            clock = [100.0]
+            attempts = [0]
+            seen_auth: list[str] = []
+
+            def _flaky_blob_fetch(url: str, *, headers=None, **kwargs):
+                attempts[0] += 1
+                seen_auth.append((headers or {}).get("Authorization", ""))
+                if attempts[0] == 1:
+                    raise TimeoutError("simulated cold-start transient timeout")
+                return 200, bundle["tar_bytes"]
+
+            with patch.dict(
+                os.environ,
+                {
+                    "AIRGUARD_MODEL_DELIVERY_SOURCE": "vercel_private_blob",
+                    "AIRGUARD_MODEL_BLOB_URL": blob_url,
+                    "AIRGUARD_MODEL_BLOB_READ_TOKEN": prod_ro_token,
+                    "AIRGUARD_MODEL_VERSION": bundle["model_version"],
+                    "AIRGUARD_MODEL_MANIFEST_SHA256": bundle["selected_sha"],
+                    "AIRGUARD_MODEL_PARENT_MANIFEST_SHA256": bundle["parent_sha"],
+                    "AIRGUARD_MODEL_SPLIT_MANIFEST_SHA256": bundle["split_sha"],
+                    "AIRGUARD_DATABASE_URL": "postgresql://airguard_api_reader:dummy@ep-icy-credit-blhqoaeb-pooler.c-17.us-east-1.aws.neon.tech/neondb?sslmode=require",
+                },
+                clear=False,
+            ):
+                os.environ.pop("AIRGUARD_CANARY_MODEL_SOURCE", None)
+                os.environ.pop("AIRGUARD_CANARY_BLOB_URL", None)
+                os.environ.pop("AIRGUARD_CANARY_BLOB_READ_TOKEN", None)
+                os.environ.pop("AIRGUARD_POSTGRES_AUTO_MIGRATE", None)
+
+                rt = CanaryModelRuntime(
+                    cache_root_dir=tmp_p / "prod_cache",
+                    allow_synthetic_for_tests=True,
+                    fetch_fn=_flaky_blob_fetch,
+                    nvidia_mib_fn=lambda: 0.0,
+                    retry_cooldown_sec=10.0,
+                    clock_fn=lambda: clock[0],
+                )
+                svc = AirGuardAPIService(
+                    default_mode="live",
+                    private_model_runtime=rt,
+                    env_file=Path("nonexistent_prod_test.env"),
+                )
+                # 確認預設 default_auto_migrate=False（保護唯讀角色不執行 DDL）
+                self.assertTrue(svc._hourly_store_meta["configured"])
+                self.assertFalse(svc._hourly_store_meta.get("auto_migrate"))
+
+                app = create_app(service=svc, rate_limit_per_min=100)
+                client = TestClient(app)
+
+                # 首次冷啟動暫時性逾時 -> 安全降級（model_bundle_ready=False），且 _live_provider_instance 已建立
+                r_h1 = client.get("/api/v1/health?mode=live")
+                self.assertEqual(r_h1.status_code, 200)
+                self.assertFalse(r_h1.json()["readiness"]["model_bundle_ready"])
+                self.assertNotIn(prod_ro_token, r_h1.text)
+
+                provider_before, _, _, _ = svc._get_provider("live", None)
+                self.assertIsNone(provider_before._get_forecast_service())
+
+                # 冷卻期滿後，同一 _live_provider_instance 與 AirGuardAPIService 必須自動復原並成功載入
+                clock[0] += 15.0
+                recovered_fc = provider_before._get_forecast_service()
+                self.assertIsNotNone(recovered_fc)
+                self.assertEqual(attempts[0], 2)
+                self.assertEqual(seen_auth[-1], f"Bearer {prod_ro_token}")
+
+                r_h2 = client.get("/api/v1/health?mode=live")
+                self.assertEqual(r_h2.status_code, 200)
+                self.assertTrue(r_h2.json()["readiness"]["model_bundle_ready"])
+                self.assertTrue(r_h2.json()["readiness"]["manifest_pinned"])
+                self.assertNotIn(prod_ro_token, r_h2.text)
+
 
 if __name__ == "__main__":
     unittest.main()
