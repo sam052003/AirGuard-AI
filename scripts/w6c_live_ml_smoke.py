@@ -225,6 +225,288 @@ def _validate_validation_error_reference(
     return round(float(raw_mae), 6)
 
 
+_CONSERVATIVE_TIE_FORBIDDEN_ERROR_CODES: tuple[str, ...] = (
+    "request_timeout",
+    "tool_timeout",
+    "planner_worker_pool_exhausted",
+    "tool_worker_pool_exhausted",
+    "delayed_missing_lag_0h",
+    "stale_observations",
+    "missing_future_forecast",
+    "incomplete_forecast_coverage",
+    "missing_model_error_reference",
+    "insufficient_intermediate_horizon_coverage",
+    "unsupported_intermediate_horizon",
+    "single_horizon_no_comparison",
+    "population_group_override_rejected",
+    "tool_not_allowlisted",
+    "unexpected_arguments",
+    "max_tool_calls_exceeded",
+)
+
+_REQUIRED_AGENT_OK_TOOLS: frozenset[str] = frozenset({
+    "get_official_aqi",
+    "get_official_guidance",
+    "get_pm25_history",
+    "forecast_pm25",
+    "estimate_exposure_index",
+    "verify_output",
+})
+
+_EXPECTED_AGENT_SMOKE_HORIZONS: frozenset[int] = frozenset({1, 3})
+
+
+def _is_finite_non_negative_number(val: Any) -> bool:
+    return (
+        not isinstance(val, bool)
+        and isinstance(val, (int, float))
+        and math.isfinite(float(val))
+        and float(val) >= 0.0
+    )
+
+
+def _validate_agent_positive_evidence(
+    body: Mapping[str, Any],
+    *,
+    station_id: str,
+    pinned_model_version: str,
+) -> list[str]:
+    """核對 Live Agent 正例（ok 或 MAE 保守平手 partial）必備之結構化證據：新鮮官方 AQI、官方活動指引、完整 100% 未來暴露估算與無 lag_0h 缺漏預測。"""
+    reasons: list[str] = []
+    ver = body.get("verification") if isinstance(body.get("verification"), Mapping) else {}
+    if ver.get("passed") is not True:
+        reasons.append("verification_not_passed")
+    if ver.get("violations"):
+        reasons.append("verification_has_violations")
+    if ver.get("downgraded_from") is not None:
+        reasons.append(f"verification_downgraded_from:{ver.get('downgraded_from')}")
+    if body.get("clarification_prompts"):
+        reasons.append("unexpected_clarification_prompts")
+    rec_text = body.get("recommendation")
+    if not isinstance(rec_text, str) or not rec_text.strip():
+        reasons.append("missing_recommendation")
+
+    # 1) 官方 AQI 必須存在、新鮮、非快取且具合法發布時間與數值
+    ag_aqi = body.get("official_aqi") if isinstance(body.get("official_aqi"), Mapping) else None
+    if ag_aqi is None:
+        reasons.append("missing_official_aqi")
+    else:
+        if ag_aqi.get("freshness_status") != "current":
+            reasons.append(f"official_aqi_not_current:{ag_aqi.get('freshness_status')!r}")
+        if ag_aqi.get("is_cached") is not False:
+            reasons.append(f"official_aqi_cached:{ag_aqi.get('is_cached')!r}")
+        if _parse_iso_utc(ag_aqi.get("published_at_utc")) is None:
+            reasons.append("official_aqi_missing_published_at_utc")
+        if not _is_finite_non_negative_number(ag_aqi.get("official_aqi")):
+            reasons.append(f"official_aqi_invalid_value:{ag_aqi.get('official_aqi')!r}")
+
+    # 2) 官方活動指引必須存在且有效（不可接受 official_guidance=None）
+    ag_guid = body.get("official_guidance") if isinstance(body.get("official_guidance"), Mapping) else None
+    if ag_guid is None:
+        reasons.append("missing_official_guidance")
+    else:
+        if ag_guid.get("status") != "ok":
+            reasons.append(f"official_guidance_status_not_ok:{ag_guid.get('status')!r}")
+        if ag_guid.get("population_group") != "general":
+            reasons.append(f"official_guidance_population_group_mismatch:{ag_guid.get('population_group')!r}")
+        if not isinstance(ag_guid.get("guidance_text"), str) or not ag_guid["guidance_text"].strip():
+            reasons.append("official_guidance_missing_text")
+        if not isinstance(ag_guid.get("rule_version"), str) or not ag_guid["rule_version"].strip():
+            reasons.append("official_guidance_missing_rule_version")
+
+    # 3) 未來暴露估算必須存在、status=ok、100% 覆蓋、有限非負數值且綁定核准模型（不可接受 exposure_estimate=None）
+    ag_exp = body.get("exposure_estimate") if isinstance(body.get("exposure_estimate"), Mapping) else None
+    if ag_exp is None:
+        reasons.append("missing_exposure_estimate")
+    else:
+        if ag_exp.get("status") != "ok":
+            reasons.append(f"exposure_estimate_status_not_ok:{ag_exp.get('status')!r}")
+        if str(ag_exp.get("station_id") or "").strip() != station_id:
+            reasons.append(f"exposure_estimate_station_mismatch:{ag_exp.get('station_id')!r}")
+        if ag_exp.get("is_personal_inhaled_dose") is not False:
+            reasons.append("exposure_estimate_must_mark_non_personal_inhaled_dose")
+        if ag_exp.get("unit") != "μg·h/m³":
+            reasons.append(f"exposure_estimate_invalid_unit:{ag_exp.get('unit')!r}")
+        raw_cov = ag_exp.get("coverage_ratio")
+        if isinstance(raw_cov, bool) or not isinstance(raw_cov, (int, float)) or not math.isfinite(float(raw_cov)) or float(raw_cov) != 1.0:
+            reasons.append(f"exposure_estimate_coverage_not_1.0:{raw_cov!r}")
+        if "verified_future_coverage_ratio" in ag_exp:
+            raw_vfc = ag_exp.get("verified_future_coverage_ratio")
+            if isinstance(raw_vfc, bool) or not isinstance(raw_vfc, (int, float)) or not math.isfinite(float(raw_vfc)) or float(raw_vfc) != 1.0:
+                reasons.append(f"exposure_estimate_verified_future_coverage_not_1.0:{raw_vfc!r}")
+        if not _is_finite_non_negative_number(ag_exp.get("exposure_index_ug_h_m3")):
+            reasons.append(f"exposure_estimate_invalid_value:{ag_exp.get('exposure_index_ug_h_m3')!r}")
+        expected_src_tag = f"model_pm25:{pinned_model_version}"
+        conc_sources = ag_exp.get("concentration_sources") if isinstance(ag_exp.get("concentration_sources"), list) else []
+        exp_segs = ag_exp.get("segments") if isinstance(ag_exp.get("segments"), list) else []
+        src_bound = any(expected_src_tag in str(s) for s in conc_sources) or any(
+            isinstance(seg, Mapping) and expected_src_tag in str(seg.get("concentration_source") or "")
+            for seg in exp_segs
+        )
+        if not src_bound:
+            reasons.append("exposure_estimate_not_bound_to_pinned_model")
+
+    # 4) 模型預測必須涵蓋 {1, 3}h 且無 lag_0h 缺失或新鮮度警示
+    ag_forecasts = body.get("forecasts") if isinstance(body.get("forecasts"), list) else []
+    fc_horizons = {
+        int(fc["horizon_hours"])
+        for fc in ag_forecasts
+        if isinstance(fc, Mapping) and isinstance(fc.get("horizon_hours"), int) and not isinstance(fc.get("horizon_hours"), bool)
+    }
+    if not _EXPECTED_AGENT_SMOKE_HORIZONS.issubset(fc_horizons):
+        reasons.append(f"missing_candidate_forecast_horizons:{sorted(fc_horizons)}")
+
+    ag_interp = body.get("interpreted_request") if isinstance(body.get("interpreted_request"), Mapping) else {}
+    if ag_interp.get("delayed_missing_lag_0h") is True:
+        reasons.append("delayed_missing_lag_0h_flag_true")
+    fc_fresh_status = ag_interp.get("forecast_freshness_status")
+    if fc_fresh_status != "current":
+        reasons.append(f"forecast_freshness_status_not_current:{fc_fresh_status!r}")
+    ag_fresh_warns = ag_interp.get("freshness_warnings")
+    if isinstance(ag_fresh_warns, list) and len(ag_fresh_warns) > 0:
+        reasons.append("forecast_freshness_warnings_non_empty")
+    elif ag_fresh_warns not in (None, []):
+        reasons.append("forecast_freshness_warnings_invalid")
+
+    for afc in ag_forecasts:
+        if not isinstance(afc, Mapping):
+            continue
+        if afc.get("freshness_warning") not in (None, ""):
+            reasons.append(f"forecast_item_has_freshness_warning:{afc.get('horizon_hours')}h")
+        obs_age = afc.get("observation_age_hours")
+        if obs_age is not None:
+            if isinstance(obs_age, bool) or not isinstance(obs_age, (int, float)) or not math.isfinite(float(obs_age)) or float(obs_age) != 0.0:
+                reasons.append(f"forecast_item_missing_lag_0h_age:{obs_age!r}")
+
+    return reasons
+
+
+def _evaluate_agent_conservative_tie(
+    *,
+    status_code: int,
+    body: Mapping[str, Any],
+    station_id: str,
+    pinned_model_version: str,
+) -> tuple[bool, list[str], str | None]:
+    """嚴格判定 Agent status='partial' 是否完全且僅由 MAE 誤差內保守平手造成（沿用結構化 tool_trace、considered_windows 與數值覆核，不依賴脆弱中文比對）。"""
+    reasons: list[str] = []
+    if status_code != 200 or body.get("status") != "partial":
+        return False, ["not_http_200_partial"], None
+
+    reasons.extend(
+        _validate_agent_positive_evidence(
+            body,
+            station_id=station_id,
+            pinned_model_version=pinned_model_version,
+        )
+    )
+
+    ag_interp = body.get("interpreted_request") if isinstance(body.get("interpreted_request"), Mapping) else {}
+    if ag_interp.get("ranking_reliable") is not False:
+        reasons.append(f"ranking_reliable_not_false:{ag_interp.get('ranking_reliable')!r}")
+    if ag_interp.get("preferred_horizon_hours") is not None:
+        reasons.append(f"preferred_horizon_must_be_null:{ag_interp.get('preferred_horizon_hours')!r}")
+
+    # 5) 結構化 tool_trace 稽核：compare_windows 必須精確為 status=partial + error_code=difference_within_model_uncertainty，
+    #    且所有必備工具與其餘每一筆工具呼叫皆須為 status=ok、無任何 error_code／timeout／rejected。
+    raw_trace = body.get("tool_trace") if isinstance(body.get("tool_trace"), list) else []
+    compare_reason: str | None = None
+    compare_tie_count = 0
+    ok_tools_seen: set[str] = set()
+    for idx, entry in enumerate(raw_trace):
+        if not isinstance(entry, Mapping):
+            reasons.append(f"tool_trace_non_object_at_{idx}")
+            continue
+        tname = str(entry.get("tool_name") or "").strip()
+        tstatus = str(entry.get("status") or "").strip()
+        terr = entry.get("error_code")
+        terr_str = str(terr).strip() if terr is not None else ""
+        if tname == "compare_windows":
+            compare_reason = terr_str or None
+            if tstatus == "partial" and terr_str == "difference_within_model_uncertainty":
+                compare_tie_count += 1
+            else:
+                reasons.append(f"compare_windows_trace_not_mae_tie:{tstatus!r}/{terr_str!r}")
+        else:
+            if tstatus != "ok" or terr_str:
+                reasons.append(f"non_ok_tool_trace:{tname}:{tstatus!r}/{terr_str!r}")
+            else:
+                ok_tools_seen.add(tname)
+
+    if compare_tie_count != 1:
+        reasons.append(f"missing_structured_compare_windows_mae_tie_trace:count={compare_tie_count}")
+    missing_req_tools = sorted(_REQUIRED_AGENT_OK_TOOLS - ok_tools_seen)
+    if missing_req_tools:
+        reasons.append(f"missing_required_ok_tools_in_trace:{missing_req_tools}")
+
+    # 6) considered_windows 獨立數值證明：候選 {1, 3}h 皆有完整模型預測與 MAE、與 forecasts 一致，且 |ΔPM2.5| <= max(MAE)
+    ag_forecasts = body.get("forecasts") if isinstance(body.get("forecasts"), list) else []
+    fc_by_h: dict[int, Mapping[str, Any]] = {}
+    for fc in ag_forecasts:
+        if isinstance(fc, Mapping) and isinstance(fc.get("horizon_hours"), int) and not isinstance(fc.get("horizon_hours"), bool):
+            fc_by_h[int(fc["horizon_hours"])] = fc
+
+    ag_windows = body.get("considered_windows") if isinstance(body.get("considered_windows"), list) else []
+    valid_windows: list[tuple[int, float, float]] = []
+    seen_win_h: set[int] = set()
+    for w in ag_windows:
+        if not isinstance(w, Mapping):
+            reasons.append("considered_windows_non_object")
+            continue
+        wh = w.get("horizon_hours")
+        if isinstance(wh, bool) or not isinstance(wh, int) or wh not in _EXPECTED_AGENT_SMOKE_HORIZONS:
+            reasons.append(f"considered_windows_unexpected_horizon:{wh!r}")
+            continue
+        if wh in seen_win_h:
+            reasons.append(f"considered_windows_duplicate_horizon:{wh}h")
+            continue
+        if w.get("is_official_aqi") is not False:
+            reasons.append(f"considered_windows_is_official_aqi_not_false:{wh}h")
+            continue
+        if str(w.get("model_version") or "").strip() != pinned_model_version:
+            reasons.append(f"considered_windows_model_version_mismatch:{wh}h")
+            continue
+        w_pm = w.get("predicted_pm25_ug_m3")
+        w_mae = w.get("mae_ug_m3")
+        if not _is_finite_non_negative_number(w_pm) or not _is_finite_non_negative_number(w_mae):
+            reasons.append(f"considered_windows_invalid_pm25_or_mae:{wh}h")
+            continue
+        w_pm_f = float(w_pm)
+        w_mae_f = float(w_mae)
+        matched_fc = fc_by_h.get(wh)
+        if matched_fc is not None:
+            fc_pm = matched_fc.get("pm25_ug_m3")
+            fc_err = matched_fc.get("error_reference") if isinstance(matched_fc.get("error_reference"), Mapping) else {}
+            fc_mae = fc_err.get("mae_ug_m3")
+            if _is_finite_non_negative_number(fc_pm) and abs(w_pm_f - float(fc_pm)) > 1e-3:
+                reasons.append(f"considered_windows_pm25_mismatch_forecast:{wh}h")
+            if _is_finite_non_negative_number(fc_mae) and abs(w_mae_f - float(fc_mae)) > 1e-3:
+                reasons.append(f"considered_windows_mae_mismatch_forecast:{wh}h")
+        seen_win_h.add(wh)
+        valid_windows.append((wh, w_pm_f, w_mae_f))
+
+    if not _EXPECTED_AGENT_SMOKE_HORIZONS.issubset(seen_win_h) or len(valid_windows) < 2:
+        reasons.append(f"considered_windows_incomplete:{sorted(seen_win_h)}")
+    else:
+        sorted_w = sorted(valid_windows, key=lambda x: x[1])
+        diff = abs(sorted_w[1][1] - sorted_w[0][1])
+        max_mae = max(sorted_w[0][2], sorted_w[1][2])
+        if diff > max_mae + 1e-6:
+            reasons.append(
+                f"considered_windows_diff_exceeds_mae:diff={diff:.4f}>max_mae={max_mae:.4f}"
+            )
+
+    # 7) 縱深防禦（僅比對精確 ASCII 機器錯誤碼，不依賴脆弱中文敘述）：攔截 planner-level request_timeout 等非工具層降級
+    ag_lims = body.get("limitations") if isinstance(body.get("limitations"), list) else []
+    for lim in ag_lims:
+        lim_s = str(lim)
+        for code in _CONSERVATIVE_TIE_FORBIDDEN_ERROR_CODES:
+            if code in lim_s:
+                reasons.append(f"forbidden_degradation_code_in_limitations:{code}")
+
+    return len(reasons) == 0, reasons, compare_reason
+
+
 def _contains_secret_leak(text: str) -> bool:
     return any(pat.search(text) for pat in SECRET_LEAK_PATTERNS)
 
@@ -866,7 +1148,7 @@ def run_w6c_live_ml_smoke(
                 method="POST",
                 path="/api/v1/agent/query",
                 payload={
-                    "query_text": "請問未來 1 小時和 3 小時哪個時段比較適合一般民眾慢跑 1 小時？",
+                    "query_text": "請問未來 1 小時和 3 小時哪個時段比較適合一般民眾慢跑 1 小時？請一併提供活動暴露估算。",
                     "station_id": sid,
                     "city": "臺中市",
                     "population_group": "general",
@@ -971,19 +1253,49 @@ def run_w6c_live_ml_smoke(
                             if _parse_iso_utc(s_item.get("retrieved_at_utc")) is None:
                                 d_ag.append(f"Agent source {s_id} 缺少含時區 retrieved_at_utc")
                 if r_ag.status_code == 200 and ag_status == "ok":
-                    if ag_aqi is None:
-                        d_ag.append(f"Agent 正例缺少 official_aqi（station_id={sid!r}）")
-                    if len(ag_forecasts) < 2:
-                        d_ag.append(f"Agent 正例預期至少 2 筆預測，實測 {len(ag_forecasts)}")
+                    pos_issues = _validate_agent_positive_evidence(
+                        b_ag,
+                        station_id=sid,
+                        pinned_model_version=pinned_model_version,
+                    )
+                    for issue in pos_issues:
+                        d_ag.append(f"Agent 正例缺少必要結構化證據（{issue}）")
+
+                # 依 PR #56 保守安全契約：僅當全部結構化證據同時成立（新鮮 AQI、官方指引 ok、100% 未來暴露估算 ok、
+                # 無 lag_0h 缺漏、tool_trace 僅 compare_windows 具 difference_within_model_uncertainty 且其餘工具全 ok、
+                # 且 considered_windows 數值確實滿足 |ΔPM2.5| <= max(MAE)）時，status='partial' 才視為保守平手通過。
+                ag_exp = b_ag.get("exposure_estimate") if isinstance(b_ag.get("exposure_estimate"), Mapping) else None
+                ag_guid = b_ag.get("official_guidance") if isinstance(b_ag.get("official_guidance"), Mapping) else None
+                ag_interp = b_ag.get("interpreted_request") if isinstance(b_ag.get("interpreted_request"), Mapping) else {}
+                ag_ranking_reliable = ag_interp.get("ranking_reliable")
+                is_valid_conservative_tie = False
+                tie_reject_reasons: list[str] = []
+                compare_windows_reason: str | None = None
+                if r_ag.status_code == 200 and ag_status == "partial":
+                    is_valid_conservative_tie, tie_reject_reasons, compare_windows_reason = (
+                        _evaluate_agent_conservative_tie(
+                            status_code=r_ag.status_code,
+                            body=b_ag,
+                            station_id=sid,
+                            pinned_model_version=pinned_model_version,
+                        )
+                    )
 
                 if d_ag:
                     ag_outcome = "failed"
-                elif r_ag.status_code == 200 and ag_status == "ok" and len(ag_forecasts) >= 2:
+                elif r_ag.status_code == 200 and (
+                    (ag_status == "ok" and len(ag_forecasts) >= 2) or is_valid_conservative_tie
+                ):
                     ag_outcome = "passed"
                     live_agent_passed = True
                 elif r_ag.status_code in {200, 503} and ag_status in {"partial", "unavailable"}:
                     ag_outcome = "degraded"
-                    d_ag.append(f"Agent 因上游新鮮度或資料缺漏安全降級（status={ag_status!r}）")
+                    if tie_reject_reasons:
+                        d_ag.append(
+                            f"Agent 安全降級且不符合 MAE 保守平手結構契約（status={ag_status!r}; reasons={', '.join(tie_reject_reasons)}）"
+                        )
+                    else:
+                        d_ag.append(f"Agent 因上游新鮮度或資料缺漏安全降級（status={ag_status!r}）")
                 else:
                     ag_outcome = "failed"
                     d_ag.append(f"非預期 Agent 回應：HTTP {r_ag.status_code} / status={ag_status!r}")
@@ -1005,6 +1317,12 @@ def run_w6c_live_ml_smoke(
                             "verification_passed": ver.get("passed"),
                             "forecasts_count": len(b_ag.get("forecasts") or []),
                             "tools_called": len(b_ag.get("tool_trace") or []),
+                            "official_guidance_status": ag_guid.get("status") if ag_guid else None,
+                            "exposure_coverage_ratio": ag_exp.get("coverage_ratio") if ag_exp else None,
+                            "exposure_index_ug_h_m3": ag_exp.get("exposure_index_ug_h_m3") if ag_exp else None,
+                            "ranking_reliable": ag_ranking_reliable,
+                            "compare_windows_reason": compare_windows_reason,
+                            "conservative_tie_within_mae": bool(is_valid_conservative_tie),
                         },
                         diagnostics=d_ag,
                     )
