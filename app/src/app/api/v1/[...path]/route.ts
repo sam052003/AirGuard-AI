@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { resolveBackendUpstream, resolveUpstreamAuthConfig } from "@/lib/backendConfig";
+import {
+  resolveBackendUpstream,
+  resolveUpstreamAuthConfig,
+  validateApprovedCanaryUpstreamUrl,
+} from "@/lib/backendConfig";
 
 export const dynamic = "force-dynamic";
 
@@ -175,6 +179,33 @@ async function handleApiFallback(
       traceId,
       { "X-Robots-Tag": "noindex, nofollow" },
     );
+  }
+
+  // Fail-closed：凡設定 Canary Token 或 Vercel Bypass Secret，必須在 fetch() 前通過程式碼鎖定主機白名單驗證；
+  // 任何非核准主機（含本機預設 127.0.0.1、Production API、任意外部 HTTPS、非標準埠、子路徑或含帳密 URL）一律直接拒發密鑰。
+  if (upstreamAuth.hasCanaryToken || upstreamAuth.hasVercelBypassSecret) {
+    const rawConfiguredUrl = (process.env.AIRGUARD_API_BASE_URL || "").trim();
+    const hostCheck = validateApprovedCanaryUpstreamUrl(
+      upstream.usedLocalDefault ? "" : rawConfiguredUrl || upstream.destination,
+    );
+    if (!hostCheck.allowed) {
+      return jsonNoStore(
+        503,
+        {
+          status: "unavailable",
+          reason: hostCheck.reason ?? "disallowed_canary_upstream_host",
+          data_mode: "live",
+          is_synthetic: false,
+          limitations: [
+            hostCheck.message ??
+              "上游目標不在程式碼鎖定之隔離 Canary HTTPS 主機白名單內，已於發送請求前採 fail-closed 拒絕。",
+          ],
+          trace_id: traceId,
+        },
+        traceId,
+        { "X-Robots-Tag": "noindex, nofollow" },
+      );
+    }
   }
 
   const targetUrl = `${upstream.destination}/api/v1/${normalizedPath}${req.nextUrl.search}`;

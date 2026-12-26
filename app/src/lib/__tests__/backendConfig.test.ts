@@ -4,6 +4,7 @@ import {
   LOCAL_DEFAULT_API_BASE_URL,
   resolveBackendUpstream,
   resolveUpstreamAuthConfig,
+  validateApprovedCanaryUpstreamUrl,
 } from "@/lib/backendConfig";
 import { GET as fallbackGet, POST as fallbackPost } from "@/app/api/v1/[...path]/route";
 
@@ -385,5 +386,176 @@ describe("resolveUpstreamAuthConfig (server-only Canary auth contract)", () => {
     expect(badBypass.useRouteHandlerProxy).toBe(true);
     expect(badBypass.reason).toBe("invalid_upstream_auth_config");
     expect(badBypass.message).not.toContain("short_bypass");
+  });
+});
+
+describe("validateApprovedCanaryUpstreamUrl & fail-closed Canary host allowlist (PR #69 R1 P1)", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it("allows only code-pinned isolated Canary HTTPS root URLs", () => {
+    const allowedUrls = [
+      "https://airguard-w3-ml-canary.vercel.app",
+      "https://airguard-w3-ml-canary.vercel.app/",
+      "https://airguard-w3-ml-canary.vercel.app:443",
+      "https://airguard-w3-ml-canary-hu3ylu10l-cwa-weather-project.vercel.app",
+      "https://airguard-w3-ml-canary-hu3ylu10l-cwa-weather-project.vercel.app/",
+    ];
+    for (const url of allowedUrls) {
+      const res = validateApprovedCanaryUpstreamUrl(url);
+      expect(res.allowed, `Should allow approved Canary URL: ${url}`).toBe(true);
+      expect(res.reason).toBeNull();
+    }
+  });
+
+  it("rejects arbitrary external HTTPS, Production API, non-HTTPS, custom ports, subpaths, userinfo, localhost, and private IPs", () => {
+    const disallowedUrls = [
+      "",
+      "not-a-url",
+      "https://attacker.example.com",
+      "https://airguard-w3-ml-canary.vercel.app.attacker.com",
+      "https://evil-airguard-w3-ml-canary.vercel.app",
+      "https://airguard-w3-ml-canary-hu3ylu10l-other-team.vercel.app",
+      "https://air-guard-ai-pm7m.vercel.app",
+      "https://air-guard-ai-mu.vercel.app",
+      "https://air-guard-ai.vercel.app",
+      "https://air-guard-ai-v8rv.vercel.app",
+      "http://airguard-w3-ml-canary.vercel.app",
+      "https://airguard-w3-ml-canary.vercel.app:8443",
+      "https://airguard-w3-ml-canary.vercel.app/custom-prefix",
+      "https://airguard-w3-ml-canary.vercel.app///",
+      "https://user:pass@airguard-w3-ml-canary.vercel.app",
+      "https://airguard-w3-ml-canary.vercel.app?foo=bar",
+      "https://airguard-w3-ml-canary.vercel.app#frag",
+      "http://127.0.0.1:8000",
+      "https://127.0.0.1",
+      "https://localhost",
+      "https://10.0.0.5",
+      "https://192.168.1.10",
+    ];
+    for (const url of disallowedUrls) {
+      const res = validateApprovedCanaryUpstreamUrl(url);
+      expect(res.allowed, `Should reject disallowed Canary URL: ${url}`).toBe(false);
+      expect(res.reason).toBe("disallowed_canary_upstream_host");
+    }
+  });
+
+  it("never sends Canary Token or Vercel Bypass Secret to disallowed upstreams, even if env tries to override allowlist", async () => {
+    const canaryTok = "canary_tok_never_exfiltrate_0123456789abcdef";
+    const bypassSec = "vercel_bypass_never_exfiltrate_9876543210";
+
+    const disallowedTargets = [
+      { label: "arbitrary external HTTPS", url: "https://attacker.example.com", vercel: "1" },
+      { label: "Production Lite API", url: "https://air-guard-ai-pm7m.vercel.app", vercel: "1" },
+      { label: "other Vercel team spoof", url: "https://airguard-w3-ml-canary-abc123456-evil-team.vercel.app", vercel: "1" },
+      { label: "non-HTTPS Canary", url: "http://airguard-w3-ml-canary.vercel.app", vercel: "" },
+      { label: "custom port Canary", url: "https://airguard-w3-ml-canary.vercel.app:8443", vercel: "1" },
+      { label: "subpath Canary", url: "https://airguard-w3-ml-canary.vercel.app/v2", vercel: "1" },
+      { label: "localhost in local dev", url: "http://127.0.0.1:8000", vercel: "" },
+      { label: "private IP in local dev", url: "https://10.0.0.8", vercel: "" },
+      { label: "local default fallback when URL empty", url: "", vercel: "" },
+    ];
+
+    for (const tc of disallowedTargets) {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+
+      if (tc.vercel) {
+        vi.stubEnv("VERCEL", tc.vercel);
+        vi.stubEnv("VERCEL_ENV", "preview");
+      } else {
+        vi.stubEnv("VERCEL", "");
+        vi.stubEnv("VERCEL_ENV", "");
+      }
+      vi.stubEnv("AIRGUARD_API_BASE_URL", tc.url);
+      vi.stubEnv("AIRGUARD_UPSTREAM_CANARY_TOKEN", canaryTok);
+      vi.stubEnv("AIRGUARD_UPSTREAM_VERCEL_BYPASS_SECRET", bypassSec);
+      // 嘗試透過同環境變數覆寫白名單 -> 必須完全無效
+      vi.stubEnv("AIRGUARD_ALLOWED_CANARY_HOSTS", "attacker.example.com,air-guard-ai-pm7m.vercel.app,127.0.0.1");
+
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      const req = new NextRequest("https://airguard-w3-ml-preview.vercel.app/api/v1/health?mode=live");
+      const resp = await fallbackGet(req, { params: Promise.resolve({ path: ["health"] }) });
+
+      expect(fetchSpy, `fetch() must NOT be called for ${tc.label}`).not.toHaveBeenCalled();
+      expect(resp.status, `Expected 503 for ${tc.label}`).toBe(503);
+      expect(resp.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+      const text = await resp.text();
+      expect(text).not.toContain(canaryTok);
+      expect(text).not.toContain(bypassSec);
+      const body = JSON.parse(text);
+      expect(body.reason).toBe("disallowed_canary_upstream_host");
+      expect(body.is_synthetic).toBe(false);
+    }
+  });
+
+  it("allows approved team-scoped Canary deployment host to receive server-side headers while keeping Production Lite and Local Dev unaffected", async () => {
+    // 1) Approved team-scoped Canary deployment host -> sends headers
+    const canaryTok = "canary_tok_approved_host_0123456789abcdef";
+    vi.stubEnv("VERCEL", "1");
+    vi.stubEnv("VERCEL_ENV", "preview");
+    vi.stubEnv("AIRGUARD_API_BASE_URL", "https://airguard-w3-ml-canary-hu3ylu10l-cwa-weather-project.vercel.app");
+    vi.stubEnv("AIRGUARD_UPSTREAM_CANARY_TOKEN", canaryTok);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: "ok", data_mode: "live", is_synthetic: false }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-airguard-data-mode": "live",
+          "x-airguard-canary": "g4-isolated",
+        },
+      }),
+    );
+
+    const reqCanary = new NextRequest("https://airguard-w3-ml-preview.vercel.app/api/v1/health?mode=live");
+    const respCanary = await fallbackGet(reqCanary, { params: Promise.resolve({ path: ["health"] }) });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(respCanary.status).toBe(200);
+    expect(respCanary.headers.get("x-airguard-canary")).toBe("g4-isolated");
+
+    // 2) Production Lite (no Canary auth env vars) -> still forwards cleanly without Canary headers
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    vi.stubEnv("VERCEL", "1");
+    vi.stubEnv("VERCEL_ENV", "production");
+    vi.stubEnv("AIRGUARD_API_BASE_URL", "https://air-guard-ai-pm7m.vercel.app");
+
+    const prodFetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: "ok", data_mode: "live", is_synthetic: false }), {
+        status: 200,
+        headers: { "content-type": "application/json", "x-airguard-data-mode": "live" },
+      }),
+    );
+    const reqProd = new NextRequest("https://air-guard-ai-mu.vercel.app/api/v1/health?mode=live");
+    const respProd = await fallbackGet(reqProd, { params: Promise.resolve({ path: ["health"] }) });
+    expect(prodFetchSpy).toHaveBeenCalledTimes(1);
+    const prodSentHeaders = prodFetchSpy.mock.calls[0][1]?.headers as Record<string, string>;
+    expect(prodSentHeaders["X-AirGuard-Canary-Token"]).toBeUndefined();
+    expect(prodSentHeaders["x-vercel-protection-bypass"]).toBeUndefined();
+    expect(respProd.status).toBe(200);
+
+    // 3) Local Development (no VERCEL, no AIRGUARD_API_BASE_URL, no Canary auth env vars) -> still uses 127.0.0.1:8000
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    vi.stubEnv("VERCEL", "");
+    vi.stubEnv("VERCEL_ENV", "");
+    vi.stubEnv("AIRGUARD_API_BASE_URL", "");
+
+    const localFetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: "ok", data_mode: "synthetic_demo", is_synthetic: true }), {
+        status: 200,
+        headers: { "content-type": "application/json", "x-airguard-data-mode": "synthetic_demo" },
+      }),
+    );
+    const reqLocal = new NextRequest("http://127.0.0.1:3000/api/v1/health?mode=synthetic_demo");
+    const respLocal = await fallbackGet(reqLocal, { params: Promise.resolve({ path: ["health"] }) });
+    expect(localFetchSpy).toHaveBeenCalledWith(
+      "http://127.0.0.1:8000/api/v1/health?mode=synthetic_demo",
+      expect.any(Object),
+    );
+    expect(respLocal.status).toBe(200);
   });
 });

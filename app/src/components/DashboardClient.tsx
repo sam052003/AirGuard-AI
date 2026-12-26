@@ -81,6 +81,7 @@ const BACKEND_CONFIG_ERROR_REASONS = new Set([
   "invalid_production_api_base_url",
   "invalid_api_base_url",
   "invalid_upstream_auth_config",
+  "disallowed_canary_upstream_host",
   "upstream_auth_failed",
   "upstream_auth_redirect_blocked",
 ]);
