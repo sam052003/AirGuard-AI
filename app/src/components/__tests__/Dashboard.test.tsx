@@ -13,6 +13,7 @@ import type {
   ActivityEstimateResponse,
   AgentQueryResponse,
   AqiResponse,
+  DataMode,
   ForecastResponse,
   HealthResponse,
   HistoryResponse,
@@ -100,9 +101,12 @@ vi.mock("@/lib/api", () => ({
     } satisfies ActivityEstimateResponse,
     error: null,
   })),
-  postAgentQuery: vi.fn(async () => ({
+  postAgentQuery: vi.fn(async (payload?: { mode?: DataMode }) => ({
     ok: true,
     httpStatus: 200,
+    offline: false,
+    dataModeHeader: payload?.mode ?? "synthetic_demo",
+    errorMessage: null,
     data: {
       status: "ok",
       planner_mode: "rule_only",
@@ -969,7 +973,7 @@ describe("AgentQueryPanel", () => {
     expect(screen.getByTestId("agent-live-ml-honesty-note")).toHaveTextContent("模型已載入，但本次查詢無法產出可靠未來預測（stale_observations）");
     expect(screen.getByTestId("agent-live-ml-honesty-note")).not.toHaveTextContent("尚未啟用");
 
-    // 4) 跨模式 Header 污染防護：Live 模式收到 X-AirGuard-Data-Mode=synthetic_demo 必拒絕顯示
+    // 4) 跨模式 Header 污染防護：Live 模式收到 X-AirGuard-Data-Mode=synthetic_demo 必拒絕顯示且清除先前合法回覆
     mockedPostAgent.mockResolvedValueOnce({
       httpStatus: 200,
       offline: false,
@@ -998,6 +1002,8 @@ describe("AgentQueryPanel", () => {
     await waitFor(() => {
       expect(screen.getByRole("alert")).toHaveTextContent("跨模式污染");
     });
+    expect(screen.queryByTestId("agent-response-card")).not.toBeInTheDocument();
+    expect(screen.queryByText(/官方現況正常，但資料過期無法預測/)).not.toBeInTheDocument();
 
     // 5) needs_input 族群未指定時提供一鍵補充條件按鈕
     const onPopChange = vi.fn();
@@ -1041,6 +1047,274 @@ describe("AgentQueryPanel", () => {
     });
     fireEvent.click(screen.getByTestId("agent-clarify-sensitive"));
     expect(onPopChange).toHaveBeenCalledWith("sensitive");
+  });
+
+  it("PR #68 R1 P1: fails closed on missing, empty, unknown, or mismatched X-AirGuard-Data-Mode headers and clears previous valid response", async () => {
+    const mockedPostAgent = vi.mocked(postAgentQuery);
+    mockedPostAgent.mockClear();
+
+    const makeMockPayload = (recommendation: string, stationId = "32", traceId = "trace-valid"): AgentQueryResponse => ({
+      status: "ok",
+      planner_mode: "rule_only",
+      interpreted_request: { station_id: stationId, population_group: "general", requested_horizons: [] },
+      official_aqi: {
+        station_id: stationId,
+        station_name: stationId === "32" ? "西屯" : "大里",
+        official_aqi: 52,
+        aqi_category: "普通",
+        published_at_utc: "2026-12-26T08:00:00+00:00",
+        is_cached: false,
+        freshness_status: "current",
+        source_id: "AQX_P_432",
+      },
+      official_guidance: null,
+      forecasts: [],
+      considered_windows: [],
+      exposure_estimate: null,
+      recommendation,
+      clarification_prompts: [],
+      sources: [],
+      limitations: [],
+      tool_trace: [{ step: 1, tool_name: "get_official_aqi", status: "ok", elapsed_ms: 5.0 }],
+      verification: { passed: true, checks_run: ["a"], violations: [] },
+      generated_at: "2026-12-26T08:05:00+00:00",
+      trace_id: traceId,
+    });
+
+    const { rerender } = render(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="live"
+        scenario="normal"
+        modelBundleReady={false}
+      />,
+    );
+
+    const invalidCases: Array<{
+      label: string;
+      header: string | null | undefined;
+      expectedAlertText: string;
+    }> = [
+      { label: "undefined header", header: undefined, expectedAlertText: "缺少合法的 X-AirGuard-Data-Mode" },
+      { label: "null header", header: null, expectedAlertText: "缺少合法的 X-AirGuard-Data-Mode" },
+      { label: "empty header", header: "", expectedAlertText: "缺少合法的 X-AirGuard-Data-Mode" },
+      { label: "whitespace header", header: "   ", expectedAlertText: "缺少合法的 X-AirGuard-Data-Mode" },
+      { label: "unknown header", header: "staging", expectedAlertText: "不受信任" },
+      { label: "mismatched mode header", header: "synthetic_demo", expectedAlertText: "不符或不受信任" },
+    ];
+
+    for (const tc of invalidCases) {
+      // 先取得一筆合法 Live 回覆並展開 Tool Trace，確認畫面確實顯示舊資料
+      mockedPostAgent.mockResolvedValueOnce({
+        httpStatus: 200,
+        offline: false,
+        dataModeHeader: "live",
+        errorMessage: null,
+        data: makeMockPayload(`先前合法回覆-${tc.label}`, "32", `trace-ok-${tc.label}`),
+      });
+      fireEvent.click(screen.getByTestId("agent-submit-btn"));
+      await waitFor(() => {
+        expect(screen.getByTestId("agent-recommendation-summary")).toHaveTextContent(`先前合法回覆-${tc.label}`);
+      });
+
+      // 緊接著收到不合法／缺失 Header -> 必須 fail-closed 拒絕，且完全清除先前的回答卡
+      mockedPostAgent.mockResolvedValueOnce({
+        httpStatus: 200,
+        offline: false,
+        dataModeHeader: tc.header,
+        errorMessage: null,
+        data: makeMockPayload(`不應顯示-${tc.label}`, "32", `trace-bad-${tc.label}`),
+      });
+      fireEvent.click(screen.getByTestId("agent-submit-btn"));
+      await waitFor(() => {
+        expect(screen.getByRole("alert")).toHaveTextContent(tc.expectedAlertText);
+      });
+      expect(screen.queryByTestId("agent-response-card")).not.toBeInTheDocument();
+      expect(screen.queryByText(new RegExp(`先前合法回覆-${tc.label}`))).not.toBeInTheDocument();
+      expect(screen.queryByText(new RegExp(`不應顯示-${tc.label}`))).not.toBeInTheDocument();
+    }
+
+    // 驗證跨測站回覆同樣拒絕並清除先前的合法回答
+    mockedPostAgent.mockResolvedValueOnce({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "live",
+      errorMessage: null,
+      data: makeMockPayload("西屯合法回答-待清除", "32", "trace-st32-ok"),
+    });
+    fireEvent.click(screen.getByTestId("agent-submit-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("agent-recommendation-summary")).toHaveTextContent("西屯合法回答-待清除");
+    });
+
+    mockedPostAgent.mockResolvedValueOnce({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "live",
+      errorMessage: null,
+      data: makeMockPayload("錯誤大里站回答", "30", "trace-st30-bad"),
+    });
+    fireEvent.click(screen.getByTestId("agent-submit-btn"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("測站與目前選取測站不一致");
+    });
+    expect(screen.queryByTestId("agent-response-card")).not.toBeInTheDocument();
+    expect(screen.queryByText(/西屯合法回答-待清除/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/錯誤大里站回答/)).not.toBeInTheDocument();
+
+    // 切換至 synthetic_demo 模式：僅接受 X-AirGuard-Data-Mode=synthetic_demo，拒絕 live
+    rerender(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="synthetic_demo"
+        scenario="normal"
+        modelBundleReady={true}
+      />,
+    );
+    mockedPostAgent.mockResolvedValueOnce({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "synthetic_demo",
+      errorMessage: null,
+      data: makeMockPayload("合法合成示範回覆", "32", "trace-synth-ok"),
+    });
+    fireEvent.click(screen.getByTestId("agent-submit-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("agent-recommendation-summary")).toHaveTextContent("合法合成示範回覆");
+    });
+
+    mockedPostAgent.mockResolvedValueOnce({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "live",
+      errorMessage: null,
+      data: makeMockPayload("跨模式 Live 滲入合成模式", "32", "trace-live-into-synth"),
+    });
+    fireEvent.click(screen.getByTestId("agent-submit-btn"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("跨模式污染");
+    });
+    expect(screen.queryByTestId("agent-response-card")).not.toBeInTheDocument();
+    expect(screen.queryByText(/合法合成示範回覆/)).not.toBeInTheDocument();
+  });
+
+  it("PR #68 R1 P1: truthfully distinguishes tri-state modelBundleReady (true, false, null, undefined) in Live Mode", async () => {
+    const mockedPostAgent = vi.mocked(postAgentQuery);
+    mockedPostAgent.mockClear();
+
+    const makeFutureDegradedLiveResponse = (errorCode: string, traceId: string) => ({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "live" as const,
+      errorMessage: null,
+      data: {
+        status: "partial" as const,
+        planner_mode: "rule_only" as const,
+        interpreted_request: { station_id: "32", population_group: "general", requested_horizons: [1, 3] },
+        official_aqi: {
+          station_id: "32",
+          station_name: "西屯",
+          official_aqi: 55,
+          aqi_category: "普通",
+          published_at_utc: "2026-12-26T08:00:00+00:00",
+          is_cached: false,
+          freshness_status: "current",
+          source_id: "AQX_P_432" as const,
+        },
+        official_guidance: null,
+        forecasts: [],
+        considered_windows: [],
+        exposure_estimate: null,
+        recommendation: "僅有官方即時觀測。",
+        clarification_prompts: [],
+        sources: [],
+        limitations: [],
+        tool_trace: [
+          { step: 1, tool_name: "forecast_pm25", status: "unavailable", error_code: errorCode, elapsed_ms: 4.0 },
+        ],
+        verification: { passed: true, checks_run: ["a"], violations: [] },
+        generated_at: "2026-12-26T08:05:00+00:00",
+        trace_id: traceId,
+      },
+    });
+
+    // 1) modelBundleReady = undefined -> 空狀態與回覆皆不可宣稱已部署或尚未部署
+    const { rerender } = render(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="live"
+        scenario="normal"
+        modelBundleReady={undefined}
+      />,
+    );
+    expect(screen.getByTestId("agent-empty-state")).not.toHaveTextContent("尚未部署");
+
+    mockedPostAgent.mockResolvedValueOnce(makeFutureDegradedLiveResponse("forecast_unavailable", "trace-tristate-undef"));
+    fireEvent.click(screen.getByTestId("task-card-window"));
+    await waitFor(() => {
+      expect(screen.getByTestId("agent-live-ml-honesty-note")).toBeInTheDocument();
+    });
+    const undefNote = screen.getByTestId("agent-live-ml-honesty-note");
+    expect(undefNote).toHaveTextContent("目前無法確認 W3 模型就緒狀態");
+    expect(undefNote).toHaveTextContent("forecast_unavailable");
+    expect(undefNote).not.toHaveTextContent("尚未啟用");
+    expect(undefNote).not.toHaveTextContent("尚未部署");
+    expect(undefNote).not.toHaveTextContent("模型已載入");
+
+    // 2) modelBundleReady = null -> 同樣維持中立未知狀態，不宣稱已部署或尚未部署
+    rerender(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="live"
+        scenario="normal"
+        modelBundleReady={null}
+      />,
+    );
+    const nullNote = screen.getByTestId("agent-live-ml-honesty-note");
+    expect(nullNote).toHaveTextContent("目前無法確認 W3 模型就緒狀態");
+    expect(nullNote).not.toHaveTextContent("尚未啟用");
+    expect(nullNote).not.toHaveTextContent("尚未部署");
+    expect(nullNote).not.toHaveTextContent("模型已載入");
+
+    // 3) modelBundleReady = true -> 明確區分為模型已載入之資料／推論降級
+    rerender(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="live"
+        scenario="normal"
+        modelBundleReady={true}
+      />,
+    );
+    const trueNote = screen.getByTestId("agent-live-ml-honesty-note");
+    expect(trueNote).toHaveTextContent("模型已載入，但本次查詢無法產出可靠未來預測（forecast_unavailable）");
+    expect(trueNote).not.toHaveTextContent("尚未啟用");
+    expect(trueNote).not.toHaveTextContent("無法確認");
+
+    // 4) modelBundleReady = false -> 明確告知真實 W3 模型尚未啟用
+    rerender(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="live"
+        scenario="normal"
+        modelBundleReady={false}
+      />,
+    );
+    const falseNote = screen.getByTestId("agent-live-ml-honesty-note");
+    expect(falseNote).toHaveTextContent("真實 W3 1／3／6h 模型或即時逐時持久化尚未啟用");
+    expect(falseNote).not.toHaveTextContent("模型已載入");
+    expect(falseNote).not.toHaveTextContent("無法確認");
   });
 });
 

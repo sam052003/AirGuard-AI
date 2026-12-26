@@ -303,11 +303,16 @@ function makeActivity(stationId: string, mode: DataMode, expVal: number | null):
   };
 }
 
-function makeAgentResponse(stationId: string, populationGroup: string): ApiResult<AgentQueryResponse> {
+function makeAgentResponse(
+  stationId: string,
+  populationGroup: string,
+  mode: DataMode = "live",
+): ApiResult<AgentQueryResponse> {
   return {
     httpStatus: 200,
     offline: false,
     aborted: false,
+    dataModeHeader: mode,
     errorMessage: null,
     data: {
       status: "ok",
@@ -370,8 +375,8 @@ describe("Agent-first Navigation, Live-first Default, Fail-Closed Degradation & 
       makeActivity(payload.station_id, payload.mode, null),
     );
     mockPostAgentQuery.mockImplementation(
-      async (payload: { station_id: string; population_group: string }) =>
-        makeAgentResponse(payload.station_id, payload.population_group),
+      async (payload: { station_id: string; population_group: string; mode: DataMode }) =>
+        makeAgentResponse(payload.station_id, payload.population_group, payload.mode),
     );
 
     render(<DashboardClient />);
@@ -739,6 +744,7 @@ describe("Agent-first Navigation, Live-first Default, Fail-Closed Degradation & 
         httpStatus: 200,
         offline: false,
         aborted: false,
+        dataModeHeader: "synthetic_demo",
         errorMessage: null,
         data: {
           status: "ok",
@@ -778,8 +784,9 @@ describe("Agent-first Navigation, Live-first Default, Fail-Closed Degradation & 
     mockPostActivityEstimate.mockImplementation(async (p: { station_id: string; mode: DataMode }) =>
       makeActivity(p.station_id, p.mode, null),
     );
-    mockPostAgentQuery.mockImplementation(async (p: { station_id: string; population_group: string }) =>
-      makeAgentResponse(p.station_id, p.population_group),
+    mockPostAgentQuery.mockImplementation(
+      async (p: { station_id: string; population_group: string; mode: DataMode }) =>
+        makeAgentResponse(p.station_id, p.population_group, p.mode),
     );
 
     render(<DashboardClient />);

@@ -39,7 +39,7 @@ interface AgentQueryPanelProps {
   stations?: StationItem[];
   aqiResponse?: AqiResponse | null;
   forecastResponse?: ForecastResponse | null;
-  modelBundleReady?: boolean;
+  modelBundleReady?: boolean | null;
   onSelectStation?: (stationId: string) => void;
   onPopulationChange?: (group: PopulationGroup) => void;
   onNavigateTab?: (tab: WorkspaceTab) => void;
@@ -192,21 +192,35 @@ export function AgentQueryPanel({
       return;
     }
     if (res.data) {
-      if (
-        res.dataModeHeader &&
+      const isValidDataModeHeader =
         (res.dataModeHeader === "live" || res.dataModeHeader === "synthetic_demo") &&
-        res.dataModeHeader !== mode
-      ) {
-        setErrorMsg("後端回覆之資料模式標頭與目前模式不一致，已拒絕顯示以防跨模式污染。");
+        res.dataModeHeader === mode;
+      if (!isValidDataModeHeader) {
+        setResponse(null);
+        setResponseContextKey("");
+        setShowTrace(false);
+        setErrorMsg(
+          res.dataModeHeader && res.dataModeHeader.trim().length > 0
+            ? `後端回覆之 X-AirGuard-Data-Mode 標頭（${res.dataModeHeader}）與目前模式（${mode}）不符或不受信任，已拒絕顯示以防跨模式污染。`
+            : "後端回覆缺少合法的 X-AirGuard-Data-Mode 標頭，已採 fail-closed 拒絕顯示以防跨模式污染。",
+        );
         return;
       }
+      const interpretedStationId =
+        typeof res.data.interpreted_request?.station_id === "string"
+          ? res.data.interpreted_request.station_id
+          : undefined;
       const mismatchedStations = [
+        interpretedStationId,
         res.data.official_aqi?.station_id,
         res.data.exposure_estimate?.station_id,
         ...(res.data.forecasts || []).map((f) => f.station_id),
       ].filter((sid): sid is string => Boolean(sid) && sid !== stationId);
       if (mismatchedStations.length > 0) {
-        setErrorMsg("後端回覆之測站與目前選取測站不一致，已拒絕顯示。");
+        setResponse(null);
+        setResponseContextKey("");
+        setShowTrace(false);
+        setErrorMsg("後端回覆之測站與目前選取測站不一致，已拒絕顯示並清除先前結果。");
         return;
       }
       setResponse(res.data);
@@ -302,7 +316,11 @@ export function AgentQueryPanel({
       ? requestedHorizons.length > 0
       : Boolean(forecastTraceEntry) || (activeTaskId !== "air" && activeTaskId !== "sensitive");
 
-  const liveMlCalloutKind: "model_not_deployed" | "runtime_or_data_unavailable" | null =
+  const liveMlCalloutKind:
+    | "model_not_deployed"
+    | "runtime_or_data_unavailable"
+    | "model_status_unknown"
+    | null =
     safeResponse !== null &&
     mode === "live" &&
     safeResponse.status !== "out_of_horizon" &&
@@ -313,7 +331,7 @@ export function AgentQueryPanel({
         : queryRequestedFuture
           ? modelBundleReady === true
             ? "runtime_or_data_unavailable"
-            : "model_not_deployed"
+            : "model_status_unknown"
           : null
       : null;
 
@@ -621,7 +639,7 @@ export function AgentQueryPanel({
                     {" "}
                     真實 W3 1／3／6h 模型或即時逐時持久化尚未啟用，絕不以合成資料或現況濃度編造未來預測、道路路線或醫療診斷。
                   </p>
-                ) : (
+                ) : liveMlCalloutKind === "runtime_or_data_unavailable" ? (
                   <p>
                     <strong className="font-semibold">
                       模型已載入，但本次查詢無法產出可靠未來預測
@@ -629,6 +647,15 @@ export function AgentQueryPanel({
                     </strong>
                     {" "}
                     系統已依新鮮度與資料完整性規則安全降級，絕不以現況或過期觀測冒充未來濃度。
+                  </p>
+                ) : (
+                  <p>
+                    <strong className="font-semibold">
+                      目前無法確認 W3 模型就緒狀態，本次查詢無法產出可靠未來預測
+                      {forecastErrorCode ? `（${forecastErrorCode}）` : ""}。
+                    </strong>
+                    {" "}
+                    系統健康檢查尚未完成或暫時不可用，本次僅依已驗證官方即時觀測評估，絕不以合成資料或現況濃度冒充未來預測。
                   </p>
                 )}
               </div>
