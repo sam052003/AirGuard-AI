@@ -28,7 +28,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install local AirGuard package with locked W1-W5 + ML constraints
@@ -54,7 +54,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Python 3.12
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install AirGuard [ml-cpu] in clean isolated venv (xgboost-cpu==3.2.0, zero NVIDIA CUDA wheels)
@@ -113,7 +113,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Python 3.12
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install AirGuard with locked CPU-only [ml-cpu,postgres] target runtime constraints and isolated G3 setup PyNaCl
