@@ -57,11 +57,29 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Install default root pyproject.toml in clean isolated venv (CPU-only ML + Postgres, zero NVIDIA CUDA wheels)
+      - name: Install default root pyproject.toml WITHOUT lockfile (mirrors real Vercel builder) and verify exact pinned ML versions
         run: |
           python -m venv /tmp/airguard-ml-cpu-venv
           /tmp/airguard-ml-cpu-venv/bin/python -m pip install --upgrade pip
-          /tmp/airguard-ml-cpu-venv/bin/python -m pip install -c requirements.lock.txt --no-cache-dir -e "."
+          /tmp/airguard-ml-cpu-venv/bin/python -m pip install --no-cache-dir -e "."
+          /tmp/airguard-ml-cpu-venv/bin/python - <<'PY'
+          import importlib.metadata as md, json
+          expected = {
+              "scikit-learn": "1.7.2",
+              "xgboost-cpu": "3.2.0",
+              "numpy": "2.4.4",
+              "scipy": "1.17.1",
+              "joblib": "1.5.3",
+              "threadpoolctl": "3.8.0",
+              "psycopg": "3.3.6",
+          }
+          actual = {k: md.version(k) for k in expected}
+          assert actual == expected, f"Pinned Production ML version drift detected: {actual} != {expected}"
+          installed_names = {d.metadata["Name"].lower() for d in md.distributions() if d.metadata and d.metadata.get("Name")}
+          assert not any(n.startswith("nvidia-") for n in installed_names), f"Forbidden NVIDIA package installed: {installed_names}"
+          assert "xgboost" not in installed_names, "Forbidden GPU xgboost installed on Linux"
+          print(json.dumps({"vercel_mirror_exact_pins_ok": True, "versions": actual}))
+          PY
       - name: Verify root api.index:app cold-start (zero eager ML imports, zero Runtime Import Error) and Lite API safety when ML disabled
         run: |
           /tmp/airguard-ml-cpu-venv/bin/python - <<'PY'

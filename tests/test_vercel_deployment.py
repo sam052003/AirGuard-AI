@@ -365,6 +365,50 @@ class VercelDeploymentTests(unittest.TestCase):
             self.assertEqual(r_demo.status_code, 200)
             self.assertTrue(r_demo.json()["is_synthetic"])
 
+    def test_production_ml_dependencies_exact_pinned_to_verified_canary_and_lockfile(self):
+        """防版本漂移回歸（防止 Vercel 無 lockfile 建置漂移至 scikit-learn 1.10 / xgboost-cpu 3.5 造成 model_runtime_incompatible）：
+        根目錄 pyproject.toml [project].dependencies 所有正式依賴必須使用精確 `==` 鎖版，且與已驗證 Canary 基準完全一致。
+        """
+        pyproject = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
+        canary_pyproject = tomllib.loads((REPO_ROOT / "canary" / "pyproject.toml").read_text(encoding="utf-8"))
+
+        root_deps = [str(d).strip() for d in pyproject.get("project", {}).get("dependencies", [])]
+        canary_deps = [str(d).strip() for d in canary_pyproject.get("project", {}).get("dependencies", [])]
+
+        # 1) 所有正式根目錄依賴均須採精確 `==` 鎖定，禁止開放範圍 `>=` / `~=` / `<`（避免 Vercel 漂移）
+        for spec in root_deps:
+            base = spec.split(";", 1)[0].strip()
+            self.assertIn("==", base, f"正式 Production 依賴必須精確鎖版（==），禁止開放範圍：{spec!r}")
+            self.assertNotIn(">=", base, f"禁止開放下界（>=）：{spec!r}")
+            self.assertNotIn("~=", base, f"禁止模糊版本（~=）：{spec!r}")
+
+        # 2) 精確核對與已驗證 Canary Linux Python 3.12 基準一致之關鍵 ML / DB 版本
+        required_exact_specs = (
+            "scikit-learn==1.7.2",
+            "joblib==1.5.3",
+            "threadpoolctl==3.8.0",
+            "psycopg[binary]==3.3.6",
+            "numpy==2.4.4; python_version >= '3.11'",
+            "scipy==1.17.1; python_version >= '3.11'",
+            "xgboost-cpu==3.2.0; platform_system == 'Linux'",
+            "xgboost==3.2.0; platform_system != 'Linux'",
+        )
+        for req_spec in required_exact_specs:
+            self.assertIn(req_spec, root_deps, f"根目錄 pyproject.toml 缺少已驗證精確鎖版：{req_spec!r}")
+
+        # 3) 交叉驗證 Canary 基準亦使用相同之 scikit-learn / xgboost-cpu / numpy / scipy / joblib / psycopg 版本
+        for shared_pin in (
+            "scikit-learn==1.7.2",
+            "joblib==1.5.3",
+            "threadpoolctl==3.8.0",
+            "psycopg[binary]==3.3.6",
+            "numpy==2.4.4",
+            "scipy==1.17.1",
+            "xgboost-cpu==3.2.0; platform_system == 'Linux'",
+            "xgboost==3.2.0; platform_system != 'Linux'",
+        ):
+            self.assertIn(shared_pin, canary_deps, f"Canary 基準應包含對應版本：{shared_pin!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
