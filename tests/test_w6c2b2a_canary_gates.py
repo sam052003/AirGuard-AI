@@ -711,18 +711,22 @@ class TestW6c2b2aCanaryManifestAndTemplates(unittest.TestCase):
     def test_pyproject_lite_default_preserved_and_polluted_rejected(self) -> None:
         real_check = check_pyproject_default_dependencies_lite()
         self.assertTrue(real_check["lite_default_preserved"], msg=real_check)
+        self.assertTrue(real_check["cpu_only_production_safe"], msg=real_check)
+        self.assertTrue(real_check["has_linux_xgboost_cpu"], msg=real_check)
         self.assertEqual(real_check["forbidden_heavy_deps_found"], [])
 
         with tempfile.TemporaryDirectory() as tmp:
             bad_toml = Path(tmp) / "pyproject.toml"
             bad_toml.write_text(
-                '[project]\nname = "x"\ndependencies = ["fastapi>=0.115.0", "xgboost-cpu>=3.1.0", "psycopg>=3.2.0"]\n',
+                '[project]\nname = "x"\ndependencies = ["fastapi>=0.115.0", "xgboost>=3.1.0", "nvidia-nccl-cu12==2.32.7", "PyNaCl==1.6.2"]\n',
                 encoding="utf-8",
             )
             bad_check = check_pyproject_default_dependencies_lite(bad_toml)
             self.assertFalse(bad_check["lite_default_preserved"])
-            self.assertIn("xgboost-cpu", bad_check["forbidden_heavy_deps_found"])
-            self.assertIn("psycopg", bad_check["forbidden_heavy_deps_found"])
+            self.assertFalse(bad_check["cpu_only_production_safe"])
+            self.assertIn("xgboost(unguarded_linux_cuda)", bad_check["forbidden_heavy_deps_found"])
+            self.assertIn("nvidia-nccl-cu12", bad_check["forbidden_heavy_deps_found"])
+            self.assertIn("pynacl", bad_check["forbidden_heavy_deps_found"])
 
     def test_canary_lock_audit_rejects_empty_missing_required_and_linux_gpu_wheels(self) -> None:
         """修正 4 回歸：空清單、缺 xgboost-cpu、缺 psycopg-binary 或含 Linux nvidia-* 皆必回 audit_passed=False。"""

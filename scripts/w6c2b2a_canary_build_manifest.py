@@ -126,7 +126,7 @@ def expected_canary_packages_for_platform(
 
 
 def check_pyproject_default_dependencies_lite(pyproject_path: Path | None = None) -> dict[str, Any]:
-    """確保 pyproject.toml 預設 [project].dependencies 維持 Lite，避免合併後自動破壞既有 Vercel Lite Production。"""
+    """確保根目錄 pyproject.toml 嚴守無 GPU CUDA／無 PyNaCl 契約（僅允許 Lite 或已驗證之 Linux CPU-only ML + Postgres）。"""
     p = pyproject_path or (REPO_ROOT / "pyproject.toml")
     text = p.read_text(encoding="utf-8")
     try:
@@ -151,14 +151,25 @@ def check_pyproject_default_dependencies_lite(pyproject_path: Path | None = None
 
     violations: list[str] = []
     parsed_names: list[str] = []
+    has_linux_xgb_cpu = False
     for spec in default_deps:
-        pkg = re.split(r"[<>=!~;\[\s]", str(spec), maxsplit=1)[0].strip().lower().replace("_", "-")
+        spec_str = str(spec).strip()
+        spec_low = spec_str.lower().replace("_", "-")
+        pkg = re.split(r"[<>=!~;\[\s]", spec_str, maxsplit=1)[0].strip().lower().replace("_", "-")
         parsed_names.append(pkg)
-        if pkg in FORBIDDEN_LITE_DEFAULT_DEPS or pkg.startswith("nvidia-"):
+        if pkg.startswith("nvidia-") or pkg == "pynacl":
             violations.append(pkg)
+        elif pkg == "xgboost":
+            if "platform-system != 'linux'" not in spec_low and 'platform-system != "linux"' not in spec_low:
+                violations.append("xgboost(unguarded_linux_cuda)")
+        elif pkg == "xgboost-cpu":
+            if "platform-system == 'linux'" in spec_low or 'platform-system == "linux"' in spec_low:
+                has_linux_xgb_cpu = True
 
     return {
         "lite_default_preserved": len(violations) == 0,
+        "cpu_only_production_safe": len(violations) == 0,
+        "has_linux_xgboost_cpu": has_linux_xgb_cpu,
         "default_dependencies": parsed_names,
         "forbidden_heavy_deps_found": violations,
     }
