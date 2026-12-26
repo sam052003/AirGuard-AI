@@ -981,6 +981,160 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
             self.assertIn("deterministic SLA", doc_text, msg=doc_rel)
             self.assertNotIn("外部確定性排程器", doc_text, msg=doc_rel)
 
+    def test_deployable_cloudflare_worker_package_and_4way_schedule_crosscheck(self) -> None:
+        """G3 Cloudflare Workers Free 可部署套件安全契約與四向交叉驗收工具（正／負例）。"""
+        from scripts.w6_realml_g3_schedule_crosscheck import evaluate_external_schedule_crosscheck
+
+        cf_dir = REPO_ROOT / "infra" / "cloudflare-g3-cron"
+        wrangler_text = (cf_dir / "wrangler.toml").read_text(encoding="utf-8")
+        worker_text = (cf_dir / "src" / "worker.js").read_text(encoding="utf-8")
+        readme_text = (cf_dir / "README.md").read_text(encoding="utf-8")
+
+        # 1) wrangler.toml 安全與錯峰 :35 UTC 契約
+        self.assertIn('name = "airguard-g3-hourly-cron-trigger"', wrangler_text)
+        self.assertIn('main = "src/worker.js"', wrangler_text)
+        self.assertIn("workers_dev = false", wrangler_text)
+        self.assertIn("preview_urls = false", wrangler_text)
+        self.assertIn("enabled = true", wrangler_text)
+        self.assertIn('crons = ["35 * * * *"]', wrangler_text)
+        self.assertNotIn('27 * * * *', wrangler_text.split("[triggers]")[1])
+        self.assertNotIn("account_id", wrangler_text)
+        self.assertNotIn("github_pat_", wrangler_text)
+
+        # 2) worker.js 與 README 契約
+        self.assertIn('export const APPROVED_OWNER = "sam052003";', worker_text)
+        self.assertIn('export const APPROVED_REPO = "AirGuard-AI";', worker_text)
+        self.assertIn('export const APPROVED_WORKFLOW_FILE = "w6-realml-g3-hourly-collector-cron.yml";', worker_text)
+        self.assertIn('export const RECOMMENDED_CRON = "35 * * * *";', worker_text)
+        self.assertIn("status: 405", worker_text)
+        self.assertIn("trigger_source_verified: false", worker_text)
+        self.assertNotIn("github_pat_", worker_text)
+        self.assertIn("wrangler secret put GITHUB_WORKFLOW_DISPATCH_TOKEN", readme_text)
+        self.assertIn("Actions", readme_text)
+        self.assertIn("非完全 deterministic SLA", readme_text)
+        self.assertIn("35 * * * *", readme_text)
+
+        # 3) 四向交叉驗收工具正例與負例
+        def _neon_ok(hour_utc: str, *, lag_h: float = 0.6, conflicts: int = 0, dedup: int = 0) -> dict[str, Any]:
+            return {
+                "ingestion_status": "passed",
+                "ml_history_ready": True,
+                "all_stations_42_features_ready": True,
+                "forward_fill_used": False,
+                "missing_filled_with_zero": False,
+                "inserted": 6,
+                "deduplicated": dedup,
+                "conflicting_redeliveries": conflicts,
+                "per_station": {
+                    sid: {
+                        "latest_valid_observed_at_utc": hour_utc,
+                        "freshness_lag_hours": lag_h,
+                        "feature_readiness_status": "ready_full_lags",
+                    }
+                    for sid in TAICHUNG_6_STATION_IDS
+                },
+            }
+
+        cf_3h = [
+            {"scheduled_time_utc": "2026-12-26T08:35:00Z", "cron": "35 * * * *", "http_status": 204},
+            {"scheduled_time_utc": "2026-12-26T09:35:00Z", "cron": "35 * * * *", "http_status": 204},
+            {"scheduled_time_utc": "2026-12-26T10:35:00Z", "cron": "35 * * * *", "http_status": 204},
+        ]
+        gh_3h = [
+            {"run_id": "101", "event": "workflow_dispatch", "created_at": "2026-12-26T08:35:04Z", "actor": "sam052003", "conclusion": "success", "trigger_source_claimed": "external_cron"},
+            {"run_id": "102", "event": "workflow_dispatch", "created_at": "2026-12-26T09:35:03Z", "actor": "sam052003", "conclusion": "success", "trigger_source_claimed": "external_cron"},
+            {"run_id": "103", "event": "workflow_dispatch", "created_at": "2026-12-26T10:35:05Z", "actor": "sam052003", "conclusion": "success", "trigger_source_claimed": "external_cron"},
+        ]
+        neon_3h = {
+            "101": _neon_ok("2026-12-26T08:00:00+00:00", lag_h=0.59, dedup=0),
+            "102": _neon_ok("2026-12-26T09:00:00+00:00", lag_h=0.60, dedup=6),
+            "103": _neon_ok("2026-12-26T10:00:00+00:00", lag_h=0.61, dedup=0),
+        }
+
+        rep_ok = evaluate_external_schedule_crosscheck(
+            cloudflare_events=cf_3h,
+            github_runs=gh_3h,
+            neon_verdicts_by_run_id=neon_3h,
+        )
+        self.assertEqual(rep_ok["overall_status"], "passed")
+        self.assertTrue(rep_ok["external_schedule_verified"])
+        self.assertTrue(rep_ok["trigger_source_input_is_untrusted"])
+        self.assertTrue(rep_ok["cloudflare_best_effort_no_deterministic_sla"])
+        self.assertEqual(rep_ok["max_consecutive_verified_hours"], 3)
+
+        # 負例 A：僅有 GitHub trigger_source=external_cron、缺少 Cloudflare Scheduled Event 紀錄 -> 必須 failed
+        rep_no_cf = evaluate_external_schedule_crosscheck(
+            cloudflare_events=[],
+            github_runs=gh_3h,
+            neon_verdicts_by_run_id=neon_3h,
+        )
+        self.assertEqual(rep_no_cf["overall_status"], "failed")
+        self.assertFalse(rep_no_cf["external_schedule_verified"])
+
+        # 負例 B：僅連續 2 小時（不足 3 小時）-> 必須 failed
+        rep_2h = evaluate_external_schedule_crosscheck(
+            cloudflare_events=cf_3h[:2],
+            github_runs=gh_3h[:2],
+            neon_verdicts_by_run_id=neon_3h,
+        )
+        self.assertEqual(rep_2h["overall_status"], "failed")
+        self.assertEqual(rep_2h["max_consecutive_verified_hours"], 2)
+
+        # 負例 C：中間斷層 1 小時（08:35, 09:35, 11:35）-> 連續數僅 2 -> 必須 failed
+        cf_gap = [
+            cf_3h[0],
+            cf_3h[1],
+            {"scheduled_time_utc": "2026-12-26T11:35:00Z", "cron": "35 * * * *", "http_status": 204},
+        ]
+        gh_gap = [
+            gh_3h[0],
+            gh_3h[1],
+            {"run_id": "104", "event": "workflow_dispatch", "created_at": "2026-12-26T11:35:04Z", "actor": "sam052003", "conclusion": "success"},
+        ]
+        neon_gap = {**neon_3h, "104": _neon_ok("2026-12-26T11:00:00+00:00")}
+        rep_gap = evaluate_external_schedule_crosscheck(
+            cloudflare_events=cf_gap,
+            github_runs=gh_gap,
+            neon_verdicts_by_run_id=neon_gap,
+        )
+        self.assertEqual(rep_gap["overall_status"], "failed")
+        self.assertEqual(rep_gap["max_consecutive_verified_hours"], 2)
+
+        # 負例 D：其中 1 小時 Neon 新鮮度 > 2.0h 或有資料衝突 -> 必須 failed
+        for bad_label, bad_neon in (
+            ("stale_neon", {**neon_3h, "102": _neon_ok("2026-12-26T09:00:00+00:00", lag_h=2.5)}),
+            ("conflict_neon", {**neon_3h, "102": _neon_ok("2026-12-26T09:00:00+00:00", conflicts=1)}),
+        ):
+            with self.subTest(bad_neon=bad_label):
+                rep_bad = evaluate_external_schedule_crosscheck(
+                    cloudflare_events=cf_3h,
+                    github_runs=gh_3h,
+                    neon_verdicts_by_run_id=bad_neon,
+                )
+                self.assertEqual(rep_bad["overall_status"], "failed", msg=bad_label)
+
+        # 負例 E：Cloudflare 與 GitHub 觸發時間超出容許偏差（偽造對應）-> 必須 failed
+        gh_skewed = [
+            gh_3h[0],
+            {**gh_3h[1], "created_at": "2026-12-26T09:50:00Z"},
+            gh_3h[2],
+        ]
+        rep_skew = evaluate_external_schedule_crosscheck(
+            cloudflare_events=cf_3h,
+            github_runs=gh_skewed,
+            neon_verdicts_by_run_id=neon_3h,
+        )
+        self.assertEqual(rep_skew["overall_status"], "failed")
+
+        # 負例 F：Cloudflare HTTP 非 204 或錯 cron -> 必須 failed
+        cf_bad_http = [cf_3h[0], {**cf_3h[1], "http_status": 403}, cf_3h[2]]
+        rep_403 = evaluate_external_schedule_crosscheck(
+            cloudflare_events=cf_bad_http,
+            github_runs=gh_3h,
+            neon_verdicts_by_run_id=neon_3h,
+        )
+        self.assertEqual(rep_403["overall_status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()
