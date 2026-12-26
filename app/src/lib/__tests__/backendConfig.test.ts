@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
-import { LOCAL_DEFAULT_API_BASE_URL, resolveBackendUpstream } from "@/lib/backendConfig";
+import {
+  LOCAL_DEFAULT_API_BASE_URL,
+  resolveBackendUpstream,
+  resolveUpstreamAuthConfig,
+} from "@/lib/backendConfig";
 import { GET as fallbackGet, POST as fallbackPost } from "@/app/api/v1/[...path]/route";
 
 describe("resolveBackendUpstream (W6 fail-closed deployment config)", () => {
@@ -204,5 +208,182 @@ describe("/api/v1/[...path] fail-closed fallback Route Handler", () => {
     // 超過 64 KiB（第 5 塊 = 80 KiB）即刻中止串流，絕不讀完後續分塊
     expect(chunksEmitted).toBeLessThan(totalPlannedChunks);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("injects server-only Canary and Vercel bypass headers with redirect:manual and never leaks secrets", async () => {
+    const canaryTok = "canary_tok_secret_value_0123456789abcdef";
+    const bypassSec = "vercel_bypass_secret_value_9876543210";
+    vi.stubEnv("VERCEL", "1");
+    vi.stubEnv("VERCEL_ENV", "preview");
+    vi.stubEnv("AIRGUARD_API_BASE_URL", "https://airguard-w3-ml-canary.vercel.app");
+    vi.stubEnv("AIRGUARD_UPSTREAM_CANARY_TOKEN", canaryTok);
+    vi.stubEnv("AIRGUARD_UPSTREAM_VERCEL_BYPASS_SECRET", bypassSec);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: "ok", data_mode: "live", is_synthetic: false }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-airguard-data-mode": "live",
+          "x-airguard-canary": "g4-isolated",
+          "x-robots-tag": "noindex, nofollow",
+          "x-airguard-trace-id": "canary-trace-1",
+        },
+      }),
+    );
+
+    const req = new NextRequest("https://airguard-w3-ml-preview.vercel.app/api/v1/health?mode=live");
+    const resp = await fallbackGet(req, { params: Promise.resolve({ path: ["health"] }) });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [, init] = fetchSpy.mock.calls[0];
+    expect(init?.redirect).toBe("manual");
+    const sentHeaders = init?.headers as Record<string, string>;
+    expect(sentHeaders["X-AirGuard-Canary-Token"]).toBe(canaryTok);
+    expect(sentHeaders["x-vercel-protection-bypass"]).toBe(bypassSec);
+
+    expect(resp.status).toBe(200);
+    expect(resp.headers.get("x-airguard-data-mode")).toBe("live");
+    expect(resp.headers.get("x-airguard-canary")).toBe("g4-isolated");
+    expect(resp.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    expect(resp.headers.get("x-airguard-canary-token")).toBeNull();
+    expect(resp.headers.get("x-vercel-protection-bypass")).toBeNull();
+    const bodyText = await resp.text();
+    expect(bodyText).not.toContain(canaryTok);
+    expect(bodyText).not.toContain(bypassSec);
+  });
+
+  it("blocks upstream 302 SSO redirects fail-closed without leaking redirect Location query tokens", async () => {
+    const canaryTok = "canary_tok_secret_value_0123456789abcdef";
+    vi.stubEnv("VERCEL", "1");
+    vi.stubEnv("VERCEL_ENV", "preview");
+    vi.stubEnv("AIRGUARD_API_BASE_URL", "https://airguard-w3-ml-canary.vercel.app");
+    vi.stubEnv("AIRGUARD_UPSTREAM_CANARY_TOKEN", canaryTok);
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("", {
+        status: 302,
+        headers: {
+          location: "https://vercel.com/sso-api?token=SUPER_SENSITIVE_SSO_TOKEN",
+        },
+      }),
+    );
+
+    const req = new NextRequest("https://airguard-w3-ml-preview.vercel.app/api/v1/health?mode=live");
+    const resp = await fallbackGet(req, { params: Promise.resolve({ path: ["health"] }) });
+
+    expect(resp.status).toBe(503);
+    expect(resp.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    expect(resp.headers.get("location")).toBeNull();
+    const text = await resp.text();
+    expect(text).not.toContain("SUPER_SENSITIVE_SSO_TOKEN");
+    expect(text).not.toContain("sso-api");
+    expect(text).not.toContain(canaryTok);
+    const body = JSON.parse(text);
+    expect(body.reason).toBe("upstream_auth_redirect_blocked");
+    expect(body.is_synthetic).toBe(false);
+  });
+
+  it("normalizes upstream 401/403 auth errors to fail-closed 503 upstream_auth_failed without leaking body", async () => {
+    const canaryTok = "canary_tok_secret_value_0123456789abcdef";
+    vi.stubEnv("VERCEL", "1");
+    vi.stubEnv("VERCEL_ENV", "preview");
+    vi.stubEnv("AIRGUARD_API_BASE_URL", "https://airguard-w3-ml-canary.vercel.app");
+    vi.stubEnv("AIRGUARD_UPSTREAM_CANARY_TOKEN", canaryTok);
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("<html>Authentication Required: secret_internal_hint</html>", {
+        status: 401,
+        headers: { "content-type": "text/html" },
+      }),
+    );
+
+    const req = new NextRequest("https://airguard-w3-ml-preview.vercel.app/api/v1/forecast", {
+      method: "POST",
+      body: JSON.stringify({ station_id: "32", horizons: [1, 3, 6], mode: "live" }),
+    });
+    const resp = await fallbackPost(req, { params: Promise.resolve({ path: ["forecast"] }) });
+
+    expect(resp.status).toBe(503);
+    expect(resp.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const text = await resp.text();
+    expect(text).not.toContain("secret_internal_hint");
+    expect(text).not.toContain(canaryTok);
+    const body = JSON.parse(text);
+    expect(body.reason).toBe("upstream_auth_failed");
+    expect(body.is_synthetic).toBe(false);
+  });
+
+  it("fails closed on invalid AIRGUARD_UPSTREAM_CANARY_TOKEN without calling fetch or leaking token", async () => {
+    vi.stubEnv("VERCEL", "1");
+    vi.stubEnv("VERCEL_ENV", "preview");
+    vi.stubEnv("AIRGUARD_API_BASE_URL", "https://airguard-w3-ml-canary.vercel.app");
+    vi.stubEnv("AIRGUARD_UPSTREAM_CANARY_TOKEN", "too-short-secret");
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const req = new NextRequest("https://airguard-w3-ml-preview.vercel.app/api/v1/health?mode=live");
+    const resp = await fallbackGet(req, { params: Promise.resolve({ path: ["health"] }) });
+
+    expect(resp.status).toBe(503);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    const text = await resp.text();
+    expect(text).not.toContain("too-short-secret");
+    const body = JSON.parse(text);
+    expect(body.reason).toBe("invalid_upstream_auth_config");
+    expect(body.is_synthetic).toBe(false);
+  });
+});
+
+describe("resolveUpstreamAuthConfig (server-only Canary auth contract)", () => {
+  it("keeps Production static rewrite untouched when no Canary auth env vars are set", () => {
+    const res = resolveUpstreamAuthConfig({});
+    expect(res.valid).toBe(true);
+    expect(res.useRouteHandlerProxy).toBe(false);
+    expect(res.canaryToken).toBeNull();
+    expect(res.vercelBypassSecret).toBeNull();
+  });
+
+  it("never reads NEXT_PUBLIC_* env vars for upstream secrets", () => {
+    const res = resolveUpstreamAuthConfig({
+      NEXT_PUBLIC_AIRGUARD_UPSTREAM_CANARY_TOKEN: "public_tok_should_be_ignored_1234567890",
+      NEXT_PUBLIC_VERCEL_BYPASS_SECRET: "public_bypass_should_be_ignored_1234",
+    });
+    expect(res.valid).toBe(true);
+    expect(res.useRouteHandlerProxy).toBe(false);
+    expect(res.hasCanaryToken).toBe(false);
+    expect(res.hasVercelBypassSecret).toBe(false);
+  });
+
+  it("enables Route Handler proxy mode on AIRGUARD_PROXY_MODE=route_handler or valid server tokens", () => {
+    const byFlag = resolveUpstreamAuthConfig({ AIRGUARD_PROXY_MODE: "route_handler" });
+    expect(byFlag.valid).toBe(true);
+    expect(byFlag.useRouteHandlerProxy).toBe(true);
+
+    const byTokens = resolveUpstreamAuthConfig({
+      AIRGUARD_UPSTREAM_CANARY_TOKEN: "valid_canary_token_at_least_24_chars",
+      AIRGUARD_UPSTREAM_VERCEL_BYPASS_SECRET: "valid_bypass_16_chars",
+    });
+    expect(byTokens.valid).toBe(true);
+    expect(byTokens.useRouteHandlerProxy).toBe(true);
+    expect(byTokens.hasCanaryToken).toBe(true);
+    expect(byTokens.hasVercelBypassSecret).toBe(true);
+  });
+
+  it("rejects whitespace/newline or short server secrets fail-closed without echoing values", () => {
+    const badCanary = resolveUpstreamAuthConfig({
+      AIRGUARD_UPSTREAM_CANARY_TOKEN: "canary_with_newline\n_0123456789abcdef",
+    });
+    expect(badCanary.valid).toBe(false);
+    expect(badCanary.useRouteHandlerProxy).toBe(true);
+    expect(badCanary.reason).toBe("invalid_upstream_auth_config");
+    expect(badCanary.message).not.toContain("canary_with_newline");
+
+    const badBypass = resolveUpstreamAuthConfig({
+      AIRGUARD_UPSTREAM_VERCEL_BYPASS_SECRET: "short_bypass",
+    });
+    expect(badBypass.valid).toBe(false);
+    expect(badBypass.useRouteHandlerProxy).toBe(true);
+    expect(badBypass.reason).toBe("invalid_upstream_auth_config");
+    expect(badBypass.message).not.toContain("short_bypass");
   });
 });

@@ -308,6 +308,44 @@ describe("ModeBanner", () => {
     expect(screen.getByTestId("backend-not-configured-banner")).toHaveTextContent("backend_not_configured");
     expect(screen.queryByTestId("synthetic-demo-banner")).not.toBeInTheDocument();
   });
+
+  it("displays isolated Live ML Canary Preview and ML Runtime readiness badges without claiming Production cutover", () => {
+    render(
+      <ModeBanner
+        mode="live"
+        scenario="normal"
+        isIsolatedCanary={true}
+        health={{
+          status: "ok",
+          api_version: "0.3",
+          data_mode: "live",
+          is_synthetic: false,
+          readiness: {
+            ...SAMPLE_HEALTH.readiness,
+            moenv_ready: true,
+            model_bundle_ready: true,
+            hourly_store_configured: true,
+            ml_runtime_ready: true,
+            ml_live_verified: false,
+          },
+          checked_at_utc: "2026-12-26T09:00:00+00:00",
+          trace_id: "trace-canary-banner",
+        }}
+        offline={false}
+        liveDataStatus={{ loading: false, stationsOk: true, aqiOk: true, historyOk: true }}
+        onModeChange={vi.fn()}
+        onScenarioChange={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("isolated-canary-preview-badge")).toHaveTextContent(
+      "隔離 Live ML Canary Preview（非正式 Production）",
+    );
+    expect(screen.getByTestId("live-ml-runtime-badge")).toHaveTextContent(
+      "Live ML Runtime：就緒（隔離實測／未簽章切流）",
+    );
+    expect(screen.queryByTestId("live-ml-not-deployed-notice")).not.toBeInTheDocument();
+  });
 });
 
 describe("OfficialAqiCard", () => {

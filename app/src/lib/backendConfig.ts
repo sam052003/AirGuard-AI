@@ -1,7 +1,10 @@
 export type BackendConfigErrorReason =
   | "backend_not_configured"
   | "invalid_production_api_base_url"
-  | "invalid_api_base_url";
+  | "invalid_api_base_url"
+  | "invalid_upstream_auth_config"
+  | "upstream_auth_failed"
+  | "upstream_auth_redirect_blocked";
 
 export interface BackendUpstreamResolution {
   configured: boolean;
@@ -11,6 +14,21 @@ export interface BackendUpstreamResolution {
   usedLocalDefault: boolean;
   message: string | null;
 }
+
+export interface UpstreamAuthResolution {
+  valid: boolean;
+  useRouteHandlerProxy: boolean;
+  hasCanaryToken: boolean;
+  hasVercelBypassSecret: boolean;
+  canaryToken: string | null;
+  vercelBypassSecret: string | null;
+  reason: "invalid_upstream_auth_config" | null;
+  message: string | null;
+}
+
+const MIN_CANARY_TOKEN_LEN = 24;
+const MIN_VERCEL_BYPASS_SECRET_LEN = 16;
+const DISALLOWED_HEADER_SECRET_CHARS = /[\s\x00-\x1f\x7f]/;
 
 export const LOCAL_DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
 
@@ -160,6 +178,81 @@ export function resolveBackendUpstream(
     reason: null,
     isDeployedProduction,
     usedLocalDefault: false,
+    message: null,
+  };
+}
+
+/**
+ * 解析僅限伺服器端使用之上游保護驗證設定（絕不讀取任何 NEXT_PUBLIC_* 變數）：
+ * - `AIRGUARD_UPSTREAM_CANARY_TOKEN`：注入 `X-AirGuard-Canary-Token`（若設定則須 >= 24 字元且不含空白／控制字元）。
+ * - `AIRGUARD_UPSTREAM_VERCEL_BYPASS_SECRET`：注入 `x-vercel-protection-bypass`（若設定則須 >= 16 字元且不含空白／控制字元）。
+ * - `AIRGUARD_PROXY_MODE=route_handler`：強制停用 `next.config.ts` 靜態 rewrite，改由 `/api/v1/[...path]` 伺服器代理轉發。
+ * 任一驗證密鑰有設定但不合法時，採 fail-closed 強制經由 Route Handler 回傳 503，絕不洩漏密鑰原文。
+ */
+export function resolveUpstreamAuthConfig(
+  env: Record<string, string | undefined> = process.env,
+): UpstreamAuthResolution {
+  const rawCanary = env.AIRGUARD_UPSTREAM_CANARY_TOKEN;
+  const rawBypass = env.AIRGUARD_UPSTREAM_VERCEL_BYPASS_SECRET;
+  const proxyMode = (env.AIRGUARD_PROXY_MODE || "").trim().toLowerCase();
+
+  const hasCanaryEnv = rawCanary !== undefined && rawCanary !== "";
+  const hasBypassEnv = rawBypass !== undefined && rawBypass !== "";
+
+  const trimmedCanary = (rawCanary || "").trim();
+  const trimmedBypass = (rawBypass || "").trim();
+
+  if (hasCanaryEnv) {
+    if (
+      trimmedCanary.length < MIN_CANARY_TOKEN_LEN ||
+      DISALLOWED_HEADER_SECRET_CHARS.test(rawCanary!)
+    ) {
+      return {
+        valid: false,
+        useRouteHandlerProxy: true,
+        hasCanaryToken: true,
+        hasVercelBypassSecret: hasBypassEnv,
+        canaryToken: null,
+        vercelBypassSecret: null,
+        reason: "invalid_upstream_auth_config",
+        message:
+          "伺服器端 AIRGUARD_UPSTREAM_CANARY_TOKEN 格式不合法（須至少 24 字元且不得含空白或控制字元）；已採 fail-closed 拒絕轉發。",
+      };
+    }
+  }
+
+  if (hasBypassEnv) {
+    if (
+      trimmedBypass.length < MIN_VERCEL_BYPASS_SECRET_LEN ||
+      DISALLOWED_HEADER_SECRET_CHARS.test(rawBypass!)
+    ) {
+      return {
+        valid: false,
+        useRouteHandlerProxy: true,
+        hasCanaryToken: hasCanaryEnv,
+        hasVercelBypassSecret: true,
+        canaryToken: null,
+        vercelBypassSecret: null,
+        reason: "invalid_upstream_auth_config",
+        message:
+          "伺服器端 AIRGUARD_UPSTREAM_VERCEL_BYPASS_SECRET 格式不合法（須至少 16 字元且不得含空白或控制字元）；已採 fail-closed 拒絕轉發。",
+      };
+    }
+  }
+
+  const hasCanaryToken = trimmedCanary.length > 0;
+  const hasVercelBypassSecret = trimmedBypass.length > 0;
+  const useRouteHandlerProxy =
+    hasCanaryToken || hasVercelBypassSecret || proxyMode === "route_handler";
+
+  return {
+    valid: true,
+    useRouteHandlerProxy,
+    hasCanaryToken,
+    hasVercelBypassSecret,
+    canaryToken: hasCanaryToken ? trimmedCanary : null,
+    vercelBypassSecret: hasVercelBypassSecret ? trimmedBypass : null,
+    reason: null,
     message: null,
   };
 }

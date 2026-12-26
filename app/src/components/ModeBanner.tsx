@@ -33,6 +33,7 @@ interface ModeBannerProps {
   mode: DataMode;
   scenario: DemoScenario;
   health: HealthResponse | null;
+  isIsolatedCanary?: boolean;
   offline: boolean;
   backendConfigError?: BackendConfigErrorNotice | null;
   liveDataStatus?: LiveDataStatus | null;
@@ -47,6 +48,7 @@ export function ModeBanner({
   mode,
   scenario,
   health,
+  isIsolatedCanary = false,
   offline,
   backendConfigError = null,
   liveDataStatus = null,
@@ -84,6 +86,14 @@ export function ModeBanner({
               <span className="hidden items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-800 sm:inline-flex">
                 <ShieldCheck className="h-3 w-3" aria-hidden="true" />
                 Planner：{health.readiness.planner_mode === "llm_tool_calling" ? "Live LLM" : "Rule-only"}
+              </span>
+            )}
+            {isIsolatedCanary && (
+              <span
+                data-testid="isolated-canary-preview-badge"
+                className="inline-flex items-center gap-1 rounded-full border border-sky-300 bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-900"
+              >
+                隔離 Live ML Canary Preview（非正式 Production）
               </span>
             )}
           </div>
@@ -243,6 +253,23 @@ export function ModeBanner({
                   >
                     雲端逐時持久化：{health?.readiness.hourly_store_configured ? "已設定" : "未設定（僅 AQX_P_13 官方日更歷史）"}
                   </span>
+                  {health?.readiness.model_bundle_ready && (
+                    <span
+                      data-testid="live-ml-runtime-badge"
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 ${
+                        health.readiness.ml_runtime_ready
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                          : "border-amber-200 bg-amber-50 text-amber-900"
+                      }`}
+                    >
+                      Live ML Runtime：
+                      {health.readiness.ml_runtime_ready
+                        ? health.readiness.ml_live_verified
+                          ? "就緒（已驗收簽章）"
+                          : "就緒（隔離實測／未簽章切流）"
+                        : "模型已載入（待即時歷史就緒）"}
+                    </span>
+                  )}
                 </div>
                 {health && (
                   <span className="hidden tabular-nums text-slate-500 xl:inline">

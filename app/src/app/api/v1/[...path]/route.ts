@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { resolveBackendUpstream } from "@/lib/backendConfig";
+import { resolveBackendUpstream, resolveUpstreamAuthConfig } from "@/lib/backendConfig";
 
 export const dynamic = "force-dynamic";
 
 const API_CONTRACT_VERSION = "0.3";
 const MAX_FORWARD_BODY_BYTES = 64 * 1024;
-const UPSTREAM_TIMEOUT_MS = 25_000;
+const UPSTREAM_TIMEOUT_MS = 28_000;
 
 const ALLOWED_GET_PATHS = new Set(["health", "stations", "aqi", "history"]);
 const ALLOWED_POST_PATHS = new Set(["forecast", "activity/estimate", "agent/query"]);
@@ -16,13 +16,19 @@ function newTraceId(prefix = "cfg"): string {
   return `${prefix}-${ts}${rand}`;
 }
 
-function jsonNoStore(status: number, payload: Record<string, unknown>, traceId: string): NextResponse {
+function jsonNoStore(
+  status: number,
+  payload: Record<string, unknown>,
+  traceId: string,
+  extraHeaders?: Record<string, string>,
+): NextResponse {
   return NextResponse.json(payload, {
     status,
     headers: {
       "Cache-Control": "no-store",
       "X-AirGuard-API-Version": API_CONTRACT_VERSION,
       "X-AirGuard-Trace-Id": traceId,
+      ...(extraHeaders || {}),
     },
   });
 }
@@ -151,6 +157,26 @@ async function handleApiFallback(
     );
   }
 
+  const upstreamAuth = resolveUpstreamAuthConfig(process.env);
+  if (!upstreamAuth.valid) {
+    return jsonNoStore(
+      503,
+      {
+        status: "unavailable",
+        reason: upstreamAuth.reason ?? "invalid_upstream_auth_config",
+        data_mode: "live",
+        is_synthetic: false,
+        limitations: [
+          upstreamAuth.message ??
+            "上游保護驗證組態不合法；已採 fail-closed 停止轉發，請檢查伺服器端環境變數設定。",
+        ],
+        trace_id: traceId,
+      },
+      traceId,
+      { "X-Robots-Tag": "noindex, nofollow" },
+    );
+  }
+
   const targetUrl = `${upstream.destination}/api/v1/${normalizedPath}${req.nextUrl.search}`;
   let bodyText: string | undefined;
   if (method === "POST") {
@@ -174,23 +200,72 @@ async function handleApiFallback(
     }
   }
 
+  const upstreamHeaders: Record<string, string> = {
+    Accept: "application/json",
+    ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
+    "X-AirGuard-Trace-Id": traceId,
+  };
+  if (upstreamAuth.canaryToken) {
+    upstreamHeaders["X-AirGuard-Canary-Token"] = upstreamAuth.canaryToken;
+  }
+  if (upstreamAuth.vercelBypassSecret) {
+    upstreamHeaders["x-vercel-protection-bypass"] = upstreamAuth.vercelBypassSecret;
+  }
+
   try {
     const upstreamResp = await fetch(targetUrl, {
       method,
       cache: "no-store",
-      headers: {
-        Accept: "application/json",
-        ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
-        "X-AirGuard-Trace-Id": traceId,
-      },
+      redirect: "manual",
+      headers: upstreamHeaders,
       body: bodyText,
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
+
+    // Fail-closed：禁止跟隨上游 3xx 重導（例如 Vercel Deployment Protection SSO Redirect），絕不洩漏 Location 或查詢參數
+    if (upstreamResp.status >= 300 && upstreamResp.status < 400) {
+      return jsonNoStore(
+        503,
+        {
+          status: "unavailable",
+          reason: "upstream_auth_redirect_blocked",
+          data_mode: "live",
+          is_synthetic: false,
+          limitations: [
+            "上游後端回傳保護重導（3xx），伺服器代理已採 fail-closed 攔截且絕不洩漏驗證連結；請確認伺服器端 Deployment Protection Bypass 設定。",
+          ],
+          trace_id: traceId,
+        },
+        traceId,
+        { "X-Robots-Tag": "noindex, nofollow" },
+      );
+    }
+
+    // Fail-closed：上游驗證失敗（401/403）時，絕不透傳原始 SSO HTML 或內部權杖錯誤細節
+    if (upstreamResp.status === 401 || upstreamResp.status === 403) {
+      return jsonNoStore(
+        503,
+        {
+          status: "unavailable",
+          reason: "upstream_auth_failed",
+          data_mode: "live",
+          is_synthetic: false,
+          limitations: [
+            "隔離上游後端存取驗證未通過（HTTP 401/403），已採 fail-closed 降級；請確認伺服器端 Canary Token 與 Deployment Protection 設定。",
+          ],
+          trace_id: traceId,
+        },
+        traceId,
+        { "X-Robots-Tag": "noindex, nofollow" },
+      );
+    }
 
     const respText = await upstreamResp.text();
     const contentType = upstreamResp.headers.get("content-type") || "application/json; charset=utf-8";
     const upstreamTraceId = upstreamResp.headers.get("x-airguard-trace-id") || traceId;
     const upstreamMode = upstreamResp.headers.get("x-airguard-data-mode");
+    const upstreamCanary = upstreamResp.headers.get("x-airguard-canary");
+    const upstreamRobots = upstreamResp.headers.get("x-robots-tag");
 
     const headers = new Headers({
       "Content-Type": contentType,
@@ -200,6 +275,12 @@ async function handleApiFallback(
     });
     if (upstreamMode) {
       headers.set("X-AirGuard-Data-Mode", upstreamMode);
+    }
+    if (upstreamCanary) {
+      headers.set("X-AirGuard-Canary", upstreamCanary);
+    }
+    if (upstreamRobots || upstreamAuth.useRouteHandlerProxy) {
+      headers.set("X-Robots-Tag", upstreamRobots || "noindex, nofollow");
     }
 
     return new NextResponse(respText, {

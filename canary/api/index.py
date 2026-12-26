@@ -37,6 +37,22 @@ from airguard.canary_model_delivery import CanaryModelRuntime  # noqa: E402
 from airguard.postgres_store import create_hourly_store_from_env  # noqa: E402
 
 MIN_CANARY_TOKEN_LEN = 24
+DEFAULT_CANARY_RATE_LIMIT_PER_MIN = 60
+MIN_CANARY_RATE_LIMIT_PER_MIN = 10
+MAX_CANARY_RATE_LIMIT_PER_MIN = 180
+
+
+def _resolve_canary_rate_limit(explicit: int | None) -> int:
+    if explicit is not None:
+        return max(MIN_CANARY_RATE_LIMIT_PER_MIN, min(MAX_CANARY_RATE_LIMIT_PER_MIN, int(explicit)))
+    raw = (os.environ.get("AIRGUARD_CANARY_RATE_LIMIT_PER_MIN") or "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            return max(MIN_CANARY_RATE_LIMIT_PER_MIN, min(MAX_CANARY_RATE_LIMIT_PER_MIN, parsed))
+        except ValueError:
+            pass
+    return DEFAULT_CANARY_RATE_LIMIT_PER_MIN
 
 
 def create_canary_app(
@@ -45,7 +61,7 @@ def create_canary_app(
     probe_token: str | None = None,
     service: AirGuardAPIService | None = None,
     hourly_store: Any = None,
-    rate_limit_per_min: int = 30,
+    rate_limit_per_min: int | None = None,
 ) -> FastAPI:
     """建立隔離 ML Canary FastAPI 應用（強制存取權杖、noindex、選配唯讀 Neon Pooled TLS Reader、不以 Synthetic 冒充 Live）。"""
     runtime = canary_runtime or CanaryModelRuntime()
@@ -91,7 +107,10 @@ def create_canary_app(
     else:
         api_service = service
 
-    canary_app = create_app(service=api_service, rate_limit_per_min=rate_limit_per_min)
+    canary_app = create_app(
+        service=api_service,
+        rate_limit_per_min=_resolve_canary_rate_limit(rate_limit_per_min),
+    )
     canary_app.title = "AirGuard AI W6-RealML-G2/G4 Isolated ML Canary"
 
     @canary_app.middleware("http")
