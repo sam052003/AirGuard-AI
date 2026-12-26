@@ -20,6 +20,14 @@ on:
     - cron: "27 * * * *"
   workflow_dispatch:
     inputs:
+      trigger_source:
+        description: "觸發來源稽核標記（manual=人工執行；external_cron=經核准之 $0 外部確定性排程器，絕不與原生 event=schedule 混淆）"
+        type: choice
+        required: false
+        default: "manual"
+        options:
+          - "manual"
+          - "external_cron"
       dry_run_note:
         description: "人工執行備註（僅作執行紀錄）"
         required: false
@@ -65,6 +73,8 @@ jobs:
         env:
           MOENV_API_KEY: ${{ secrets.MOENV_API_KEY }}
           AIRGUARD_COLLECTOR_DATABASE_URL: ${{ secrets.AIRGUARD_COLLECTOR_DATABASE_URL }}
+          TRIGGER_SOURCE_INPUT: ${{ inputs.trigger_source }}
+          GITHUB_SCHEDULE_CRON: ${{ github.event.schedule }}
         run: |
           python - <<'PY'
           import json
@@ -88,6 +98,8 @@ jobs:
           if ep.get("is_neon_pooler"):
               print("ERROR: collector_must_use_neon_direct_tls_not_pooler", file=sys.stderr)
               sys.exit(2)
+          ev_name = os.environ.get("GITHUB_EVENT_NAME", "unknown")
+          trig_src = "github_schedule" if ev_name == "schedule" else (os.environ.get("TRIGGER_SOURCE_INPUT") or "manual")
           print(json.dumps({
               "preflight": "passed",
               "moenv_secret_present": True,
@@ -95,8 +107,10 @@ jobs:
               "connection_mode": ep.get("connection_mode"),
               "tls_required": ep.get("tls_required"),
               "is_neon_pooler": ep.get("is_neon_pooler"),
-              "trigger_event": os.environ.get("GITHUB_EVENT_NAME", "unknown"),
-              "schedule_cron": "27 * * * *",
+              "trigger_event": ev_name,
+              "trigger_source": trig_src,
+              "github_event_schedule": os.environ.get("GITHUB_SCHEDULE_CRON") or None,
+              "configured_schedule_cron": "27 * * * *",
           }, indent=2))
           PY
 
@@ -173,6 +187,9 @@ jobs:
 
       - name: Write sanitized GitHub Step Summary (no secrets or DSN)
         if: always()
+        env:
+          TRIGGER_SOURCE_INPUT: ${{ inputs.trigger_source }}
+          GITHUB_SCHEDULE_CRON: ${{ github.event.schedule }}
         run: |
           python - <<'PY'
           import json
@@ -193,11 +210,13 @@ jobs:
           f42 = load_json("collector-artifacts/hourly-42-feature-verdict.json") or {}
           up = col.get("upsert") or {}
           event_name = os.environ.get("GITHUB_EVENT_NAME", "unknown")
+          trigger_source = "github_schedule" if event_name == "schedule" else (os.environ.get("TRIGGER_SOURCE_INPUT") or "manual")
+          sched_cron = os.environ.get("GITHUB_SCHEDULE_CRON") or "n/a"
 
           lines = [
               "## W6-RealML-G3 Hourly AQX_P_432 Collector Summary",
               "",
-              f"- **trigger_event**: `{event_name}` (`cron: \"27 * * * *\"` + manual `workflow_dispatch`)",
+              f"- **trigger_event**: `{event_name}` (`trigger_source={trigger_source}`, `github.event.schedule={sched_cron}`, configured=`27 * * * *`)",
               f"- **retrieved_at_utc**: `{col.get('retrieved_at_utc')}`",
               f"- **accepted_for_upsert**: `{col.get('accepted_for_upsert')}` / 6",
               f"- **upsert**: inserted=`{up.get('inserted')}`, deduplicated=`{up.get('deduplicated')}`, conflicts=`{up.get('conflicting_redeliveries')}`, rejected=`{up.get('rejected')}`",

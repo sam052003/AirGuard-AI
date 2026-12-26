@@ -1,0 +1,69 @@
+/**
+ * AirGuard AI｜W6-RealML-G3 $0 免費外部確定性每小時排程觸發器範本（Cloudflare Workers Free Cron Trigger）
+ *
+ * 設計背景（可驗證實測證據）：
+ * - GitHub Actions 免費版 `on: schedule` 為 best-effort 佇列；本倉庫跨 12 個連續整點實測僅觸發 1/12（8.3%，
+ *   舊 Workflow 464857999 於 2026-12-25T23:27:33Z 成功 1 次後連漏 6 小時，新 Workflow 468824619 於
+ *   2026-12-26T06:27Z 亦未觸發），無法單獨滿足 W3 Live ML 的 <= 2.0h 資料新鮮度門檻。
+ * - 相對地，GitHub `workflow_dispatch` API 實測 100% 即時啟動。搭配 Cloudflare Workers Free Tier
+ *   （$0／月、每日 100,000 次請求、每小時 1 次僅約 720 次／月）即可提供確定性每小時觸發，且不需升級付費方案。
+ *
+ * 安全契約（Fail-Closed、最小權限、零密鑰外洩）：
+ * 1. 僅作為未啟用範本納入版控；必須待 Owner 明確審查並手動部署至個人 Cloudflare Free 帳號。
+ * 2. Secret `GITHUB_WORKFLOW_DISPATCH_TOKEN` 必須為 Fine-grained PAT，權限嚴格限定為：
+ *    - Repository: 僅 `sam052003/AirGuard-AI`
+ *    - Permissions: 僅 `Actions: Read and write`（其餘 Contents / Secrets / Admin 全為 No access）
+ * 3. 固定目標倉庫、Workflow 檔名與 `ref: "main"`，不可由外部請求覆寫；絕不於日誌印出 Token 或回應內容。
+ * 4. 即使 GitHub 原生 `schedule` 事後補發，目標 Workflow 具備 `concurrency.group` 與資料庫主鍵冪等寫入，絕不重複汙染。
+ *
+ * 對應 wrangler.toml 參考（部署時另存於本機，勿提交任何 Token）：
+ *   name = "airguard-g3-hourly-cron-trigger"
+ *   main = "worker.js"
+ *   compatibility_date = "2026-12-01"
+ *   [triggers]
+ *   crons = ["27 * * * *"]
+ */
+
+const APPROVED_OWNER = "sam052003";
+const APPROVED_REPO = "AirGuard-AI";
+const APPROVED_WORKFLOW_FILE = "w6-realml-g3-hourly-collector-cron.yml";
+const APPROVED_REF = "main";
+const DISPATCH_URL = `https://api.github.com/repos/${APPROVED_OWNER}/${APPROVED_REPO}/actions/workflows/${APPROVED_WORKFLOW_FILE}/dispatches`;
+
+export default {
+  async scheduled(controller, env, ctx) {
+    const token = typeof env?.GITHUB_WORKFLOW_DISPATCH_TOKEN === "string"
+      ? env.GITHUB_WORKFLOW_DISPATCH_TOKEN.trim()
+      : "";
+    if (!token) {
+      throw new Error("FAIL_CLOSED: missing_GITHUB_WORKFLOW_DISPATCH_TOKEN");
+    }
+
+    const body = JSON.stringify({
+      ref: APPROVED_REF,
+      inputs: {
+        trigger_source: "external_cron",
+        dry_run_note: `cloudflare_cron_${controller?.cron || "27 * * * *"}`,
+        allow_cold_start_warmup: false,
+        backfill_p488_live: false,
+      },
+    });
+
+    const resp = await fetch(DISPATCH_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "AirGuard-G3-External-Cron/1.0",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+      body,
+    });
+
+    if (resp.status !== 204) {
+      // 僅記錄 HTTP 狀態碼，不輸出任何敏感標頭或回應主體
+      throw new Error(`FAIL_CLOSED: github_workflow_dispatch_http_${resp.status}`);
+    }
+  },
+};

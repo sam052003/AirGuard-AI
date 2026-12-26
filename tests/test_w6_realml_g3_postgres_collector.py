@@ -929,6 +929,34 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
         self.assertIn("--mode backfill-p488", wf_text)
         self.assertNotIn('"${{ inputs.', wf_text)
 
+    def test_g3_workflow_trigger_source_audit_and_cloudflare_cron_template_contract(self) -> None:
+        """G3 外部確定性排程補強契約：驗證 trigger_source 稽核欄位、單一 :27 UTC 排程及 $0 Cloudflare Cron 範本安全邊界。"""
+        wf_path = REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector-cron.yml"
+        wf_text = wf_path.read_text(encoding="utf-8")
+        cron_lines = [ln.strip() for ln in wf_text.splitlines() if ln.strip().startswith("- cron:")]
+        self.assertEqual(cron_lines, ['- cron: "27 * * * *"'])
+        self.assertIn("trigger_source:", wf_text)
+        self.assertIn('- "manual"', wf_text)
+        self.assertIn('- "external_cron"', wf_text)
+        self.assertIn("GITHUB_SCHEDULE_CRON: ${{ github.event.schedule }}", wf_text)
+        self.assertIn("TRIGGER_SOURCE_INPUT: ${{ inputs.trigger_source }}", wf_text)
+        self.assertNotIn('"${{ inputs.', wf_text)
+        self.assertFalse((REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector.yml").exists())
+
+        tpl_path = REPO_ROOT / "docs" / "templates" / "w6-realml-g3-cloudflare-cron-worker.js.example"
+        self.assertTrue(tpl_path.is_file())
+        tpl_text = tpl_path.read_text(encoding="utf-8")
+        self.assertIn('const APPROVED_OWNER = "sam052003";', tpl_text)
+        self.assertIn('const APPROVED_REPO = "AirGuard-AI";', tpl_text)
+        self.assertIn('const APPROVED_WORKFLOW_FILE = "w6-realml-g3-hourly-collector-cron.yml";', tpl_text)
+        self.assertIn('const APPROVED_REF = "main";', tpl_text)
+        self.assertIn('trigger_source: "external_cron"', tpl_text)
+        self.assertIn("GITHUB_WORKFLOW_DISPATCH_TOKEN", tpl_text)
+        self.assertIn("FAIL_CLOSED: missing_GITHUB_WORKFLOW_DISPATCH_TOKEN", tpl_text)
+        self.assertIn("resp.status !== 204", tpl_text)
+        self.assertNotIn("github_pat_", tpl_text)
+        self.assertNotIn("ghp_", tpl_text)
+
 
 if __name__ == "__main__":
     unittest.main()

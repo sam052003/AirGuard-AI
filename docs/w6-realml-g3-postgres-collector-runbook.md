@@ -29,13 +29,17 @@
 
 > 若建立 Neon 專案、新增角色或設定連線池時出現**要求升級付費或綁定信用卡**的提示，立即 **STOP 並回報 Owner**，不得自行開通付費方案。
 
-### 1.2 排程器選型：為何採用 GitHub Actions（而非 Vercel Hobby Cron）
+### 1.2 排程器選型與 2026-12-26 實測診斷（為何需補齊 `$0` 外部確定性排程器）
 
 - **Vercel Legacy Cron Jobs（Hobby）**：每個排程僅支援**每日一次**，無法滿足每小時收集 `AQX_P_432` 與 `<=2.0h` 新鮮度門檻（新版 Vercel Schedules 屬另計配額服務，須另行核准）。
-- **GitHub Actions `schedule`（推薦，`$0` 額外排程費）**：
-  - 沿用停用範本 [`docs/templates/w6c2b2-hourly-collector.workflow.yml.example`](templates/w6c2b2-hourly-collector.workflow.yml.example)，預設僅保留手動 `workflow_dispatch`，`schedule:` 保持註解停用。
-  - 核准啟用後以每小時 `:20 UTC` 觸發（約 `720 次／月`；每次 Lite＋Postgres 安裝與單次寫入約 30–60 秒；環境部官方多於 `:05–:15` 發布，即使 GitHub Actions 排程延遲 15–30 分鐘，仍維持於 `<=2.0h` 牆鐘新鮮度內）。
-  - **重要誠實限制**：GitHub Actions `schedule` 可能發生延遲或偶發漏跑，且上游 MOENV 不保證每個時槽都有有效 PM2.5；因此系統絕不假設排程已成功，一律依實際入庫資料的 `verify-readiness` 與 `verify-42-features` 判定。若 GitHub Actions 免費額度不足或被阻擋，一律 fail-closed 停止排程，**絕不調高付費預算**（維持 `$0`）。
+- **GitHub Actions 原生 `on: schedule` 實測結論（`1/12 = 8.3%` 觸發率，不足以單獨支撐 2h 新鮮度 SLA）**：
+  - 舊 Workflow ID `464857999`（`w6-realml-g3-hourly-collector.yml`，`cron: "23 * * * *"`）跨 11 個整點視窗（`2026-12-25 19:23–2026-12-26 05:23 UTC`）僅於 `2026-12-25T23:27:33Z` 觸發 1 次（Run [#51864197924](https://github.com/sam052003/AirGuard-AI/actions/runs/51864197924)，`event=schedule`，`success`，6/6 站 `ready_full_lags`，證實 YAML／權限／Secrets／Neon Direct TLS 皆正確），其餘 10 個整點皆遭 GitHub 免費排程佇列靜默略過。
+  - PR #65 合併（`8411b6a2c09ac785c8ac6e7dc711c3c5c5c8b280`）後建立全新 Workflow ID `468824619`（`.github/workflows/w6-realml-g3-hourly-collector-cron.yml`，`state=active`，`cron: "27 * * * *"`；舊 Workflow 已從有效清單移除），於首次排程視窗 `2026-12-26T06:27 UTC` 後 `+9m`（`06:36Z`）、`+25.5m`（`06:52Z`）及 `+31m`（`06:58Z`）三次複查皆為 **`0` 次觸發**（同時 GitHub Status 顯示 `All Systems Operational`）。
+  - 相對地，手動 `workflow_dispatch`（Run `51834537598`、`51904000511`）每次皆於 1–2 秒內啟動並 100% 成功。
+- **推薦修正方案：`$0` 免費外部確定性 Cron 觸發 `workflow_dispatch` ＋ 保留單一原生 `schedule` 備援**：
+  - 提供未啟用範本 [`docs/templates/w6-realml-g3-cloudflare-cron-worker.js.example`](templates/w6-realml-g3-cloudflare-cron-worker.js.example)（Cloudflare Workers Free Tier，`$0`／月、每日 100,000 次額度、每小時 `:27 UTC` 僅約 720 次／月），使用最小權限 Fine-grained PAT（僅限 `sam052003/AirGuard-AI` 之 `Actions: Read and write`）呼叫 `workflow_dispatch` 並帶入 `trigger_source=external_cron`。
+  - Workflow 透過 `trigger_source` 與 `github.event.schedule` 稽核欄位清楚區分 `github_schedule`、`external_cron` 與 `manual`；即使原生 `schedule` 事後延遲補發，既有 `concurrency.group` 與 PostgreSQL 主鍵冪等寫入亦可確保零重複汙染。
+  - **解鎖 G3 自動排程門檻**：須由 Owner 審核並啟用外部免費排程器（或實測連續 **>= 3 個整點**自動觸發成功且六站新鮮度皆 `<= 2.0h`），始可視為滿足 2h 新鮮度 SLA。
 
 ---
 
