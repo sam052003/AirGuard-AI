@@ -311,12 +311,15 @@ def audit_canary_configuration(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
             "violations": violations,
         }
 
-    # 1) 確認根目錄 Lite Production pyproject.toml 零污染
+    # 1) 確認根目錄正式 pyproject.toml 嚴守無 CUDA/NVIDIA 與無 PyNaCl 契約（Linux 僅允許 xgboost-cpu）
     root_py = tomllib.loads(root_pyproject_p.read_text(encoding="utf-8"))
     root_core_deps = [str(d).lower().replace("_", "-") for d in root_py.get("project", {}).get("dependencies", [])]
     for dep in root_core_deps:
-        if any(dep.startswith(bad) for bad in FORBIDDEN_LITE_DEPS):
-            violations.append(f"root_lite_pyproject_contaminated:{dep}")
+        if "nvidia-" in dep or dep.startswith("pynacl"):
+            violations.append(f"root_pyproject_forbidden_dep:{dep}")
+        elif dep.startswith("xgboost") and not dep.startswith("xgboost-cpu"):
+            if "platform-system != 'linux'" not in dep and 'platform-system != "linux"' not in dep:
+                violations.append(f"root_pyproject_unguarded_linux_xgboost:{dep}")
 
     # 2) 確認根目錄 vercel.json 無 crons / 無 rewrites / 無 memory
     root_vc = json.loads(root_vercel_p.read_text(encoding="utf-8"))

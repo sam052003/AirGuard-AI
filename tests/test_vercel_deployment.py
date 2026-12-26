@@ -167,13 +167,32 @@ class VercelDeploymentTests(unittest.TestCase):
         rewrites = cfg.get("rewrites") or []
         self.assertEqual(rewrites, [])
 
-        # 防止 Vercel Python Lambda 再次觸發 500 MB LAMBDA_SIZE_EXCEEDED：
-        # 預設 [project].dependencies 僅保留輕量 FastAPI/MOENV 核心，重型 ML 套件置於 [project.optional-dependencies].ml
+        # 正式後端 CPU-only ML + PostgreSQL Reader 封裝契約：
+        # 1) 嚴禁任何 nvidia-*、pynacl 或未設 Linux 排除條件之 GPU 版 xgboost（避免再觸發 500 MB LAMBDA_SIZE_EXCEEDED）；
+        # 2) Linux 強制使用已於 Vercel Py3.12 實測 47.10 MiB artifact / 0 MiB CUDA 之 xgboost-cpu；
+        # 3) 保留 optional-dependencies.ml 與 ml-cpu 向後相容，並於 api.index 冷啟動維持延遲載入。
         pyproject = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
-        core_deps = [str(d).lower() for d in pyproject.get("project", {}).get("dependencies", [])]
-        ml_deps = [str(d).lower() for d in pyproject.get("project", {}).get("optional-dependencies", {}).get("ml", [])]
+        core_deps = [str(d).lower().replace("_", "-") for d in pyproject.get("project", {}).get("dependencies", [])]
+        ml_deps = [str(d).lower().replace("_", "-") for d in pyproject.get("project", {}).get("optional-dependencies", {}).get("ml", [])]
+        self.assertFalse(any("nvidia-" in d for d in core_deps), "正式依賴嚴禁包含任何 nvidia-* GPU 套件")
+        self.assertFalse(any("pynacl" in d for d in core_deps), "正式依賴嚴禁包含本機 G3 設定用 PyNaCl")
+        self.assertTrue(
+            any("xgboost-cpu" in d and "platform-system == 'linux'" in d for d in core_deps),
+            "正式依賴於 Linux 必須明確使用 xgboost-cpu（避免拉取 nvidia-nccl-cu12）",
+        )
+        for dep in core_deps:
+            if dep.startswith("xgboost") and not dep.startswith("xgboost-cpu"):
+                self.assertIn(
+                    "platform-system != 'linux'",
+                    dep,
+                    f"非 CPU 版 xgboost 必須排除 Linux 平台：{dep}",
+                )
+        for required_cpu in ("psycopg[binary]", "numpy", "scipy", "scikit-learn", "joblib", "threadpoolctl"):
+            self.assertTrue(
+                any(d.startswith(required_cpu) for d in core_deps),
+                f"正式依賴應包含已驗證之 CPU-only ML / Postgres 套件：{required_cpu}",
+            )
         for heavy in ("xgboost", "scipy", "scikit-learn", "numpy", "joblib"):
-            self.assertFalse(any(d.startswith(heavy) for d in core_deps), f"核心 Vercel 依賴不可直接包含重型套件：{heavy}")
             self.assertTrue(any(d.startswith(heavy) for d in ml_deps), f"optional-dependencies.ml 應保留 W3 套件：{heavy}")
 
     def test_vercel_native_fastapi_routing_never_rewrites_api_v1_to_index_py(self):
@@ -302,6 +321,49 @@ class VercelDeploymentTests(unittest.TestCase):
             )
             self.assertEqual(r_blocked.status_code, 200)
             self.assertIsNone(r_blocked.headers.get("access-control-allow-origin"))
+
+    def test_production_lite_rollback_when_model_delivery_disabled(self):
+        """驗證正式後端將 AIRGUARD_MODEL_DELIVERY_SOURCE 設為 disabled 時，立即無痛回滾至 Lite 安全降級模式。"""
+        with patch.dict(
+            os.environ,
+            {
+                "AIRGUARD_MODEL_DELIVERY_SOURCE": "disabled",
+                "AIRGUARD_CANARY_MODEL_SOURCE": "disabled",
+                "AIRGUARD_MODEL_BUNDLE_DIR": str(REPO_ROOT / "nonexistent_rollback_models_dir"),
+                "AIRGUARD_DATABASE_URL": "",
+                "DATABASE_URL": "",
+            },
+            clear=False,
+        ):
+            svc = AirGuardAPIService(
+                default_mode="live",
+                model_bundle_dir=REPO_ROOT / "nonexistent_rollback_models_dir",
+                env_file=Path("nonexistent_rollback.env"),
+            )
+            api = create_app(service=svc, rate_limit_per_min=100)
+            client = TestClient(api)
+
+            r_health = client.get("/api/v1/health?mode=live")
+            self.assertEqual(r_health.status_code, 200)
+            body = r_health.json()
+            self.assertFalse(body["readiness"]["model_bundle_ready"])
+            self.assertFalse(body["readiness"]["hourly_store_configured"])
+            self.assertFalse(body["readiness"]["ml_runtime_ready"])
+            self.assertFalse(body["readiness"]["ml_live_verified"])
+
+            r_fc = client.post(
+                "/api/v1/forecast",
+                json={"station_id": "32", "horizons": [1, 3, 6], "mode": "live"},
+            )
+            self.assertEqual(r_fc.status_code, 503)
+            self.assertFalse(r_fc.json()["is_synthetic"])
+
+            r_demo = client.post(
+                "/api/v1/forecast",
+                json={"station_id": "32", "horizons": [1, 3, 6], "mode": "synthetic_demo"},
+            )
+            self.assertEqual(r_demo.status_code, 200)
+            self.assertTrue(r_demo.json()["is_synthetic"])
 
 
 if __name__ == "__main__":
