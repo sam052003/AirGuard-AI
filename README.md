@@ -1,80 +1,62 @@
 # AirGuard AI｜智慧空氣品質預測與生活決策代理人
 
-**物聯網數據分析與應用（AIoT-DA）｜三人團體期末專題**  
-**第二組｜組長：林宏陽（7115056179）｜組員：蔡明憲（7115056013）、許鈵昆（8114056002）**  
-**研究與設計版本：v3（測站尺度可實作範圍）｜最後更新：2026-12-26（截至 PR #64 合併 `88f82a1` 與 G3/G4 隔離 Canary 7/7 實測）**
+## 🌐 Live Demo（正式線上系統）
 
----
+### **[立即開啟 AirGuard-AI → https://air-guard-ai-mu.vercel.app/](https://air-guard-ai-mu.vercel.app/)**
 
-## Live Demo 與期末交付入口
+**Real ML Live 已上線｜2026-12-26 正式驗收：7/7 Live Smoke PASS、臺中六站 × +1/+3/+6 小時共 18/18 真實預測 PASS。**  
+預設為 **Live Mode**，使用環境部官方資料、Neon PostgreSQL 逐時歷史及已驗證的 W3 ML 模型（`w3-v1-f25afb32-ffca6a0b`），`is_synthetic=false`。系統提供官方 AQI／PM2.5、活動暴露估算與 Rule-only 決策代理人。
 
-> ### **[開啟正式線上系統：https://air-guard-ai-mu.vercel.app/](https://air-guard-ai-mu.vercel.app/)**
-> - **預設模式（Live-first）**：首次載入與重新整理直接進入 **正式模式（Live Mode）**，顯示環境部官方即時測站（`AQX_P_07`）、官方 AQI／當小時 PM2.5／活動指引（`AQX_P_432`、`moenv-aqi-rules-2025.1`）與每日批次更新歷史 PM2.5（`AQX_P_13`）。
-> - **誠實狀態揭露**：因真實 W3 18 檔模型與雲端 PostgreSQL 逐時收集尚未核准部署（Issue #40 維持 **HOLD**），正式模式下未來預測、活動比較與暴露估算皆**安全降級（HTTP 503／0% 覆蓋）**，絕不以合成資料或現況濃度冒充未來預測。
-> - **手動切換離線合成示範**：點擊頁首「**離線合成示範**」可檢視完整 1／3／6h 離散預測、2h 50% 覆蓋暴露估算、8 種失效降級與 Rule-only Agent Tool Trace（固定合成基準 `2026-12-01 14:00 TST`，明確標示非即時監測）。
-> - **期末核心文件**：[**AirGuard AI 期末專題最終報告**](docs/final/AirGuard_AI_Final_Report.md) ｜ [**5–8 分鐘展示腳本**](docs/final/demo-script.md) ｜ [**交付檢核清單**](docs/final/submission-checklist.md) ｜ [**系統設計（DESIGN.md）**](DESIGN.md)
+### 📸 系統畫面展示
 
-### 正式 Live Production 實機截圖（2026-12-22 12:02–12:04 TST 實拍）
+> **截圖日期：2026-12-22（正式 Live 網站實拍）**。下列畫面是**12/26 真實 ML 切流之前**的歷史 UI 快照，因此部分畫面仍顯示「ML 尚未部署」及安全降級訊息；**並非目前線上 ML 狀態**。目前的 ML 上線結果請以 [Live Demo](https://air-guard-ai-mu.vercel.app/) 與下方 2026-12-26 驗收紀錄為準。截圖未修圖，且不將當時監測值視為目前數值。
 
-> 以下截圖直接擷取自正式公開網址 `https://air-guard-ai-mu.vercel.app/`（無 Mock、無修圖）；唯讀 API 同期實測證據：`mode=live`、`is_synthetic=false`、西屯站（`32`）官方 AQI `74`（普通）、當小時 PM2.5 `17.0 μg/m³`、移動平均 `20.9 μg/m³`、發布時間 `2026-12-22 11:00 TST`、`AQX_P_13` 有效 `24/24` 小時（最新 `2026-12-21 23:00 TST`）。以上數值僅為 **2026-12-22 12:02–12:04 TST 當時快照**，非持續固定值。
+| 桌面版：正式 Live 狀態與臺中六站地圖 | 手機版：響應式 Live 介面 |
+|:---:|:---:|
+| ![AirGuard-AI 桌面版：Live 狀態與六站地圖，拍攝於 2026-12-22](docs/screenshots/w6-final-live/01-desktop-live-hero-map.png) | <img src="docs/screenshots/w6-final-live/04-mobile-live-responsive.png" alt="AirGuard-AI 手機版 Live 介面，拍攝於 2026-12-22" width="280" /> |
 
-| 桌面正式 Live Mode：狀態橫幅與臺中六站地圖（`1440×900`，`is_synthetic=false`） | 手機正式 Live Mode 響應式介面（`390×844`，零水平爆版） |
-|---|---|
-| ![Production Live Desktop Hero and Map](docs/screenshots/w6-final-live/01-desktop-live-hero-map.png) | <img src="docs/screenshots/w6-final-live/04-mobile-live-responsive.png" alt="Production Live Mobile Responsive" width="280" /> |
-
-| 官方 AQI、24h 官方歷史（AQX_P_13）與 ML 未部署安全降級（`is_synthetic=false`） | 活動估算 0% 安全降級 ＋ Rule-only Agent 去敏 Tool Trace（`is_synthetic=false`） |
-|---|---|
-| ![Production Live AQI and 24h Trend](docs/screenshots/w6-final-live/02-desktop-live-aqi-trend.png) | ![Production Live Activity and Agent Trace](docs/screenshots/w6-final-live/03-desktop-live-activity-agent.png) |
+| 官方 AQI 與 24 小時歷史趨勢 | 活動估算與 Rule-only Agent Trace |
+|:---:|:---:|
+| ![AirGuard-AI AQI 與歷史 PM2.5，拍攝於 2026-12-22](docs/screenshots/w6-final-live/02-desktop-live-aqi-trend.png) | ![AirGuard-AI 活動與 Agent Trace，拍攝於 2026-12-22](docs/screenshots/w6-final-live/03-desktop-live-activity-agent.png) |
 
 <details>
-<summary>手動切換「離線合成示範（Synthetic Demo，非即時監測）」實拍對照（2026-12-22 擷取自正式網址）</summary>
+<summary>另外查看離線合成示範（Synthetic Demo）畫面</summary>
 
-> 此畫面為於正式網址手動點擊「離線合成示範」之展示（`mode=synthetic_demo`、`is_synthetic=true`、固定基準 `2026-12-01 14:00 TST`），**不是**臺中市當下即時監測數值或真實線上 ML 預測。歷史 W6a 驗收截圖（2026-12-09）另存於 [`docs/screenshots/w6a/`](docs/w6a-production-acceptance.md)。
+![手動切換 Synthetic Demo 的歷史截圖，非真實線上 ML](docs/screenshots/w6-final-live/05-desktop-synthetic-demo-manual.png)
 
-![Production Manual Synthetic Demo Toggle](docs/screenshots/w6-final-live/05-desktop-synthetic-demo-manual.png)
+此畫面為手動切換的離線合成資料（`is_synthetic=true`），不可當作官方即時監測或真實 ML 預測結果。
 
 </details>
 
 ---
 
-## 目前功能狀態對照（截至 2026-12-26，PR #64 合併 `88f82a1` ＋ 隔離 Canary 7/7 雲端實測）
+**物聯網數據分析與應用（AIoT-DA）｜三人團體期末專題**  
+**第二組｜組長：林宏陽（7115056179）｜組員：蔡明憲（7115056013）、許鈵昆（8114056002）**  
+**研究與設計版本：v3｜Production ML Cutover 更新：2026-12-26（PR #72）**
 
-- **自動化測試與 CI 總數（最新）**：Python **211+ 項離線測試** ＋ CI 暫時性 PostgreSQL 16 `[ml-cpu,postgres]` 整合測試 **6 項**、前端 **Vitest 36 項**、**Playwright E2E 7 組**、Track B Agent **30/30**、Linux x86_64 Python 3.12 CPU-only（`0.00 MiB` NVIDIA CUDA）全數通過。
-- **G1–G4 真實雲端 ML 上線關卡實測進度（誠實狀態）**：
-  - **G1 真實 18 檔模型 Linux Py3.12 Parity**：**`PASSED`**（Private Run `51063903844`，`18/18`、`max_abs_diff_ug_m3=0.0`、`nvidia_cuda_mib=0.0`）。
-  - **G2 / G4 隔離 Vercel Canary（`airguard-w3-ml-canary`）**：**`PASSED`（18/18 Private Blob ＋ 雲端 7/7 Live ML Smoke ＋ 部署綁定 HMAC Attestation）** — 隔離部署 `dpl_CqszM1kTvEqdzM68B9wMjzRFJCRg`（`88f82a1`）經 Vercel Hobby `$0` Private Blob（`store_6rjozj7KUJf091XU`、`access=private`、`iad1`、`13,175,415 bytes`、`cold_download_ms=128.08 ms`、`peak_rss=228.16–229.36 MiB`、`nvidia_cuda_mib=0.0`）搭配 Neon Pooled TLS 唯讀資料庫與 MOENV 真實 API，實測 **`ml_runtime_ready=true`**、臺中六站（`28/29/30/31/32/88`）`+1h/+3h/+6h` 真實模型推論／活動估算／W4 Agent 全過、真實雲端 `w6c_live_ml_smoke.py` **7/7 PASS（`overall_outcome=passed`, `ml_live_verified=true`）**，且部署綁定 HMAC 驗收憑證（`w6c.live_ml_smoke_attestation.v1`、`smoke_report_sha256=afc10e8c7d9d17f0...`）正負向驗簽全過（正向 `verified_7case_smoke`；錯 Deployment ID／篡改簽章／錯 Manifest SHA 全數拒收）。
-  - **G3 Neon Free PostgreSQL 逐時資料 Gate**：**資料 Gate `PASSED`（`6/6` 站 `ready_full_lags`）；GitHub Actions 自動排程 `event=schedule` 尚待合併後實測** — 官方 `AQX_P_488`（786 筆）＋ `AQX_P_432`（Run `51834537598`，`19:00Z`）融合達每站 `136` 槽、`valid_history_24h=6/6`、`freshness_lag_hours=0.207h`、`lags_present=[0,1,3,48,168]`、`long_lags_missing=[]`、`ml_history_ready=true`。原 Workflow ID `464857999` 歷經 7 小時與 `disable -> enable` 仍為 `event=schedule=0`，已更名為 `.github/workflows/w6-realml-g3-hourly-collector-cron.yml`（單一離峰 `27 * * * *`）待合併後獨立驗證真實自動觸發。
-  - **正式 Production Cutover（Issue #40）**：維持 **`HOLD`**（正式 Production Lite `https://air-guard-ai-mu.vercel.app/` 目前零異動，正式站 `ml_live_verified=not_run` / API 實測 `ml_live_verified=false`；待自動排程驗證與 Owner 核准切流；W3 Test 持續密封 `sealed_not_evaluated`）。
+## ✅ Production Real ML 上線驗收（2026-12-26）
 
-| 功能模組 | 已上線（Production Live） | 隔離 Canary／離線驗證／合成展示 | 尚未啟用／待授權（Issue #40 HOLD） |
-|---|---|---|---|
-| **臺中六站地圖與測站清單（`AQX_P_07`）** | ✅ 預設 Live 即時載入臺中 6 站（`28/29/30/31/32/88`）TWD97 座標 | ✅ 合成示範與缺座標保護 | — |
-| **官方即時 AQI 與活動指引（`AQX_P_432`）** | ✅ 預設 Live 即時 AQI、當小時 PM2.5、移動平均 PM2.5 與官方指引（`moenv-aqi-rules-2025.1`） | ✅ 8 種合成情境（含過期／快取／503 降級） | — |
-| **逐時 PM2.5 歷史趨勢（`AQX_P_13`／`AQX_P_488`／`AQX_P_432`）** | ✅ Live 查詢官方日更逐時歷史（缺值保留 `null` 不補 0） | ✅ Neon Free G3 已達 `6/6` 站 `ready_full_lags`（136 槽、`long_lags_missing=[]`、`freshness=0.207h`）；Canary Pooled TLS 唯讀實測通過 | ⏸️ GitHub Actions 真實 `event=schedule` 觸發驗收（更名新 Workflow ID 待合併後實測） |
-| **W3 1／3／6h PM2.5 ML 預測** | ⚠️ 安全降級 `HTTP 503`（明示 `官方監測正常、真實 ML 預測仍未部署`） | ✅ G1 Linux Py3.12 Parity `18/18` PASS；G4 隔離 Canary `dpl_CqszM1kTvEqdzM68B9wMjzRFJCRg` 實測 `ml_runtime_ready=true`、六站 `+1h/+3h/+6h` 與 7/7 Cloud Smoke + HMAC Attestation PASS（`0 MiB CUDA`） | ⏸️ 正式 Production 切流尚未核准（正式站 `ml_live_verified=not_run`，API 實測 `ml_live_verified=false`）、Production Cutover（HOLD）、W3 Test 持續密封（`sealed_not_evaluated`） |
-| **6h 活動時段比較與暴露估算（FR-06／08）** | ⚠️ 無已驗證未來預測時誠實回傳 `503 unavailable`、`0%` 覆蓋（不以現況／歷史冒充未來） | ✅ PR #56 統一 W3/W4/W5 離散覆蓋契約；手動 Synthetic Demo 展示誤差內保守不硬排與 2h `50%` 覆蓋（單位 `μg·h/m³`，非個人吸入劑量） | ⏸️ 待隔離 Canary 7-Case Smoke 通過且 Owner 核准切流後啟用 |
-| **W4 受控 Domain Agent（FR-05）** | ✅ Agent-first 三分頁（AI 決策／空品地圖／分析依據）＋ Live **Rule-only** 確定性編排（`verify_output`＋去敏 Tool Trace） | ✅ Track B 30 題（A01–F05）於 Rule-only 與 Mock LLM 均達 `30/30` | ⏸️ 真實外部 LLM API（`external_llm_verified=not_run`）、P1 SHAP 可解釋性與跨日活動紀錄 |
+| 驗收項目 | 結果 |
+|---|---|
+| 原網站 Live ML Smoke | **7/7 PASS**，0 failed、0 degraded、0 blocked（外部腳本驗收） |
+| 六站 × 三時距真實預測 | **18/18 PASS**，六站 `28/29/30/31/32/88`，+1／+3／+6h |
+| Model Runtime | `model_bundle_ready=true`、`ml_runtime_ready=true`、`model_trust_status=verified_pinned` |
+| 模型來源、資料來源 | Private Blob 完整性 SHA256 綁定、Neon Pooled TLS 唯讀逐時歷史、環境部官方 AQI |
+| 活動估算／Agent／安全契約 | 7/7 中含 1h 100% 覆蓋、2h 50% 覆蓋（不內插）、Rule-only Agent、非法時距與假未來來源 HTTP 422 拒絕 |
+| HMAC 驗簽 | **外部離線驗簽 PASS**（含 Deployment ID、簽章及 Manifest 三項負向測試）；**線上 `ml_live_verified=false`／`not_attested`**，尚未將憑證配置於 Production |
+| 正式 Deployment | `dpl_BMA4Q7wrJxPdrtXR9oNEz3PFfiqv`（[PR #72](https://github.com/sam052003/AirGuard-AI/pull/72)；Merge `79a7def`） |
 
----
+> **誠實邊界**：真實 ML 預測已通過外部 7/7 與 18/18 驗收，但線上 Health 的 `ml_live_verified` 仍為 `false`（`not_attested`），不能誤稱線上簽章狀態已通過。Agent 為 **Rule-only**（`llm_ready=false`，尚未啟用外部 LLM）；離線 Validation MAE 是模型誤差參考，**不是**個別預測信賴區間；逐時長 lag 仍可能缺值，系統遵循不補零、安全降級。
 
-## 現場展示操作流程（5 分鐘快速路線）
+**期末文件**：[最終報告](docs/final/AirGuard_AI_Final_Report.md) ｜ [5–8 分鐘展示腳本](docs/final/demo-script.md) ｜ [交付檢核清單](docs/final/submission-checklist.md) ｜ [系統設計](DESIGN.md)
 
-完整 5–8 分鐘簡報講稿詳見 [`docs/final/demo-script.md`](docs/final/demo-script.md)：
+### 現場 Demo 建議流程（Live-first）
 
-1. **開啟首頁（預設 Live Mode）**：進入 https://air-guard-ai-mu.vercel.app/ ，說明頁首「MOENV 金鑰／來源設定：已設定（個別資料依實際查詢結果判斷）」與「官方監測正常、真實 ML 預測仍未部署」之誠實狀態。
-2. **切換臺中六座官方測站**：在地圖或列表切換西屯（`32`）、大里（`30`）、豐原（`28`）、忠明（`31`）、沙鹿（`29`）、臺灣大道（`88`），展示測站尺度定位與無道路級捏造原則。
-3. **檢視官方 AQI 與活動指引**：確認官方發布 AQI、當小時 PM2.5、移動平均 PM2.5 三欄分離、發布／擷取時間、新鮮度徽章及 `moenv-aqi-rules-2025.1`（一般／敏感／未指定族群）。
-4. **檢視 24h 逐時歷史趨勢**：說明 `AQX_P_13` 為環境部**每日批次更新**（非每小時即時流），缺值以空心圓點斷開絕不補 0。
-5. **展示 Live 無模型安全降級**：指明未來 1／3／6h 預測與活動暴露估算誠實回傳 `503`／`0%` 覆蓋，以及 Live Rule-only Agent 回傳 `partial` 並可展開 6 步去敏 Tool Trace。
-6. **手動切換「離線合成示範」**：切換至 Synthetic Demo（指出琥珀色「合成示範資料，非即時監測」橫幅），展示 1／3／6h 離散預測與 ±Validation MAE、活動時長 `2h` 之 `50%` 覆蓋率、失效情境（如 `stale_aqi`／`missing_model`）與 Agent `>6h` `out_of_horizon`。
-7. **切回「正式模式（Live）」**：確認畫面立即清空合成預測並回復正式官方監測，展現跨模式非同步競態隔離。
-
----
-
-## 歷史雲端驗收快照（2026-12-09 W6a／W6b2，非目前即時數值）
-
-- **W6b2 Live MOENV 雲端正式驗收（`live_moenv_verified=passed`）**：2026-12-09 GitHub Actions [Run #48260623830](https://github.com/sam052003/AirGuard-AI/actions/runs/48260623830) **6/6 Passed**（驗證 `AQX_P_07`、`AQX_P_432`、`AQX_P_13` 及兩項無模型 HTTP 503 保護；[Artifact #16263465151](https://github.com/sam052003/AirGuard-AI/actions/runs/48260623830/artifacts/16263465151)）。當日快照（西屯 AQI `52`、PM2.5 `9.0 μg/m³`、`AQX_P_13` 滯後 `17.42h`）僅屬 2026-12-09 驗收紀錄，**不是**目前即時值。
-- **W6a Synthetic-only 回歸與初版驗收**：2026-12-09 [Run #48252207893](https://github.com/sam052003/AirGuard-AI/actions/runs/48252207893)（12/12 Passed）與加設金鑰後之 [Run #48261195869](https://github.com/sam052003/AirGuard-AI/actions/runs/48261195869)（`profile=synthetic_only` 10/10 Passed）。詳見 [W6a 驗收報告](docs/w6a-production-acceptance.md) 與 [W6b 驗收報告](docs/w6b-live-moenv-acceptance.md)。
+1. 開啟 [Live Demo](https://air-guard-ai-mu.vercel.app/)；確認 Live 模式及官方資料時間戳、來源、新鮮度。
+2. 於六站地圖切換西屯（32）、大里（30）、豐原（28）、忠明（31）、沙鹿（29）、臺灣大道（88）。
+3. 展示官方 AQI／PM2.5、24h 歷史趨勢與 **非合成** +1／+3／+6h W3 模型預測，辨別模型預測與官方現況。
+4. 展示活動估算與 Agent 判斷依據；說明 MAE 誤差內採保守比較，以及 2h 不支援時點不內插。
+5. 如需展示離線合成情境，手動切換 Synthetic Demo，並清楚標示與正式即時資料不同；展示後切回 Live。
 
 ---
 
@@ -120,19 +102,21 @@ AirGuard AI 將環境部的**官方 AQI 與歷史每小時 PM2.5**、短期 ML �
 
 ---
 
-## 4. 系統架構（Production 現況 vs 離線／待授權邊界）
+## 4. 系統架構（2026-12-26 Production Real ML Live）
 
 ```mermaid
 flowchart LR
-    U["使用者瀏覽器"] -->|"HTTPS /api/v1/*"| FE["Vercel 前端：air-guard-ai\nNext.js 15 App Router\n預設 Live-first ＋ 手動 Synthetic Demo"]
-    FE -->|"Server-side Rewrite"| BE["Vercel 後端：air-guard-ai-pm7m\nFastAPI Python 3.12 Lite\nW1 Parser ＋ W4 Rule-only Agent ＋ AQI Rules"]
-    BE -->|"Live Mode（已上線）"| MOENV["環境部 API v2\nAQX_P_07 / 432 / 13"]
-    BE -->|"Synthetic Demo（手動）"| DEMO["離線合成 6 站與 8 情境\n2026-12-01 14:00 TST"]
-    BE -.->|"Issue #40 HOLD（尚未部署）"| ML["離線已驗證 W3 18 檔模型\n(models/w3_taichung6/ 本機 Git-ignored)"]
-    BE -.->|"Issue #40 HOLD（尚未啟用）"| PG["雲端 PostgreSQL ＋ 每小時 AQX_P_432 Collector\n(CI PG16 契約已驗證，未建立實體)"]
+    U["使用者"] --> FE["Vercel Next.js 前端：air-guard-ai<br/>Live-first／手動 Synthetic Demo"]
+    FE -->|"/api/v1/*"| BE["Vercel FastAPI Python 3.12：air-guard-ai-pm7m"]
+    BE --> MOENV["環境部 API：AQX_P_07／432／13"]
+    BE --> PG["Neon PostgreSQL<br/>逐時歷史（唯讀）"]
+    COL["Cloudflare Scheduler + GitHub Actions<br/>G3 逐時收集"] --> PG
+    BE --> BLOB["Vercel Private Blob<br/>W3 18 組已驗證 ML 模型"]
+    BE --> RULES["Rule-only Agent + 官方 AQI 活動指引"]
+    BE --> DEMO["隔離 Synthetic Demo<br/>非即時監測"]
 ```
 
-LLM 解析情境與呼叫白名單工具，**數值運算、模型推論與官方活動規則判定一律由確定性程式執行**；系統不產生「官方未來 AQI」。詳細模組圖見 [`docs/architecture.mmd`](docs/architecture.mmd)、[`docs/agent-flowchart.mmd`](docs/agent-flowchart.mmd) 與 [期末最終報告 §4](docs/final/AirGuard_AI_Final_Report.md)。
+**可信任邊界**：真實模型僅產生測站尺度 +1／+3／+6h PM2.5 預測，不生成官方未來 AQI；Rule-only Agent 執行白名單工具、來源驗證與安全降級。長 lag 缺值不補 0；外部 LLM 未啟用。細節見 [架構文件](docs/architecture.mmd)、[Agent 流程](docs/agent-flowchart.mmd) 與 [期末報告](docs/final/AirGuard_AI_Final_Report.md)。
 
 ---
 
@@ -156,7 +140,7 @@ LLM 解析情境與呼叫白名單工具，**數值運算、模型推論與官�
 
 ---
 
-## 7. 文件導覽
+## 7. 文件導覽（含歷史上線準備文件）
 
 - **期末交付文件**：[AirGuard AI 期末專題最終報告](docs/final/AirGuard_AI_Final_Report.md)、[5–8 分鐘現場展示腳本](docs/final/demo-script.md)、[期末交付檢核清單](docs/final/submission-checklist.md)
 - **規格與架構**：[DESIGN.md](DESIGN.md)、[需求與驗收規格（SRS v3）](docs/requirements.md)、[可實作性審查](docs/feasibility-audit.md)、[官方資料來源](docs/data-sources.md)、[API Contract（v0.3）](docs/api-contract.md)、[實驗計畫](docs/evaluation-plan.md)、[版本變更記錄](docs/decisions/2026-11-24-scope-decision.md)
