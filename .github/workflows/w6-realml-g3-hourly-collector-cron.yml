@@ -20,6 +20,14 @@ on:
     - cron: "27 * * * *"
   workflow_dispatch:
     inputs:
+      trigger_source:
+        description: "非可信之觸發來源自述稽核標記（manual=人工執行；external_cron=外部排程自述，絕不可單憑此欄判定外部排程成功，須交叉核對外部排程紀錄、Run ID 與 Neon 入庫資料）"
+        type: choice
+        required: false
+        default: "manual"
+        options:
+          - "manual"
+          - "external_cron"
       dry_run_note:
         description: "人工執行備註（僅作執行紀錄）"
         required: false
@@ -65,6 +73,10 @@ jobs:
         env:
           MOENV_API_KEY: ${{ secrets.MOENV_API_KEY }}
           AIRGUARD_COLLECTOR_DATABASE_URL: ${{ secrets.AIRGUARD_COLLECTOR_DATABASE_URL }}
+          TRIGGER_SOURCE_INPUT: ${{ inputs.trigger_source }}
+          GITHUB_SCHEDULE_CRON: ${{ github.event.schedule }}
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
+          GITHUB_ACTOR_VAL: ${{ github.actor }}
         run: |
           python - <<'PY'
           import json
@@ -88,6 +100,9 @@ jobs:
           if ep.get("is_neon_pooler"):
               print("ERROR: collector_must_use_neon_direct_tls_not_pooler", file=sys.stderr)
               sys.exit(2)
+          ev_name = os.environ.get("GITHUB_EVENT_NAME", "unknown")
+          is_native_schedule = ev_name == "schedule"
+          claimed_src = "github_schedule" if is_native_schedule else (os.environ.get("TRIGGER_SOURCE_INPUT") or "manual")
           print(json.dumps({
               "preflight": "passed",
               "moenv_secret_present": True,
@@ -95,8 +110,18 @@ jobs:
               "connection_mode": ep.get("connection_mode"),
               "tls_required": ep.get("tls_required"),
               "is_neon_pooler": ep.get("is_neon_pooler"),
-              "trigger_event": os.environ.get("GITHUB_EVENT_NAME", "unknown"),
-              "schedule_cron": "27 * * * *",
+              "github_run_id": os.environ.get("GITHUB_RUN_ID_VAL") or None,
+              "github_actor": os.environ.get("GITHUB_ACTOR_VAL") or None,
+              "trigger_event": ev_name,
+              "trigger_source_claimed": claimed_src,
+              "trigger_source_verified": is_native_schedule,
+              "trigger_source_trust_note": (
+                  "verified_by_github_schedule_event"
+                  if is_native_schedule
+                  else "untrusted_self_asserted_input_requires_external_log_and_neon_cross_check"
+              ),
+              "github_event_schedule": os.environ.get("GITHUB_SCHEDULE_CRON") or None,
+              "configured_schedule_cron": "27 * * * *",
           }, indent=2))
           PY
 
@@ -173,6 +198,11 @@ jobs:
 
       - name: Write sanitized GitHub Step Summary (no secrets or DSN)
         if: always()
+        env:
+          TRIGGER_SOURCE_INPUT: ${{ inputs.trigger_source }}
+          GITHUB_SCHEDULE_CRON: ${{ github.event.schedule }}
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
+          GITHUB_ACTOR_VAL: ${{ github.actor }}
         run: |
           python - <<'PY'
           import json
@@ -193,11 +223,17 @@ jobs:
           f42 = load_json("collector-artifacts/hourly-42-feature-verdict.json") or {}
           up = col.get("upsert") or {}
           event_name = os.environ.get("GITHUB_EVENT_NAME", "unknown")
+          is_native_schedule = event_name == "schedule"
+          claimed_source = "github_schedule" if is_native_schedule else (os.environ.get("TRIGGER_SOURCE_INPUT") or "manual")
+          sched_cron = os.environ.get("GITHUB_SCHEDULE_CRON") or "n/a"
+          run_id_val = os.environ.get("GITHUB_RUN_ID_VAL") or "unknown"
+          actor_val = os.environ.get("GITHUB_ACTOR_VAL") or "unknown"
 
           lines = [
               "## W6-RealML-G3 Hourly AQX_P_432 Collector Summary",
               "",
-              f"- **trigger_event**: `{event_name}` (`cron: \"27 * * * *\"` + manual `workflow_dispatch`)",
+              f"- **trigger_event**: `{event_name}` (`run_id={run_id_val}`, `actor={actor_val}`, `trigger_source_claimed={claimed_source}`, `trigger_source_verified={str(is_native_schedule).lower()}`, `github.event.schedule={sched_cron}`, configured=`27 * * * *`)",
+              "- **audit_notice**: `workflow_dispatch.inputs.trigger_source` 為非可信自述欄位，不可單憑 `external_cron` 判定外部排程成功；須與 Cloudflare Scheduled Event 紀錄、GitHub Run ID／時間／身分及 Neon 六站新鮮度交叉核對。",
               f"- **retrieved_at_utc**: `{col.get('retrieved_at_utc')}`",
               f"- **accepted_for_upsert**: `{col.get('accepted_for_upsert')}` / 6",
               f"- **upsert**: inserted=`{up.get('inserted')}`, deduplicated=`{up.get('deduplicated')}`, conflicts=`{up.get('conflicting_redeliveries')}`, rejected=`{up.get('rejected')}`",
