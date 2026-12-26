@@ -1,7 +1,12 @@
 # AirGuard AI｜正式網站（`air-guard-ai` ＋ `air-guard-ai-pm7m`）最終 ML 整合、Cutover 與 Rollback 操作書
 
 **最後更新**：2026-12-26（Final Integration Sprint，分支 `feat/final-production-ml-integration`，基準 `main` `c6dfb78d3e09bab578115a264b7a13645f139841`）  
-**核心原則**：把已驗證的 18 模型 Private Blob Runtime、Neon Pooled TLS 唯讀 Reader 與 Rule-only 8 工具 Agent 整合回唯一正式後端 `air-guard-ai-pm7m`，保留唯一正式前端 `air-guard-ai`（`https://air-guard-ai-mu.vercel.app/`），不新建專案、不重訓模型、不升級付費方案，且切流全程可於 `< 2 分鐘` 回滾至 Lite 模式。
+**核心原則**：把已驗證的 18 模型 Private Blob Runtime、Neon Pooled TLS 唯讀 Reader 與 Rule-only 8 工具 Agent 整合回唯一正式後端 `air-guard-ai-pm7m`，保留唯一正式前端 `air-guard-ai`（`https://air-guard-ai-mu.vercel.app/`），不新建專案、不重訓模型、不升級付費方案，且切流全程保留 Lite 回滾能力（操作目標 `< 2 分鐘`，尚未經正式 Production 實測計時）。
+
+> **重要合併與部署風險聲明（Release Safety）**：
+> - `air-guard-ai-pm7m`（`prj_h2b6ASOYVkoZ9nC20t5w9WwJgi95`）已 Git 連動 `sam052003/AirGuard-AI` 的 `main` 分支（`productionBranch: "main"`, `rootDirectory: null`）。
+> - **合併 PR #71 至 `main` 將自動觸發 `air-guard-ai-pm7m` 的正式建置與部署**（於 Vercel Hobby 建置額度可用時），並將根目錄 `pyproject.toml` 預設依賴由原本 4 項 Lite 套件變更為 12 項 CPU-only ML ＋ PostgreSQL Reader 套件。
+> - **不得將「尚未配置 ML 環境變數」等同於「沒有正式部署風險」**：即便未設 ML 環境變數時 `api.index:app` 會安全降級維持 Lite API 行為，建置體積、Vercel Python Builder 打包結果與線上冷啟動仍存在實質變更。**合併前必須確認 `air-guard-ai-pm7m` 自身之 PR Preview 建置實測為 `READY`（非 Rate Limited），並核對實際 Vercel Build Log 封裝體積 `< 500 MB` 與零 Runtime Import Error**。
 
 ---
 
@@ -57,17 +62,18 @@
 
 ---
 
-## 4. Cutover 驗證與 `< 2 分鐘` 緊急回滾 Checklist
+## 4. Cutover 驗證與緊急回滾 Checklist（回滾時間均為操作目標，待正式演練實測）
 
-### 切流步驟（僅於所有 Release Gate 通過且 Owner 核准 Go 後執行）
-1. 停用 `air-guard-ai-v8rv` 與 `airguard-w3-ml-preview` 的 Git 自動部署，確認 `air-guard-ai-pm7m` Hobby 部署額度恢復可用。
-2. 合併本 Final Integration PR 至 `main`，確認 `air-guard-ai-pm7m` 建置 READY（此時因尚未設 `AIRGUARD_MODEL_DELIVERY_SOURCE`，Production 仍安全維持 Lite 運作）。
-3. 於 `air-guard-ai-pm7m` 設定第 3 節所列環境變數並觸發單次 Production Redeploy。
-4. 立即驗證正式前端同源網址 `https://air-guard-ai-mu.vercel.app`：
+### 合併與切流安全順序（避免未驗證建置直接進入正式環境）
+1. **解除冗餘 Git 自動部署並等待 Hobby 額度恢復**：先由 Owner 停用 `air-guard-ai-v8rv` 與 `airguard-w3-ml-preview` 的 Git 自動部署（不刪除專案、不升級付費），待 Vercel Hobby 24h 建置速率限制解除。
+2. **先驗證 PR #71 在 `air-guard-ai-pm7m` 的 Vercel Preview 建置 READY**：於合併至 `main` 之前，重觸發 PR #71 的 `air-guard-ai-pm7m` Preview 部署，核對真實 Vercel Build Log（確認無 `LAMBDA_SIZE_EXCEEDED`、無 `nvidia-nccl-cu12`、Lambda Artifact 與未壓縮體積符合 500 MB 限制且 `/api/v1/health?mode=live` 回傳 200 Lite 狀態）。
+3. **完成 G3 連續 3 小時四向交叉驗收並由 Owner 合併 PR #71 至 `main`**：合併後 `air-guard-ai-pm7m` 將自動部署新版 CPU-only 映像（此時尚未配置 ML 環境變數，確認正式站仍維持正常 Lite 服務）。
+4. **Owner 核准後於 `air-guard-ai-pm7m` 設定第 3 節所列環境變數並觸發單次 Production Redeploy**。
+5. **立即驗證正式前端同源網址 `https://air-guard-ai-mu.vercel.app`**：
    - `GET /api/v1/health?mode=live`：`moenv_ready=true`、`model_bundle_ready=true`、`manifest_pinned=true`、`hourly_store_configured=true`、`hourly_history_fresh_verified=true`、`ml_runtime_ready=true`、`planner_mode="rule_only"`。
    - 執行 `py scripts/w6c_live_ml_smoke.py --base-url https://air-guard-ai-mu.vercel.app --expected-model-version w3-v1-f25afb32-ffca6a0b ...` 達 **7/7 PASS**，並簽發綁定新 `VERCEL_DEPLOYMENT_ID` 之 HMAC Attestation。
    - 瀏覽器實際檢核臺中六站（`28/29/30/31/32/88`）即時 AQI、`+1/+3/+6h` 預測與 MAE、Agent 問答、活動時段比較、暴露估算、敏感族群官方指引、超過 `+6h` 誠實拒答與 Synthetic Demo 隔離。
 
-### 緊急回滾至 Lite API（`< 2 分鐘`，零資料遺失）
-- **方式 A（最快 ~30 秒）**：於 Vercel Dashboard → `air-guard-ai-pm7m` → Deployments → 對前一筆穩定 Lite Deployment 點選 **Promote to Production**。
-- **方式 B（環境變數一鍵降級）**：將 `air-guard-ai-pm7m` 之 `AIRGUARD_MODEL_DELIVERY_SOURCE` 設為 `disabled` 並 Redeploy，立即恢復 Lite 安全降級；官方 AQI、歷史查詢、Rule-only Agent、Synthetic Demo 與 Neon G3 Collector 均不受影響。
+### 緊急回滾至 Lite API（操作目標 `< 2 分鐘`，目前尚無正式 Production 實測耗時證據，零資料遺失）
+- **方式 A（操作目標約 30 秒，待正式環境實測計時）**：於 Vercel Dashboard → `air-guard-ai-pm7m` → Deployments → 對合併前之穩定 Lite Deployment（例如 `dpl_22MgWWJUgnmPQ7JaRdiQKYFemQin`）點選 **Promote to Production**。
+- **方式 B（環境變數快速降級，操作目標 `< 2 分鐘`，待正式環境實測計時）**：將 `air-guard-ai-pm7m` 之 `AIRGUARD_MODEL_DELIVERY_SOURCE` 設為 `disabled` 並 Redeploy，立即恢復 Lite 安全降級；官方 AQI、歷史查詢、Rule-only Agent、Synthetic Demo 與 Neon G3 Collector 均不受影響。

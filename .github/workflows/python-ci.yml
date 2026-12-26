@@ -57,20 +57,46 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Install AirGuard [ml-cpu] in clean isolated venv (xgboost-cpu==3.2.0, zero NVIDIA CUDA wheels)
+      - name: Install default root pyproject.toml in clean isolated venv (CPU-only ML + Postgres, zero NVIDIA CUDA wheels)
         run: |
           python -m venv /tmp/airguard-ml-cpu-venv
           /tmp/airguard-ml-cpu-venv/bin/python -m pip install --upgrade pip
-          /tmp/airguard-ml-cpu-venv/bin/python -m pip install -c requirements.lock.txt --no-cache-dir -e ".[ml-cpu]"
-      - name: Measure Linux x86_64 Python 3.12 CPU-only unpacked site-packages size and synthetic 18-model load
+          /tmp/airguard-ml-cpu-venv/bin/python -m pip install -c requirements.lock.txt --no-cache-dir -e "."
+      - name: Verify root api.index:app cold-start (zero eager ML imports, zero Runtime Import Error) and Lite API safety when ML disabled
+        run: |
+          /tmp/airguard-ml-cpu-venv/bin/python - <<'PY'
+          import importlib, json, os, sys
+          os.environ["AIRGUARD_MODEL_DELIVERY_SOURCE"] = "disabled"
+          os.environ["AIRGUARD_CANARY_MODEL_SOURCE"] = "disabled"
+          os.environ["AIRGUARD_MODEL_BUNDLE_DIR"] = "/tmp/nonexistent_airguard_models_ci_check"
+          os.environ.pop("AIRGUARD_DATABASE_URL", None)
+          os.environ.pop("DATABASE_URL", None)
+          mod = importlib.import_module("api.index")
+          heavy_loaded = [m for m in ("airguard.ml", "numpy", "scipy", "sklearn", "xgboost") if m in sys.modules]
+          assert not heavy_loaded, f"Heavy ML eagerly imported at cold start: {heavy_loaded}"
+          from fastapi.testclient import TestClient
+          client = TestClient(mod.app)
+          r_live_h = client.get("/api/v1/health?mode=live")
+          assert r_live_h.status_code == 200
+          rh = r_live_h.json()
+          assert rh["readiness"]["model_bundle_ready"] is False
+          assert rh["readiness"]["hourly_store_configured"] is False
+          r_live_fc = client.post("/api/v1/forecast", json={"station_id": "32", "horizons": [1, 3, 6], "mode": "live"})
+          assert r_live_fc.status_code == 503 and r_live_fc.json()["is_synthetic"] is False
+          r_demo_fc = client.post("/api/v1/forecast", json={"station_id": "32", "horizons": [1, 3, 6], "mode": "synthetic_demo"})
+          assert r_demo_fc.status_code == 200 and r_demo_fc.json()["is_synthetic"] is True
+          r_demo_ag = client.post("/api/v1/agent/query", json={"query_text": "現在西屯站適合慢跑嗎？", "station_id": "32", "population_group": "general", "mode": "synthetic_demo"})
+          assert r_demo_ag.status_code == 200 and r_demo_ag.json()["verification"]["passed"] is True
+          print(json.dumps({"root_default_cold_start_ok": True, "heavy_loaded_at_import": heavy_loaded, "lite_live_forecast_status": r_live_fc.status_code, "synthetic_demo_ok": True}))
+          PY
+      - name: Measure Linux x86_64 Python 3.12 default root pyproject unpacked size and synthetic 18-model load
         run: |
           mkdir -p probe-artifacts
           /tmp/airguard-ml-cpu-venv/bin/python scripts/w6c2_cpu_ml_probe.py \
             --require-no-nvidia-on-linux \
             --json-out probe-artifacts/w6c2-linux-py312-cpu-ml-probe.json
-      - name: Install optional [postgres] extra and run W6c2b1/W6c2b2a/W6c2b2b-Prep preview bundle, Canary manifest & synthetic Linux parity check
+      - name: Run W6c2b1/W6c2b2a/W6c2b2b-Prep preview bundle, Canary manifest & synthetic Linux parity check on default root venv
         run: |
-          /tmp/airguard-ml-cpu-venv/bin/python -m pip install -c requirements.lock.txt --no-cache-dir -e ".[ml-cpu,postgres]"
           /tmp/airguard-ml-cpu-venv/bin/python scripts/w6c2b_preview_ml_bundle_check.py \
             --require-no-nvidia-on-linux \
             --json-out probe-artifacts/w6c2b-linux-py312-preview-ml-bundle-check.json
