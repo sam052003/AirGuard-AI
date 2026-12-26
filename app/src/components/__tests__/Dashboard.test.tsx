@@ -13,6 +13,7 @@ import type {
   ActivityEstimateResponse,
   AgentQueryResponse,
   AqiResponse,
+  DataMode,
   ForecastResponse,
   HealthResponse,
   HistoryResponse,
@@ -100,9 +101,12 @@ vi.mock("@/lib/api", () => ({
     } satisfies ActivityEstimateResponse,
     error: null,
   })),
-  postAgentQuery: vi.fn(async () => ({
+  postAgentQuery: vi.fn(async (payload?: { mode?: DataMode }) => ({
     ok: true,
     httpStatus: 200,
+    offline: false,
+    dataModeHeader: payload?.mode ?? "synthetic_demo",
+    errorMessage: null,
     data: {
       status: "ok",
       planner_mode: "rule_only",
@@ -720,6 +724,597 @@ describe("AgentQueryPanel", () => {
         expect.any(AbortSignal),
       );
     });
+  });
+
+  it("renders structured official_guidance, considered_windows, ranking_reliable, exposure_estimate, MAE, and avoids false ML-not-deployed warning on Live AQI-only or loaded-model failure", async () => {
+    const mockedPostAgent = vi.mocked(postAgentQuery);
+    mockedPostAgent.mockClear();
+
+    // 1) 完整 8 工具結構化回覆（含官方指引、1/3h 預測＋MAE、保守平手 considered_windows、暴露估算 100% 覆蓋）
+    mockedPostAgent.mockResolvedValueOnce({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "live",
+      errorMessage: null,
+      data: {
+        status: "partial",
+        planner_mode: "rule_only",
+        interpreted_request: {
+          station_id: "32",
+          activity_type: "cycling",
+          population_group: "general",
+          requested_horizons: [1, 3],
+          ranking_reliable: false,
+          preferred_horizon_hours: null,
+          forecast_freshness_status: "current",
+          missing_long_lags: ["lag_48h", "lag_168h"],
+          freshness_warnings: [],
+        },
+        official_aqi: {
+          station_id: "32",
+          station_name: "西屯",
+          official_aqi: 61,
+          aqi_level: "moderate",
+          aqi_category: "普通",
+          observed_pm25_ug_m3: 24.0,
+          published_at_utc: "2026-12-26T05:00:00+00:00",
+          retrieved_at_utc: "2026-12-26T05:30:00+00:00",
+          is_cached: false,
+          freshness_status: "current",
+          source_id: "AQX_P_432",
+        },
+        official_guidance: {
+          status: "ok",
+          rule_version: "moenv-aqi-rules-2025.1",
+          effective_date: "2025-01-01",
+          aqi_level: "moderate",
+          aqi_category: "普通",
+          population_group: "general",
+          guidance_text: "正常戶外活動。",
+          health_impact: "空氣品質普通。",
+          source_url: "https://airtw.moenv.gov.tw/cht/Information/Standard/AirQualityIndicatorNew.aspx",
+        },
+        forecasts: [
+          {
+            station_id: "32",
+            horizon_hours: 1,
+            pm25_ug_m3: 24.8,
+            model_name: "xgboost",
+            model_version: "w3-v1-f25afb32-ffca6a0b",
+            origin_at: "2026-12-26T05:00:00+00:00",
+            target_at: "2026-12-26T06:00:00+00:00",
+            error_reference: { mae_ug_m3: 2.84 },
+            is_official_aqi: false,
+          },
+          {
+            station_id: "32",
+            horizon_hours: 3,
+            pm25_ug_m3: 25.4,
+            model_name: "xgboost",
+            model_version: "w3-v1-f25afb32-ffca6a0b",
+            origin_at: "2026-12-26T05:00:00+00:00",
+            target_at: "2026-12-26T08:00:00+00:00",
+            error_reference: { mae_ug_m3: 3.85 },
+            is_official_aqi: false,
+          },
+        ],
+        considered_windows: [
+          {
+            horizon_hours: 1,
+            predicted_pm25_ug_m3: 24.8,
+            unit: "μg/m³",
+            mae_ug_m3: 2.84,
+            model_version: "w3-v1-f25afb32-ffca6a0b",
+            is_official_aqi: false,
+          },
+          {
+            horizon_hours: 3,
+            predicted_pm25_ug_m3: 25.4,
+            unit: "μg/m³",
+            mae_ug_m3: 3.85,
+            model_version: "w3-v1-f25afb32-ffca6a0b",
+            is_official_aqi: false,
+          },
+        ],
+        exposure_estimate: {
+          status: "ok",
+          station_id: "32",
+          exposure_index_ug_h_m3: 24.8,
+          unit: "μg·h/m³",
+          coverage_ratio: 1.0,
+          covered_duration_h: 1.0,
+          total_duration_h: 1.0,
+          is_personal_inhaled_dose: false,
+          segments: [
+            {
+              segment_label: "+1h 未來時段（前 1h）",
+              station_id: "32",
+              concentration_ug_m3: 24.8,
+              duration_h: 1.0,
+              unit: "μg/m³",
+              concentration_source: "model_pm25:w3-v1-f25afb32-ffca6a0b (+1h)",
+            },
+          ],
+          limitations: [],
+        },
+        recommendation: "【官方現況 AQX_P_432】西屯測站官方 AQI 為 61。",
+        clarification_prompts: [],
+        sources: [],
+        limitations: [],
+        tool_trace: [
+          { step: 1, tool_name: "forecast_pm25", status: "ok", elapsed_ms: 15.0, source_version: "w3-v1-f25afb32-ffca6a0b" },
+        ],
+        verification: { passed: true, checks_run: ["a", "b", "c"], violations: [] },
+        generated_at: "2026-12-26T05:30:00+00:00",
+        trace_id: "trace-full-8tools",
+      },
+    });
+
+    const { rerender } = render(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="live"
+        scenario="normal"
+        modelBundleReady={true}
+      />,
+    );
+
+    // 自由輸入查詢應傳送 activity_type: null，讓後端 interpret_query 辨識「騎單車」而非硬編碼 jogging
+    fireEvent.change(screen.getByLabelText("輸入空氣品質與戶外活動查詢問題"), {
+      target: { value: "未來 1h 與 3h 騎單車 1 小時暴露估算" },
+    });
+    fireEvent.click(screen.getByTestId("agent-submit-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("agent-exposure-card")).toBeInTheDocument();
+    });
+
+    expect(mockedPostAgent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        activity_type: null,
+        query_text: "未來 1h 與 3h 騎單車 1 小時暴露估算",
+      }),
+      expect.any(AbortSignal),
+    );
+    expect(screen.getByTestId("agent-official-guidance-card")).toHaveTextContent("moenv-aqi-rules-2025.1");
+    expect(screen.getByTestId("agent-window-comparison-card")).toHaveTextContent("誤差範圍內／證據不足，不強制排序");
+    expect(screen.getByTestId("agent-exposure-card")).toHaveTextContent("24.80");
+    expect(screen.getByTestId("agent-exposure-card")).toHaveTextContent("非個人真實吸入劑量");
+    expect(screen.getByTestId("agent-forecast-freshness-disclosure")).toHaveTextContent("lag_48h、lag_168h");
+    expect(screen.queryByTestId("agent-live-ml-honesty-note")).not.toBeInTheDocument();
+
+    // 2) Live 模式 modelBundleReady=true 且僅查官方現況（requested_horizons=[]）-> 絕不誤報「真實 ML 尚未啟用」
+    mockedPostAgent.mockResolvedValueOnce({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "live",
+      errorMessage: null,
+      data: {
+        status: "ok",
+        planner_mode: "rule_only",
+        interpreted_request: { station_id: "32", population_group: "general", requested_horizons: [] },
+        official_aqi: {
+          station_id: "32",
+          station_name: "西屯",
+          official_aqi: 61,
+          aqi_category: "普通",
+          published_at_utc: "2026-12-26T05:00:00+00:00",
+          is_cached: false,
+          freshness_status: "current",
+          source_id: "AQX_P_432",
+        },
+        official_guidance: {
+          status: "ok",
+          rule_version: "moenv-aqi-rules-2025.1",
+          effective_date: "2025-01-01",
+          population_group: "general",
+          guidance_text: "正常戶外活動。",
+          source_url: "https://airtw.moenv.gov.tw/cht/Information/Standard/AirQualityIndicatorNew.aspx",
+        },
+        forecasts: [],
+        considered_windows: [],
+        exposure_estimate: null,
+        recommendation: "目前官方 AQI 正常。",
+        clarification_prompts: [],
+        sources: [],
+        limitations: [],
+        tool_trace: [{ step: 1, tool_name: "get_official_aqi", status: "ok", elapsed_ms: 8.0 }],
+        verification: { passed: true, checks_run: ["a"], violations: [] },
+        generated_at: "2026-12-26T05:31:00+00:00",
+        trace_id: "trace-aqi-only",
+      },
+    });
+    fireEvent.click(screen.getByTestId("task-card-air"));
+    await waitFor(() => {
+      expect(screen.getByText(/trace-aqi-only/)).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("agent-live-ml-honesty-note")).not.toBeInTheDocument();
+
+    // 3) Live 模式 modelBundleReady=true 但因資料過期未產出預測 -> 區分為模型已載入之資料／推論降級，絕不說未部署
+    mockedPostAgent.mockResolvedValueOnce({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "live",
+      errorMessage: null,
+      data: {
+        status: "partial",
+        planner_mode: "rule_only",
+        interpreted_request: { station_id: "32", population_group: "general", requested_horizons: [1, 3] },
+        official_aqi: {
+          station_id: "32",
+          station_name: "西屯",
+          official_aqi: 61,
+          aqi_category: "普通",
+          published_at_utc: "2026-12-26T05:00:00+00:00",
+          is_cached: false,
+          freshness_status: "current",
+          source_id: "AQX_P_432",
+        },
+        official_guidance: null,
+        forecasts: [],
+        considered_windows: [],
+        exposure_estimate: null,
+        recommendation: "官方現況正常，但資料過期無法預測。",
+        clarification_prompts: [],
+        sources: [],
+        limitations: [],
+        tool_trace: [{ step: 1, tool_name: "forecast_pm25", status: "unavailable", error_code: "stale_observations", elapsed_ms: 9.0 }],
+        verification: { passed: true, checks_run: ["a"], violations: [] },
+        generated_at: "2026-12-26T05:32:00+00:00",
+        trace_id: "trace-stale-fc",
+      },
+    });
+    fireEvent.click(screen.getByTestId("task-card-window"));
+    await waitFor(() => {
+      expect(screen.getByTestId("agent-live-ml-honesty-note")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("agent-live-ml-honesty-note")).toHaveTextContent("模型已載入，但本次查詢無法產出可靠未來預測（stale_observations）");
+    expect(screen.getByTestId("agent-live-ml-honesty-note")).not.toHaveTextContent("尚未啟用");
+
+    // 4) 跨模式 Header 污染防護：Live 模式收到 X-AirGuard-Data-Mode=synthetic_demo 必拒絕顯示且清除先前合法回覆
+    mockedPostAgent.mockResolvedValueOnce({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "synthetic_demo",
+      errorMessage: null,
+      data: {
+        status: "ok",
+        planner_mode: "rule_only",
+        interpreted_request: { station_id: "32" },
+        official_aqi: null,
+        official_guidance: null,
+        forecasts: [],
+        considered_windows: [],
+        exposure_estimate: null,
+        recommendation: "FAKE SYNTHETIC",
+        clarification_prompts: [],
+        sources: [],
+        limitations: [],
+        tool_trace: [],
+        verification: { passed: true, checks_run: [], violations: [] },
+        generated_at: "2026-12-26T05:33:00+00:00",
+        trace_id: "trace-cross-mode",
+      },
+    });
+    fireEvent.click(screen.getByTestId("agent-submit-btn"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("跨模式污染");
+    });
+    expect(screen.queryByTestId("agent-response-card")).not.toBeInTheDocument();
+    expect(screen.queryByText(/官方現況正常，但資料過期無法預測/)).not.toBeInTheDocument();
+
+    // 5) needs_input 族群未指定時提供一鍵補充條件按鈕
+    const onPopChange = vi.fn();
+    rerender(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="unspecified"
+        mode="synthetic_demo"
+        scenario="normal"
+        onPopulationChange={onPopChange}
+      />,
+    );
+    mockedPostAgent.mockResolvedValueOnce({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "synthetic_demo",
+      errorMessage: null,
+      data: {
+        status: "needs_input",
+        planner_mode: "rule_only",
+        interpreted_request: { station_id: "32", population_group: "unspecified" },
+        official_aqi: null,
+        official_guidance: null,
+        forecasts: [],
+        considered_windows: [],
+        exposure_estimate: null,
+        recommendation: null,
+        clarification_prompts: ["請確認活動對象為一般民眾或敏感族群。"],
+        sources: [],
+        limitations: [],
+        tool_trace: [],
+        verification: { passed: true, checks_run: [], violations: [] },
+        generated_at: "2026-12-26T05:34:00+00:00",
+        trace_id: "trace-needs-input",
+      },
+    });
+    fireEvent.click(screen.getByTestId("agent-submit-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("agent-clarify-sensitive")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByTestId("agent-clarify-sensitive"));
+    expect(onPopChange).toHaveBeenCalledWith("sensitive");
+  });
+
+  it("PR #68 R1 P1: fails closed on missing, empty, unknown, or mismatched X-AirGuard-Data-Mode headers and clears previous valid response", async () => {
+    const mockedPostAgent = vi.mocked(postAgentQuery);
+    mockedPostAgent.mockClear();
+
+    const makeMockPayload = (recommendation: string, stationId = "32", traceId = "trace-valid"): AgentQueryResponse => ({
+      status: "ok",
+      planner_mode: "rule_only",
+      interpreted_request: { station_id: stationId, population_group: "general", requested_horizons: [] },
+      official_aqi: {
+        station_id: stationId,
+        station_name: stationId === "32" ? "西屯" : "大里",
+        official_aqi: 52,
+        aqi_category: "普通",
+        published_at_utc: "2026-12-26T08:00:00+00:00",
+        is_cached: false,
+        freshness_status: "current",
+        source_id: "AQX_P_432",
+      },
+      official_guidance: null,
+      forecasts: [],
+      considered_windows: [],
+      exposure_estimate: null,
+      recommendation,
+      clarification_prompts: [],
+      sources: [],
+      limitations: [],
+      tool_trace: [{ step: 1, tool_name: "get_official_aqi", status: "ok", elapsed_ms: 5.0 }],
+      verification: { passed: true, checks_run: ["a"], violations: [] },
+      generated_at: "2026-12-26T08:05:00+00:00",
+      trace_id: traceId,
+    });
+
+    const { rerender } = render(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="live"
+        scenario="normal"
+        modelBundleReady={false}
+      />,
+    );
+
+    const invalidCases: Array<{
+      label: string;
+      header: string | null | undefined;
+      expectedAlertText: string;
+    }> = [
+      { label: "undefined header", header: undefined, expectedAlertText: "缺少合法的 X-AirGuard-Data-Mode" },
+      { label: "null header", header: null, expectedAlertText: "缺少合法的 X-AirGuard-Data-Mode" },
+      { label: "empty header", header: "", expectedAlertText: "缺少合法的 X-AirGuard-Data-Mode" },
+      { label: "whitespace header", header: "   ", expectedAlertText: "缺少合法的 X-AirGuard-Data-Mode" },
+      { label: "unknown header", header: "staging", expectedAlertText: "不受信任" },
+      { label: "mismatched mode header", header: "synthetic_demo", expectedAlertText: "不符或不受信任" },
+    ];
+
+    for (const tc of invalidCases) {
+      // 先取得一筆合法 Live 回覆並展開 Tool Trace，確認畫面確實顯示舊資料
+      mockedPostAgent.mockResolvedValueOnce({
+        httpStatus: 200,
+        offline: false,
+        dataModeHeader: "live",
+        errorMessage: null,
+        data: makeMockPayload(`先前合法回覆-${tc.label}`, "32", `trace-ok-${tc.label}`),
+      });
+      fireEvent.click(screen.getByTestId("agent-submit-btn"));
+      await waitFor(() => {
+        expect(screen.getByTestId("agent-recommendation-summary")).toHaveTextContent(`先前合法回覆-${tc.label}`);
+      });
+
+      // 緊接著收到不合法／缺失 Header -> 必須 fail-closed 拒絕，且完全清除先前的回答卡
+      mockedPostAgent.mockResolvedValueOnce({
+        httpStatus: 200,
+        offline: false,
+        dataModeHeader: tc.header,
+        errorMessage: null,
+        data: makeMockPayload(`不應顯示-${tc.label}`, "32", `trace-bad-${tc.label}`),
+      });
+      fireEvent.click(screen.getByTestId("agent-submit-btn"));
+      await waitFor(() => {
+        expect(screen.getByRole("alert")).toHaveTextContent(tc.expectedAlertText);
+      });
+      expect(screen.queryByTestId("agent-response-card")).not.toBeInTheDocument();
+      expect(screen.queryByText(new RegExp(`先前合法回覆-${tc.label}`))).not.toBeInTheDocument();
+      expect(screen.queryByText(new RegExp(`不應顯示-${tc.label}`))).not.toBeInTheDocument();
+    }
+
+    // 驗證跨測站回覆同樣拒絕並清除先前的合法回答
+    mockedPostAgent.mockResolvedValueOnce({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "live",
+      errorMessage: null,
+      data: makeMockPayload("西屯合法回答-待清除", "32", "trace-st32-ok"),
+    });
+    fireEvent.click(screen.getByTestId("agent-submit-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("agent-recommendation-summary")).toHaveTextContent("西屯合法回答-待清除");
+    });
+
+    mockedPostAgent.mockResolvedValueOnce({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "live",
+      errorMessage: null,
+      data: makeMockPayload("錯誤大里站回答", "30", "trace-st30-bad"),
+    });
+    fireEvent.click(screen.getByTestId("agent-submit-btn"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("測站與目前選取測站不一致");
+    });
+    expect(screen.queryByTestId("agent-response-card")).not.toBeInTheDocument();
+    expect(screen.queryByText(/西屯合法回答-待清除/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/錯誤大里站回答/)).not.toBeInTheDocument();
+
+    // 切換至 synthetic_demo 模式：僅接受 X-AirGuard-Data-Mode=synthetic_demo，拒絕 live
+    rerender(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="synthetic_demo"
+        scenario="normal"
+        modelBundleReady={true}
+      />,
+    );
+    mockedPostAgent.mockResolvedValueOnce({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "synthetic_demo",
+      errorMessage: null,
+      data: makeMockPayload("合法合成示範回覆", "32", "trace-synth-ok"),
+    });
+    fireEvent.click(screen.getByTestId("agent-submit-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("agent-recommendation-summary")).toHaveTextContent("合法合成示範回覆");
+    });
+
+    mockedPostAgent.mockResolvedValueOnce({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "live",
+      errorMessage: null,
+      data: makeMockPayload("跨模式 Live 滲入合成模式", "32", "trace-live-into-synth"),
+    });
+    fireEvent.click(screen.getByTestId("agent-submit-btn"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("跨模式污染");
+    });
+    expect(screen.queryByTestId("agent-response-card")).not.toBeInTheDocument();
+    expect(screen.queryByText(/合法合成示範回覆/)).not.toBeInTheDocument();
+  });
+
+  it("PR #68 R1 P1: truthfully distinguishes tri-state modelBundleReady (true, false, null, undefined) in Live Mode", async () => {
+    const mockedPostAgent = vi.mocked(postAgentQuery);
+    mockedPostAgent.mockClear();
+
+    const makeFutureDegradedLiveResponse = (errorCode: string, traceId: string) => ({
+      httpStatus: 200,
+      offline: false,
+      dataModeHeader: "live" as const,
+      errorMessage: null,
+      data: {
+        status: "partial" as const,
+        planner_mode: "rule_only" as const,
+        interpreted_request: { station_id: "32", population_group: "general", requested_horizons: [1, 3] },
+        official_aqi: {
+          station_id: "32",
+          station_name: "西屯",
+          official_aqi: 55,
+          aqi_category: "普通",
+          published_at_utc: "2026-12-26T08:00:00+00:00",
+          is_cached: false,
+          freshness_status: "current",
+          source_id: "AQX_P_432" as const,
+        },
+        official_guidance: null,
+        forecasts: [],
+        considered_windows: [],
+        exposure_estimate: null,
+        recommendation: "僅有官方即時觀測。",
+        clarification_prompts: [],
+        sources: [],
+        limitations: [],
+        tool_trace: [
+          { step: 1, tool_name: "forecast_pm25", status: "unavailable", error_code: errorCode, elapsed_ms: 4.0 },
+        ],
+        verification: { passed: true, checks_run: ["a"], violations: [] },
+        generated_at: "2026-12-26T08:05:00+00:00",
+        trace_id: traceId,
+      },
+    });
+
+    // 1) modelBundleReady = undefined -> 空狀態與回覆皆不可宣稱已部署或尚未部署
+    const { rerender } = render(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="live"
+        scenario="normal"
+        modelBundleReady={undefined}
+      />,
+    );
+    expect(screen.getByTestId("agent-empty-state")).not.toHaveTextContent("尚未部署");
+
+    mockedPostAgent.mockResolvedValueOnce(makeFutureDegradedLiveResponse("forecast_unavailable", "trace-tristate-undef"));
+    fireEvent.click(screen.getByTestId("task-card-window"));
+    await waitFor(() => {
+      expect(screen.getByTestId("agent-live-ml-honesty-note")).toBeInTheDocument();
+    });
+    const undefNote = screen.getByTestId("agent-live-ml-honesty-note");
+    expect(undefNote).toHaveTextContent("目前無法確認 W3 模型就緒狀態");
+    expect(undefNote).toHaveTextContent("forecast_unavailable");
+    expect(undefNote).not.toHaveTextContent("尚未啟用");
+    expect(undefNote).not.toHaveTextContent("尚未部署");
+    expect(undefNote).not.toHaveTextContent("模型已載入");
+
+    // 2) modelBundleReady = null -> 同樣維持中立未知狀態，不宣稱已部署或尚未部署
+    rerender(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="live"
+        scenario="normal"
+        modelBundleReady={null}
+      />,
+    );
+    const nullNote = screen.getByTestId("agent-live-ml-honesty-note");
+    expect(nullNote).toHaveTextContent("目前無法確認 W3 模型就緒狀態");
+    expect(nullNote).not.toHaveTextContent("尚未啟用");
+    expect(nullNote).not.toHaveTextContent("尚未部署");
+    expect(nullNote).not.toHaveTextContent("模型已載入");
+
+    // 3) modelBundleReady = true -> 明確區分為模型已載入之資料／推論降級
+    rerender(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="live"
+        scenario="normal"
+        modelBundleReady={true}
+      />,
+    );
+    const trueNote = screen.getByTestId("agent-live-ml-honesty-note");
+    expect(trueNote).toHaveTextContent("模型已載入，但本次查詢無法產出可靠未來預測（forecast_unavailable）");
+    expect(trueNote).not.toHaveTextContent("尚未啟用");
+    expect(trueNote).not.toHaveTextContent("無法確認");
+
+    // 4) modelBundleReady = false -> 明確告知真實 W3 模型尚未啟用
+    rerender(
+      <AgentQueryPanel
+        stationId="32"
+        stationName="西屯"
+        populationGroup="general"
+        mode="live"
+        scenario="normal"
+        modelBundleReady={false}
+      />,
+    );
+    const falseNote = screen.getByTestId("agent-live-ml-honesty-note");
+    expect(falseNote).toHaveTextContent("真實 W3 1／3／6h 模型或即時逐時持久化尚未啟用");
+    expect(falseNote).not.toHaveTextContent("模型已載入");
+    expect(falseNote).not.toHaveTextContent("無法確認");
   });
 });
 

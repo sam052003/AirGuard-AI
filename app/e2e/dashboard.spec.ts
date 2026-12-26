@@ -243,6 +243,7 @@ test.describe("AirGuard AI Agent-first UX E2E (Live-first, 3-Tab Navigation & Sy
         await route.fulfill({
           status: 200,
           contentType: "application/json",
+          headers: { "X-AirGuard-Data-Mode": "live" },
           body: JSON.stringify({
             status: "partial",
             planner_mode: "rule_only",
