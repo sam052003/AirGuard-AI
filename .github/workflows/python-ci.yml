@@ -57,15 +57,27 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Install default root pyproject.toml in clean isolated venv (CPU-only ML + Postgres, zero NVIDIA CUDA wheels)
+      - name: Verify Vercel-mirror install WITHOUT lockfile resolves exact pinned CPU-only ML versions and clean cold start
         run: |
-          python -m venv /tmp/airguard-ml-cpu-venv
-          /tmp/airguard-ml-cpu-venv/bin/python -m pip install --upgrade pip
-          /tmp/airguard-ml-cpu-venv/bin/python -m pip install -c requirements.lock.txt --no-cache-dir -e "."
-      - name: Verify root api.index:app cold-start (zero eager ML imports, zero Runtime Import Error) and Lite API safety when ML disabled
-        run: |
-          /tmp/airguard-ml-cpu-venv/bin/python - <<'PY'
-          import importlib, json, os, sys
+          python -m venv /tmp/airguard-vercel-mirror-venv
+          /tmp/airguard-vercel-mirror-venv/bin/python -m pip install --upgrade pip
+          /tmp/airguard-vercel-mirror-venv/bin/python -m pip install --no-cache-dir -e "."
+          /tmp/airguard-vercel-mirror-venv/bin/python - <<'PY'
+          import importlib, importlib.metadata as md, json, os, sys
+          expected = {
+              "scikit-learn": "1.7.2",
+              "xgboost-cpu": "3.2.0",
+              "numpy": "2.4.4",
+              "scipy": "1.17.1",
+              "joblib": "1.5.3",
+              "threadpoolctl": "3.8.0",
+              "psycopg": "3.3.6",
+          }
+          actual = {k: md.version(k) for k in expected}
+          assert actual == expected, f"Pinned Production ML version drift detected: {actual} != {expected}"
+          installed_names = {d.metadata["Name"].lower() for d in md.distributions() if d.metadata and d.metadata.get("Name")}
+          assert not any(n.startswith("nvidia-") for n in installed_names), f"Forbidden NVIDIA package installed: {installed_names}"
+          assert "xgboost" not in installed_names, "Forbidden GPU xgboost installed on Linux"
           os.environ["AIRGUARD_MODEL_DELIVERY_SOURCE"] = "disabled"
           os.environ["AIRGUARD_CANARY_MODEL_SOURCE"] = "disabled"
           os.environ["AIRGUARD_MODEL_BUNDLE_DIR"] = "/tmp/nonexistent_airguard_models_ci_check"
@@ -87,8 +99,14 @@ jobs:
           assert r_demo_fc.status_code == 200 and r_demo_fc.json()["is_synthetic"] is True
           r_demo_ag = client.post("/api/v1/agent/query", json={"query_text": "現在西屯站適合慢跑嗎？", "station_id": "32", "population_group": "general", "mode": "synthetic_demo"})
           assert r_demo_ag.status_code == 200 and r_demo_ag.json()["verification"]["passed"] is True
-          print(json.dumps({"root_default_cold_start_ok": True, "heavy_loaded_at_import": heavy_loaded, "lite_live_forecast_status": r_live_fc.status_code, "synthetic_demo_ok": True}))
+          print(json.dumps({"vercel_mirror_exact_pins_ok": True, "versions": actual, "root_default_cold_start_ok": True, "heavy_loaded_at_import": heavy_loaded}))
           PY
+          rm -rf /tmp/airguard-vercel-mirror-venv
+      - name: Install default root pyproject.toml with lockfile constraints for full packaging and parity audit
+        run: |
+          python -m venv /tmp/airguard-ml-cpu-venv
+          /tmp/airguard-ml-cpu-venv/bin/python -m pip install --upgrade pip
+          /tmp/airguard-ml-cpu-venv/bin/python -m pip install -c requirements.lock.txt --no-cache-dir -e "."
       - name: Measure Linux x86_64 Python 3.12 default root pyproject unpacked size and synthetic 18-model load
         run: |
           mkdir -p probe-artifacts
