@@ -335,7 +335,7 @@ class AirGuardAPIService:
                 "status": "injected",
             }
         else:
-            env_store, env_store_meta = create_hourly_store_from_env()
+            env_store, env_store_meta = create_hourly_store_from_env(default_auto_migrate=False)
             self._hourly_store = env_store
             self._hourly_store_meta = env_store_meta
         self._forecast_service: PM25ForecastService | None = None
@@ -594,14 +594,35 @@ class AirGuardAPIService:
         if self._live_provider_override is not None:
             return self._live_provider_override, server_now, fc_origin, False
         if self._live_provider_instance is None:
-            forecast_svc = self._get_trusted_forecast_service()
-            self._live_provider_instance = LiveW1W3ToolProvider(
-                forecast_service=forecast_svc,
-                model_bundle_dir=None,
-                model_unavailable_reason=self._model_rejection_reason,
-                hourly_store=self._hourly_store,
-                env_file=self._env_file,
-            )
+            if self._private_model_runtime is not None:
+                parent_svc = self
+
+                class _PrivateRuntimeLiveProvider(LiveW1W3ToolProvider):
+                    """透過 CanaryModelRuntime 動態解析受信任模型服務（支援暫時性下載失敗後之有界冷卻自動復原）。"""
+
+                    def _get_forecast_service(self) -> Any | None:
+                        resolved = parent_svc._get_trusted_forecast_service()
+                        self._model_unavailable_reason = (
+                            None if resolved is not None else (parent_svc._model_rejection_reason or "model_bundle_untrusted")
+                        )
+                        return resolved
+
+                self._live_provider_instance = _PrivateRuntimeLiveProvider(
+                    forecast_service=None,
+                    model_bundle_dir=None,
+                    model_unavailable_reason=self._model_rejection_reason or "model_bundle_untrusted",
+                    hourly_store=self._hourly_store,
+                    env_file=self._env_file,
+                )
+            else:
+                forecast_svc = self._get_trusted_forecast_service()
+                self._live_provider_instance = LiveW1W3ToolProvider(
+                    forecast_service=forecast_svc,
+                    model_bundle_dir=None,
+                    model_unavailable_reason=self._model_rejection_reason,
+                    hourly_store=self._hourly_store,
+                    env_file=self._env_file,
+                )
         return self._live_provider_instance, server_now, fc_origin, False
 
     def _new_trace_id(self, prefix: str = "agw") -> str:

@@ -566,7 +566,13 @@ class CanaryModelRuntime:
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self._source_type = (
-            source_type if source_type is not None else os.environ.get("AIRGUARD_CANARY_MODEL_SOURCE", "disabled")
+            source_type
+            if source_type is not None
+            else (
+                os.environ.get("AIRGUARD_MODEL_DELIVERY_SOURCE")
+                or os.environ.get("AIRGUARD_CANARY_MODEL_SOURCE")
+                or "disabled"
+            )
         ).strip().lower()
         self._local_bundle_dir = (
             Path(local_bundle_dir)
@@ -620,15 +626,25 @@ class CanaryModelRuntime:
         self._github_token_env = github_token_env
 
         self._private_blob_url = (
-            private_blob_url if private_blob_url is not None else os.environ.get("AIRGUARD_CANARY_BLOB_URL", "")
+            private_blob_url
+            if private_blob_url is not None
+            else (
+                os.environ.get("AIRGUARD_MODEL_BLOB_URL")
+                or os.environ.get("AIRGUARD_CANARY_BLOB_URL")
+                or ""
+            )
         ).strip()
         self._private_blob_token_env = private_blob_token_env
         self._private_blob_rw_fallback_token_env = private_blob_rw_fallback_token_env
-        self._allow_blob_rw_token_fallback = (
-            bool(allow_blob_rw_token_fallback)
-            if allow_blob_rw_token_fallback is not None
-            else (os.environ.get("AIRGUARD_CANARY_ALLOW_BLOB_RW_TOKEN_FALLBACK", "").strip().lower() == "true")
-        )
+        if allow_blob_rw_token_fallback is not None:
+            self._allow_blob_rw_token_fallback = bool(allow_blob_rw_token_fallback)
+        else:
+            raw_rw_opt_in = (
+                os.environ.get("AIRGUARD_MODEL_ALLOW_BLOB_RW_TOKEN_FALLBACK")
+                or os.environ.get("AIRGUARD_CANARY_ALLOW_BLOB_RW_TOKEN_FALLBACK")
+                or ""
+            ).strip().lower()
+            self._allow_blob_rw_token_fallback = raw_rw_opt_in == "true"
         self._blob_token_mode: str = "not_applicable"
 
         self._allow_synthetic_for_tests = bool(allow_synthetic_for_tests)
@@ -802,6 +818,8 @@ class CanaryModelRuntime:
     def _resolve_private_blob_token(self) -> tuple[str | None, str, str | None]:
         """解析 Private Blob 認證憑證（優先專用唯讀 Token；Vercel 目前無靜態唯讀 Token 時僅於顯式授權下以 GET-only 回退 `BLOB_READ_WRITE_TOKEN`）。"""
         dedicated_read = (os.environ.get(self._private_blob_token_env) or "").strip()
+        if not dedicated_read and self._private_blob_token_env == "AIRGUARD_CANARY_BLOB_READ_TOKEN":
+            dedicated_read = (os.environ.get("AIRGUARD_MODEL_BLOB_READ_TOKEN") or "").strip()
         if dedicated_read:
             return dedicated_read, "dedicated_read_token", None
         rw_fallback = (os.environ.get(self._private_blob_rw_fallback_token_env) or "").strip()
