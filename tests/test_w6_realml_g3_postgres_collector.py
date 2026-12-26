@@ -1009,10 +1009,19 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
         self.assertIn("status: 405", worker_text)
         self.assertIn("trigger_source_verified: false", worker_text)
         self.assertNotIn("github_pat_", worker_text)
-        self.assertIn("wrangler secret put GITHUB_WORKFLOW_DISPATCH_TOKEN", readme_text)
+        self.assertIn("wrangler versions upload", readme_text)
+        self.assertIn("wrangler versions secret put GITHUB_WORKFLOW_DISPATCH_TOKEN", readme_text)
+        self.assertIn("wrangler versions view", readme_text)
+        self.assertIn("wrangler versions deploy", readme_text)
+        self.assertIn("wrangler triggers deploy --dry-run --show-diff", readme_text)
+        self.assertIn("wrangler secret list", readme_text)
+        self.assertIn("立即部署", readme_text)
+        self.assertIn("15 分鐘", readme_text)
+        self.assertIn("連續至少 3 小時", readme_text)
         self.assertIn("Actions", readme_text)
         self.assertIn("非完全 deterministic SLA", readme_text)
         self.assertIn("35 * * * *", readme_text)
+        self.assertNotIn("github_pat_", readme_text)
 
         # 3) 四向交叉驗收工具正例與負例
         def _neon_ok(hour_utc: str, *, lag_h: float = 0.6, conflicts: int = 0, dedup: int = 0) -> dict[str, Any]:
