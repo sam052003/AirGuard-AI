@@ -1361,7 +1361,7 @@ class W6cModelReadinessTests(unittest.TestCase):
                     self.assertFalse(rep["ml_live_verified"], msg=label)
 
     def test_w6c_smoke_agent_conservative_mae_tie_passes_while_real_degradations_stay_degraded(self):
-        """G4 真實雲端回歸：Agent 因 +1h/+3h 差異落於 Validation MAE 內而保守回報 ranking_reliable=False / status=partial 時應通過；但過期 AQI、缺 lag_0h、部分暴露覆蓋或超時仍必為 degraded。"""
+        """PR #65 Round 1 P1 回歸：保守平手僅於完整結構化證據（新鮮 AQI、官方指引 ok、100% 未來暴露估算 ok、無 lag_0h 缺漏、tool_trace 精確為 difference_within_model_uncertainty 且其餘工具全 ok、considered_windows 數值確實 |ΔPM2.5|<=max(MAE)）同時成立時才通過；所有缺失欄位與偽保守平手皆必拒判 passed。"""
         with patch.dict("os.environ", {"MOENV_API_KEY": "OFFLINE_TEST_KEY", "AIRGUARD_LLM_API_KEY": ""}, clear=False):
             api = self._build_fresh_live_app_for_smoke()
             base_req = self._build_requester_for_app(api, self.w6c_smoke)
@@ -1376,17 +1376,43 @@ class W6cModelReadinessTests(unittest.TestCase):
                     return resp
                 return _req
 
-            # 1) 正例：純粹因 interpreted_request.ranking_reliable=False 設 status="partial"（新鮮 AQI、>=2 預測、完整暴露、verification.passed=True、無降級限制）
+            # 構造完全符合結構化契約之 MAE 誤差內保守平手回應（兩預測差 0.5 <= max(MAE)，tool_trace 僅 compare_windows 為 difference_within_model_uncertainty）
             def _mut_valid_tie(b: dict[str, Any]) -> None:
                 b["status"] = "partial"
                 interp = b.setdefault("interpreted_request", {})
                 interp["ranking_reliable"] = False
+                interp["preferred_horizon_hours"] = None
+                interp["forecast_freshness_status"] = "current"
                 interp["freshness_warnings"] = []
-                interp["delayed_missing_lag_0h"] = False
+                # 調整 1h/3h 預測值與 considered_windows 使兩者數值一致且確實落於 MAE 門檻內
+                fcs = b.get("forecasts") or []
+                fc_by_h = {int(f["horizon_hours"]): f for f in fcs if isinstance(f, dict)}
+                base_pm = float(fc_by_h[1]["pm25_ug_m3"])
+                mae_1 = float(fc_by_h[1]["error_reference"]["mae_ug_m3"])
+                mae_3 = float(fc_by_h[3]["error_reference"]["mae_ug_m3"])
+                tie_pm_3 = round(base_pm + min(0.5, max(mae_1, mae_3) * 0.25), 4)
+                fc_by_h[3]["pm25_ug_m3"] = tie_pm_3
+                fc_by_h[1]["observation_age_hours"] = 0
+                fc_by_h[3]["observation_age_hours"] = 0
+                for w in b.get("considered_windows") or []:
+                    if w.get("horizon_hours") == 1:
+                        w["predicted_pm25_ug_m3"] = round(base_pm, 4)
+                        w["mae_ug_m3"] = round(mae_1, 4)
+                    elif w.get("horizon_hours") == 3:
+                        w["predicted_pm25_ug_m3"] = tie_pm_3
+                        w["mae_ug_m3"] = round(mae_3, 4)
+                for tr in b.get("tool_trace") or []:
+                    if tr.get("tool_name") == "compare_windows":
+                        tr["status"] = "partial"
+                        tr["error_code"] = "difference_within_model_uncertainty"
+                    else:
+                        tr["status"] = "ok"
+                        tr["error_code"] = None
                 b["limitations"] = [
-                    "候選時段缺乏完整證據或差異落於模型誤差範圍內（ranking_reliable=false），不強制排序。"
+                    "候選時段預測濃度差落在保守 MAE 誤差門檻內，依保守啟發式準則不強制排序。"
                 ]
 
+            # 1) 正例：完整結構化證據成立 -> 7/7 passed & ml_live_verified=True
             rep_tie = self.w6c_smoke.run_w6c_live_ml_smoke(
                 base_url="https://air-guard-ai-mu.vercel.app",
                 station_id=SYNTH_STATION_ID,
@@ -1400,40 +1426,79 @@ class W6cModelReadinessTests(unittest.TestCase):
             ag_case = next(c for c in rep_tie["cases"] if c["case_id"] == "W6C_LIVE_AGENT_QUERY")
             self.assertEqual(ag_case["outcome"], "passed")
             self.assertTrue(ag_case["excerpt"]["conservative_tie_within_mae"])
+            self.assertEqual(ag_case["excerpt"]["official_guidance_status"], "ok")
+            self.assertEqual(ag_case["excerpt"]["exposure_coverage_ratio"], 1.0)
+            self.assertEqual(ag_case["excerpt"]["compare_windows_reason"], "difference_within_model_uncertainty")
 
-            # 2) 負例：以下四種真實降級情境即使 ranking_reliable=False 仍必判 degraded 且 ml_live_verified=False
+            # 2) 負例：所有缺失欄位、真實降級與偽保守平手，皆必判 degraded 且 ml_live_verified=False
+            def _set_compare_err(b: dict[str, Any], status: str, err: str | None) -> None:
+                for tr in b.get("tool_trace") or []:
+                    if tr.get("tool_name") == "compare_windows":
+                        tr["status"] = status
+                        tr["error_code"] = err
+
+            def _set_tool_err(b: dict[str, Any], name: str, status: str, err: str | None) -> None:
+                for tr in b.get("tool_trace") or []:
+                    if tr.get("tool_name") == name:
+                        tr["status"] = status
+                        tr["error_code"] = err
+
+            def _make_exceed_mae(b: dict[str, Any]) -> None:
+                _mut_valid_tie(b)
+                fcs = {int(f["horizon_hours"]): f for f in b["forecasts"]}
+                max_mae = max(
+                    float(fcs[1]["error_reference"]["mae_ug_m3"]),
+                    float(fcs[3]["error_reference"]["mae_ug_m3"]),
+                )
+                big_pm3 = round(float(fcs[1]["pm25_ug_m3"]) + max_mae + 5.0, 4)
+                fcs[3]["pm25_ug_m3"] = big_pm3
+                for w in b["considered_windows"]:
+                    if w["horizon_hours"] == 3:
+                        w["predicted_pm25_ug_m3"] = big_pm3
+
+            def _make_duplicate_window_spoof(b: dict[str, Any]) -> None:
+                _mut_valid_tie(b)
+                w1 = next(w for w in b["considered_windows"] if w["horizon_hours"] == 1)
+                b["considered_windows"] = [dict(w1), dict(w1)]
+
             degrade_mutations: list[tuple[str, Any]] = [
-                (
-                    "stale_aqi",
-                    lambda b: (
-                        _mut_valid_tie(b),
-                        b["official_aqi"].__setitem__("freshness_status", "stale"),
-                    ),
-                ),
-                (
-                    "delayed_missing_lag_0h",
-                    lambda b: (
-                        _mut_valid_tie(b),
-                        b.setdefault("interpreted_request", {}).__setitem__("delayed_missing_lag_0h", True),
-                    ),
-                ),
-                (
-                    "partial_exposure_coverage",
-                    lambda b: (
-                        _mut_valid_tie(b),
-                        b.__setitem__(
-                            "exposure_estimate",
-                            {"status": "partial", "coverage_ratio": 0.5, "exposure_index_ug_h_m3": 10.0},
-                        ),
-                    ),
-                ),
-                (
-                    "request_timeout_limitation",
-                    lambda b: (
-                        _mut_valid_tie(b),
-                        b["limitations"].append("整體請求已達時間上限（request_timeout）"),
-                    ),
-                ),
+                # 缺失／無效 official_guidance
+                ("missing_official_guidance_none", lambda b: (_mut_valid_tie(b), b.__setitem__("official_guidance", None))),
+                ("official_guidance_status_partial", lambda b: (_mut_valid_tie(b), b["official_guidance"].__setitem__("status", "partial"))),
+                ("official_guidance_empty_text", lambda b: (_mut_valid_tie(b), b["official_guidance"].__setitem__("guidance_text", ""))),
+                ("official_guidance_wrong_group", lambda b: (_mut_valid_tie(b), b["official_guidance"].__setitem__("population_group", "sensitive"))),
+                # 缺失／無效 exposure_estimate
+                ("missing_exposure_estimate_none", lambda b: (_mut_valid_tie(b), b.__setitem__("exposure_estimate", None))),
+                ("exposure_partial_coverage_0.5", lambda b: (_mut_valid_tie(b), b["exposure_estimate"].update({"status": "partial", "coverage_ratio": 0.5, "verified_future_coverage_ratio": 0.5}))),
+                ("exposure_status_ok_but_coverage_0.5", lambda b: (_mut_valid_tie(b), b["exposure_estimate"].update({"status": "ok", "coverage_ratio": 0.5, "verified_future_coverage_ratio": 0.5}))),
+                ("exposure_null_value", lambda b: (_mut_valid_tie(b), b["exposure_estimate"].__setitem__("exposure_index_ug_h_m3", None))),
+                ("exposure_negative_value", lambda b: (_mut_valid_tie(b), b["exposure_estimate"].__setitem__("exposure_index_ug_h_m3", -2.5))),
+                ("exposure_bool_value", lambda b: (_mut_valid_tie(b), b["exposure_estimate"].__setitem__("exposure_index_ug_h_m3", True))),
+                ("exposure_unpinned_source", lambda b: (_mut_valid_tie(b), b["exposure_estimate"].update({"concentration_sources": ["official_observed_pm25"], "segments": []}))),
+                # 過期／快取 AQI
+                ("stale_aqi", lambda b: (_mut_valid_tie(b), b["official_aqi"].__setitem__("freshness_status", "stale"))),
+                ("cached_aqi", lambda b: (_mut_valid_tie(b), b["official_aqi"].__setitem__("is_cached", True))),
+                ("missing_aqi_published_at", lambda b: (_mut_valid_tie(b), b["official_aqi"].__setitem__("published_at_utc", None))),
+                # 缺少 lag_0h（所有真實 Agent 訊號）
+                ("forecast_freshness_delayed_missing_lag_0h", lambda b: (_mut_valid_tie(b), b["interpreted_request"].__setitem__("forecast_freshness_status", "delayed_missing_lag_0h"))),
+                ("forecast_freshness_status_none", lambda b: (_mut_valid_tie(b), b["interpreted_request"].__setitem__("forecast_freshness_status", None))),
+                ("forecast_item_obs_age_1h", lambda b: (_mut_valid_tie(b), b["forecasts"][0].__setitem__("observation_age_hours", 1))),
+                ("forecast_item_freshness_warning", lambda b: (_mut_valid_tie(b), b["forecasts"][0].__setitem__("freshness_warning", "missing lag_0h"))),
+                ("interpreted_freshness_warnings_non_empty", lambda b: (_mut_valid_tie(b), b["interpreted_request"].__setitem__("freshness_warnings", ["lag_0h delayed"]))),
+                # 預測缺失
+                ("missing_second_forecast", lambda b: (_mut_valid_tie(b), b.__setitem__("forecasts", b["forecasts"][:1]))),
+                # Timeout / 工具降級
+                ("tool_trace_timeout", lambda b: (_mut_valid_tie(b), _set_tool_err(b, "get_pm25_history", "error", "tool_timeout"))),
+                ("tool_trace_guidance_partial", lambda b: (_mut_valid_tie(b), _set_tool_err(b, "get_official_guidance", "partial", "unknown_publication_time"))),
+                ("planner_request_timeout_limitation", lambda b: (_mut_valid_tie(b), b["limitations"].append("整體請求已達時間上限（request_timeout）"))),
+                # 偽保守平手（ranking_reliable=False 但非真實 MAE 誤差內平手）
+                ("fake_tie_compare_reason_incomplete_coverage", lambda b: (_mut_valid_tie(b), _set_compare_err(b, "partial", "incomplete_forecast_coverage"))),
+                ("fake_tie_compare_reason_duration_gt_1h", lambda b: (_mut_valid_tie(b), _set_compare_err(b, "partial", "insufficient_intermediate_horizon_coverage"))),
+                ("fake_tie_missing_compare_windows_in_trace", lambda b: (_mut_valid_tie(b), b.__setitem__("tool_trace", [t for t in b["tool_trace"] if t.get("tool_name") != "compare_windows"]))),
+                ("fake_tie_empty_considered_windows", lambda b: (_mut_valid_tie(b), b.__setitem__("considered_windows", []))),
+                ("fake_tie_diff_exceeds_mae", _make_exceed_mae),
+                ("fake_tie_considered_windows_mismatch_forecast", lambda b: (_mut_valid_tie(b), b["considered_windows"][0].__setitem__("predicted_pm25_ug_m3", 99.9))),
+                ("fake_tie_duplicate_horizon_window", _make_duplicate_window_spoof),
             ]
             for label, mut_fn in degrade_mutations:
                 with self.subTest(agent_degrade=label):
@@ -1449,6 +1514,24 @@ class W6cModelReadinessTests(unittest.TestCase):
                     self.assertFalse(rep_deg["ml_live_verified"], msg=label)
                     ag_c = next(c for c in rep_deg["cases"] if c["case_id"] == "W6C_LIVE_AGENT_QUERY")
                     self.assertEqual(ag_c["outcome"], "degraded", msg=label)
+                    self.assertFalse(ag_c["excerpt"]["conservative_tie_within_mae"], msg=label)
+
+            # 3) 負例：status="ok" 但缺少 official_guidance 或 exposure_estimate -> 必判 failed 且 ml_live_verified=False
+            for ok_label, ok_mut in (
+                ("ok_missing_official_guidance", lambda b: (b.__setitem__("status", "ok"), b.__setitem__("official_guidance", None))),
+                ("ok_missing_exposure_estimate", lambda b: (b.__setitem__("status", "ok"), b.__setitem__("exposure_estimate", None))),
+            ):
+                with self.subTest(agent_ok_neg=ok_label):
+                    rep_fail = self.w6c_smoke.run_w6c_live_ml_smoke(
+                        base_url="https://air-guard-ai-mu.vercel.app",
+                        station_id=SYNTH_STATION_ID,
+                        expected_model_version=self.bundle_meta["model_version"],
+                        allow_synthetic_model_version=True,
+                        requester=_make_agent_mut_req(ok_mut),
+                        now_utc=FIXED_NOW_UTC,
+                    )
+                    self.assertEqual(rep_fail["overall_outcome"], "failed", msg=ok_label)
+                    self.assertFalse(rep_fail["ml_live_verified"], msg=ok_label)
 
 
 if __name__ == "__main__":
