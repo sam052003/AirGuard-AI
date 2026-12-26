@@ -55,6 +55,9 @@ jobs:
         working-directory: app
         run: npm test
 
+      - name: Cloudflare G3 Cron Worker offline unit tests (zero dependencies)
+        run: node --test infra/cloudflare-g3-cron/test/worker.test.mjs
+
       - name: Frontend production build
         working-directory: app
         run: npm run build

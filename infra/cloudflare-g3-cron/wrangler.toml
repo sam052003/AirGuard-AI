@@ -1,0 +1,20 @@
+# AirGuard AI｜W6-RealML-G3 $0 免費外部每小時排程觸發器（Cloudflare Workers Free）
+#
+# 安全與配額契約：
+# - 免費方案（$0/月）：每小時 1 次 = 24 次/日（佔 100,000 次/日免費額度 0.024%）；僅使用 1/5 個免費 Cron Trigger。
+# - 錯峰排程：固定於 :35 UTC（35 * * * *），與 GitHub 原生 :27 UTC 錯開 8 分鐘避免同分鐘競爭，仍遠低於 <= 2.0h 新鮮度上限。
+# - 誠實聲明：Cloudflare 免費排程同屬 best-effort（無重試、無絕對即時保證，非完全 deterministic SLA）。
+# - 零公開 HTTP 攻擊面：關閉 workers_dev 與 preview_urls，且 src/worker.js 對任何 HTTP 請求皆回 405 Method Not Allowed。
+# - 零硬編碼密鑰／帳號 ID：GITHUB_WORKFLOW_DISPATCH_TOKEN 必須由 Owner 透過 `npx wrangler secret put` 安全寫入加密 Secret。
+
+name = "airguard-g3-hourly-cron-trigger"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+preview_urls = false
+
+[observability]
+enabled = true
+
+[triggers]
+crons = ["35 * * * *"]
