@@ -1,33 +1,41 @@
 /**
- * AirGuard AI｜W6-RealML-G3 $0 免費外部確定性每小時排程觸發器範本（Cloudflare Workers Free Cron Trigger）
+ * AirGuard AI｜W6-RealML-G3 $0 免費外部每小時排程觸發器範本（Cloudflare Workers Free Cron Trigger）
  *
- * 設計背景（可驗證實測證據）：
+ * 設計背景與誠實限制（可驗證實測證據）：
  * - GitHub Actions 免費版 `on: schedule` 為 best-effort 佇列；本倉庫跨 12 個連續整點實測僅觸發 1/12（8.3%，
  *   舊 Workflow 464857999 於 2026-12-25T23:27:33Z 成功 1 次後連漏 6 小時，新 Workflow 468824619 於
  *   2026-12-26T06:27Z 亦未觸發），無法單獨滿足 W3 Live ML 的 <= 2.0h 資料新鮮度門檻。
- * - 相對地，GitHub `workflow_dispatch` API 實測 100% 即時啟動。搭配 Cloudflare Workers Free Tier
- *   （$0／月、每日 100,000 次請求、每小時 1 次僅約 720 次／月）即可提供確定性每小時觸發，且不需升級付費方案。
+ * - Cloudflare Workers Free Tier（$0／月、每日 100,000 次請求、每小時 1 次僅約 720 次／月）可作為獨立之外部排程來源
+ *   呼叫 `workflow_dispatch`；**惟須明確聲明：Cloudflare 免費排程同樣屬 best-effort、不提供絕對即時執行保證或完全
+ *   deterministic SLA**，僅作為提升實務可用率之免費輔助觸發器，最終一律以實際入庫資料與跨系統交叉稽核為準。
+ * - 排程時間建議設為 **`:35 UTC`（`35 * * * *`）**，與 GitHub 原生 `:27 UTC` 錯開 8 分鐘避免同一分鐘資源競爭；
+ *   MOENV 官方多於 `:05–:15` 發布，`:35 UTC` 執行完成時牆鐘延遲約 `~0.6h`，仍遠低於 `<= 2.0h` 新鮮度門檻。
  *
- * 安全契約（Fail-Closed、最小權限、零密鑰外洩）：
- * 1. 僅作為未啟用範本納入版控；必須待 Owner 明確審查並手動部署至個人 Cloudflare Free 帳號。
+ * 安全與稽核契約（Fail-Closed、最小權限、零密鑰外洩）：
+ * 1. 本檔僅為未啟用範本，必須待 Owner 審查並手動部署至個人 Cloudflare Free 帳號（不得自行部署或啟用付費方案）。
  * 2. Secret `GITHUB_WORKFLOW_DISPATCH_TOKEN` 必須為 Fine-grained PAT，權限嚴格限定為：
  *    - Repository: 僅 `sam052003/AirGuard-AI`
  *    - Permissions: 僅 `Actions: Read and write`（其餘 Contents / Secrets / Admin 全為 No access）
- * 3. 固定目標倉庫、Workflow 檔名與 `ref: "main"`，不可由外部請求覆寫；絕不於日誌印出 Token 或回應內容。
- * 4. 即使 GitHub 原生 `schedule` 事後補發，目標 Workflow 具備 `concurrency.group` 與資料庫主鍵冪等寫入，絕不重複汙染。
+ *    - 僅存放於 Cloudflare Worker 加密 Secret，嚴禁寫入 Logs、Git、README、Issue 或 PR 討論。
+ * 3. `trigger_source: "external_cron"` 為非可信之自述稽核欄位，不可單憑此欄位判定外部排程成功；正式驗收須交叉核對
+ *    Cloudflare Worker 真實 Scheduled Event 紀錄、GitHub Run ID／觸發時間／執行身分及 Neon 六站新鮮度與去重結果。
+ * 4. 固定目標倉庫、Workflow 檔名與 `ref: "main"`，不可由外部請求覆寫；絕不於日誌印出 Token 或回應內容。
+ * 5. 即使 GitHub 原生 `:27 UTC` 與 Cloudflare `:35 UTC` 同小時皆執行，Workflow 具備 `concurrency.group` 與
+ *    PostgreSQL 主鍵冪等去重，絕不重複汙染資料。
  *
  * 對應 wrangler.toml 參考（部署時另存於本機，勿提交任何 Token）：
  *   name = "airguard-g3-hourly-cron-trigger"
  *   main = "worker.js"
  *   compatibility_date = "2026-12-01"
  *   [triggers]
- *   crons = ["27 * * * *"]
+ *   crons = ["35 * * * *"]
  */
 
 const APPROVED_OWNER = "sam052003";
 const APPROVED_REPO = "AirGuard-AI";
 const APPROVED_WORKFLOW_FILE = "w6-realml-g3-hourly-collector-cron.yml";
 const APPROVED_REF = "main";
+const RECOMMENDED_CRON = "35 * * * *"; // 與 GitHub 原生 :27 UTC 錯開 8 分鐘，仍符合 <= 2.0h 新鮮度門檻
 const DISPATCH_URL = `https://api.github.com/repos/${APPROVED_OWNER}/${APPROVED_REPO}/actions/workflows/${APPROVED_WORKFLOW_FILE}/dispatches`;
 
 export default {
@@ -42,8 +50,9 @@ export default {
     const body = JSON.stringify({
       ref: APPROVED_REF,
       inputs: {
+        // 非可信自述欄位（untrusted audit hint），不可單獨作為排程成功證明
         trigger_source: "external_cron",
-        dry_run_note: `cloudflare_cron_${controller?.cron || "27 * * * *"}`,
+        dry_run_note: `cloudflare_cron_${controller?.cron || RECOMMENDED_CRON}`,
         allow_cold_start_warmup: false,
         backfill_p488_live: false,
       },

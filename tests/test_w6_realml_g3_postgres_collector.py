@@ -930,16 +930,22 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
         self.assertNotIn('"${{ inputs.', wf_text)
 
     def test_g3_workflow_trigger_source_audit_and_cloudflare_cron_template_contract(self) -> None:
-        """G3 外部確定性排程補強契約：驗證 trigger_source 稽核欄位、單一 :27 UTC 排程及 $0 Cloudflare Cron 範本安全邊界。"""
+        """PR #66 R1 P1 契約：驗證非可信 trigger_source 標註、單一 :27 UTC 原生排程、錯峰 :35 UTC Cloudflare 範本、無 deterministic SLA 誇大與四向交叉驗收文件。"""
         wf_path = REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector-cron.yml"
         wf_text = wf_path.read_text(encoding="utf-8")
         cron_lines = [ln.strip() for ln in wf_text.splitlines() if ln.strip().startswith("- cron:")]
         self.assertEqual(cron_lines, ['- cron: "27 * * * *"'])
+        self.assertIn("group: airguard-w6-realml-g3-hourly-collector", wf_text)
         self.assertIn("trigger_source:", wf_text)
+        self.assertIn("非可信", wf_text)
         self.assertIn('- "manual"', wf_text)
         self.assertIn('- "external_cron"', wf_text)
         self.assertIn("GITHUB_SCHEDULE_CRON: ${{ github.event.schedule }}", wf_text)
         self.assertIn("TRIGGER_SOURCE_INPUT: ${{ inputs.trigger_source }}", wf_text)
+        self.assertIn("GITHUB_RUN_ID_VAL: ${{ github.run_id }}", wf_text)
+        self.assertIn("GITHUB_ACTOR_VAL: ${{ github.actor }}", wf_text)
+        self.assertIn("trigger_source_verified", wf_text)
+        self.assertIn("untrusted_self_asserted_input_requires_external_log_and_neon_cross_check", wf_text)
         self.assertNotIn('"${{ inputs.', wf_text)
         self.assertFalse((REPO_ROOT / ".github" / "workflows" / "w6-realml-g3-hourly-collector.yml").exists())
 
@@ -950,12 +956,30 @@ class TestW6RealMLG3EndpointAndFeatureReadiness(unittest.TestCase):
         self.assertIn('const APPROVED_REPO = "AirGuard-AI";', tpl_text)
         self.assertIn('const APPROVED_WORKFLOW_FILE = "w6-realml-g3-hourly-collector-cron.yml";', tpl_text)
         self.assertIn('const APPROVED_REF = "main";', tpl_text)
+        self.assertIn('const RECOMMENDED_CRON = "35 * * * *";', tpl_text)
+        self.assertIn('crons = ["35 * * * *"]', tpl_text)
+        self.assertNotIn('crons = ["27 * * * *"]', tpl_text)
         self.assertIn('trigger_source: "external_cron"', tpl_text)
+        self.assertIn("非可信", tpl_text)
+        self.assertIn("不提供絕對即時執行保證", tpl_text)
         self.assertIn("GITHUB_WORKFLOW_DISPATCH_TOKEN", tpl_text)
         self.assertIn("FAIL_CLOSED: missing_GITHUB_WORKFLOW_DISPATCH_TOKEN", tpl_text)
         self.assertIn("resp.status !== 204", tpl_text)
         self.assertNotIn("github_pat_", tpl_text)
         self.assertNotIn("ghp_", tpl_text)
+
+        # 驗證 G3 Runbook 與 G4 Release Plan 皆納入四向交叉核對、:35 UTC 錯峰、非可信欄位與不誇大 deterministic SLA
+        for doc_rel in (
+            "docs/w6-realml-g3-postgres-collector-runbook.md",
+            "docs/w6-realml-g4-release-plan.md",
+        ):
+            doc_text = (REPO_ROOT / doc_rel).read_text(encoding="utf-8")
+            self.assertIn("非可信", doc_text, msg=doc_rel)
+            self.assertIn(":35 UTC", doc_text, msg=doc_rel)
+            self.assertIn("Scheduled Event", doc_text, msg=doc_rel)
+            self.assertIn("連續至少 3", doc_text, msg=doc_rel)
+            self.assertIn("deterministic SLA", doc_text, msg=doc_rel)
+            self.assertNotIn("外部確定性排程器", doc_text, msg=doc_rel)
 
 
 if __name__ == "__main__":

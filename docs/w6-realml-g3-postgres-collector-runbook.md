@@ -29,17 +29,25 @@
 
 > 若建立 Neon 專案、新增角色或設定連線池時出現**要求升級付費或綁定信用卡**的提示，立即 **STOP 並回報 Owner**，不得自行開通付費方案。
 
-### 1.2 排程器選型與 2026-12-26 實測診斷（為何需補齊 `$0` 外部確定性排程器）
+### 1.2 排程器選型與 2026-12-26 實測診斷（外部免費排程補強與四向交叉驗收契約）
 
 - **Vercel Legacy Cron Jobs（Hobby）**：每個排程僅支援**每日一次**，無法滿足每小時收集 `AQX_P_432` 與 `<=2.0h` 新鮮度門檻（新版 Vercel Schedules 屬另計配額服務，須另行核准）。
-- **GitHub Actions 原生 `on: schedule` 實測結論（`1/12 = 8.3%` 觸發率，不足以單獨支撐 2h 新鮮度 SLA）**：
+- **GitHub Actions 原生 `on: schedule` 實測結論（`1/12 = 8.3%` 觸發率，不足以單獨支撐 2h 新鮮度要求）**：
   - 舊 Workflow ID `464857999`（`w6-realml-g3-hourly-collector.yml`，`cron: "23 * * * *"`）跨 11 個整點視窗（`2026-12-25 19:23–2026-12-26 05:23 UTC`）僅於 `2026-12-25T23:27:33Z` 觸發 1 次（Run [#51864197924](https://github.com/sam052003/AirGuard-AI/actions/runs/51864197924)，`event=schedule`，`success`，6/6 站 `ready_full_lags`，證實 YAML／權限／Secrets／Neon Direct TLS 皆正確），其餘 10 個整點皆遭 GitHub 免費排程佇列靜默略過。
-  - PR #65 合併（`8411b6a2c09ac785c8ac6e7dc711c3c5c5c8b280`）後建立全新 Workflow ID `468824619`（`.github/workflows/w6-realml-g3-hourly-collector-cron.yml`，`state=active`，`cron: "27 * * * *"`；舊 Workflow 已從有效清單移除），於首次排程視窗 `2026-12-26T06:27 UTC` 後 `+9m`（`06:36Z`）、`+25.5m`（`06:52Z`）及 `+31m`（`06:58Z`）三次複查皆為 **`0` 次觸發**（同時 GitHub Status 顯示 `All Systems Operational`）。
+  - PR #65 合併（`8411b6a2c09ac785c8ac6e7dc711c3c5c5c8b280`）後建立全新 Workflow ID `468824619`（`.github/workflows/w6-realml-g3-hourly-collector-cron.yml`，`state=active`，`cron: "27 * * * *"`；舊 Workflow 已從有效清單移除），於首次排程視窗 `2026-12-26T06:27 UTC` 後 `+9m`（`06:36Z`）、`+25.5m`（`06:52Z`）、`+31m`（`06:58Z`）及 `+40.7m`（`07:07Z`）皆為 **`0` 次觸發**（同時 GitHub Status 顯示 `All Systems Operational`）。
   - 相對地，手動 `workflow_dispatch`（Run `51834537598`、`51904000511`）每次皆於 1–2 秒內啟動並 100% 成功。
-- **推薦修正方案：`$0` 免費外部確定性 Cron 觸發 `workflow_dispatch` ＋ 保留單一原生 `schedule` 備援**：
-  - 提供未啟用範本 [`docs/templates/w6-realml-g3-cloudflare-cron-worker.js.example`](templates/w6-realml-g3-cloudflare-cron-worker.js.example)（Cloudflare Workers Free Tier，`$0`／月、每日 100,000 次額度、每小時 `:27 UTC` 僅約 720 次／月），使用最小權限 Fine-grained PAT（僅限 `sam052003/AirGuard-AI` 之 `Actions: Read and write`）呼叫 `workflow_dispatch` 並帶入 `trigger_source=external_cron`。
-  - Workflow 透過 `trigger_source` 與 `github.event.schedule` 稽核欄位清楚區分 `github_schedule`、`external_cron` 與 `manual`；即使原生 `schedule` 事後延遲補發，既有 `concurrency.group` 與 PostgreSQL 主鍵冪等寫入亦可確保零重複汙染。
-  - **解鎖 G3 自動排程門檻**：須由 Owner 審核並啟用外部免費排程器（或實測連續 **>= 3 個整點**自動觸發成功且六站新鮮度皆 `<= 2.0h`），始可視為滿足 2h 新鮮度 SLA。
+- **補強方案：`$0` 免費外部排程器（錯峰 `:35 UTC`）＋ 保留單一 GitHub 原生 `:27 UTC` 排程、concurrency 與資料庫冪等機制**：
+  - 提供未啟用範本 [`docs/templates/w6-realml-g3-cloudflare-cron-worker.js.example`](templates/w6-realml-g3-cloudflare-cron-worker.js.example)（Cloudflare Workers Free Tier，`$0`／月、每日 100,000 次請求額度、每小時 1 次僅約 720 次／月）。
+  - **錯峰排程**：Cloudflare Worker 建議設為 **`:35 UTC`（`35 * * * *`）**，與 GitHub 原生 `:27 UTC` 錯開 8 分鐘避免同一分鐘資源競爭；因 MOENV 多於 `:05–:15` 發布，`:35 UTC` 完成入庫時牆鐘延遲約 `~0.6h`，仍完全符合 `<= 2.0h` 新鮮度門檻。若同小時兩者先後執行，既有 `concurrency.group` 與 PostgreSQL 主鍵冪等去重可確保零重複汙染。
+  - **誠實可靠性聲明**：**Cloudflare 免費排程同樣不提供絕對即時執行保證（非完全 deterministic SLA）**，亦可能出現排程抖動或上游逾時；因此不得宣稱為保證不漏跑之 SLA，仍一律依實際入庫與新鮮度驗證結果判定。
+  - **最小權限 PAT 紀律**：外部排程所需 Fine-grained PAT 須嚴格限定於單一倉庫 `sam052003/AirGuard-AI`、僅授與最小必要權限 `Actions: Read and write`（其餘全部 `No access`），僅存放於 Cloudflare Worker 加密 Secret，**嚴禁出現於 Logs、Git、README、Issue 或 PR 討論中**。
+- **非可信自述欄位與強制四向交叉驗收標準（解鎖 G3 自動排程門檻）**：
+  - `workflow_dispatch.inputs.trigger_source`（含 `external_cron`）明確定義為**「非可信的自述稽核欄位（untrusted self-asserted input）」**，任何具寫入權限者手動呼叫均可填入相同值，**絕不可僅憑 `trigger_source=external_cron` 就判定 Cloudflare 排程成功**。
+  - 正式驗收至少須同時交叉核對以下四項獨立證據，且達成**連續至少 3 個小時**的成功紀錄，始可視為通過：
+    1. **Cloudflare Worker 真實 Scheduled Event 執行紀錄**（觸發時間、`cron: "35 * * * *"`、GitHub API 回應 `HTTP 204`）；
+    2. **GitHub Workflow Run 紀錄**（`run_id`、觸發時間、`github.actor` 執行身分、`event=workflow_dispatch` 且時間與 Cloudflare Scheduled Event 吻合）；
+    3. **Neon 六站（`28,29,30,31,32,88`）入庫實測證據**（最新有效觀測時間、新增／去重筆數、零衝突、新鮮度 `<= 2.0h` 及 42 維特徵 `ready_*`）；
+    4. **連續至少 3 個小時（`>= 3` 個相鄰整點）**皆完整通過上述 1–3 項交叉核對。
 
 ---
 
